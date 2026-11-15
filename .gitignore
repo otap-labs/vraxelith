@@ -4,3 +4,6 @@ target/
 /bench-results/tmp/
 .scratch*
 docs/research/.scratch*
+/.scratch/
+/.g.sh
+/.urlcheck.txt
