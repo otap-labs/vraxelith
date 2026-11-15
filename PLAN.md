@@ -41,7 +41,7 @@ flowchart LR
 
 ## Next steps, in priority order
 
-Steps are numbered globally (1-17); other docs refer to them as
+Steps are numbered globally (1-21); other docs refer to them as
 "PLAN step N".
 
 ### Phase 3 completion (correctness first)
@@ -100,3 +100,21 @@ Steps are numbered globally (1-17); other docs refer to them as
 17. Object-storage segment tier with conditional-write manifest CAS.
     - Then: replication / sharding design with its own ADRs and
       fault-injection acceptance tests.
+
+### OTel-native completeness (later phases)
+
+These close the gaps in the README's "OpenTelemetry-native" claim that are
+not covered by steps 10 and 11. Each lists its target phase.
+
+18. **OTel-Arrow (OTAP) ingest** (Phase 5 or later; R-21).
+    - Accept OTAP streams alongside OTLP, mapping Arrow batches directly to
+      the existing tables.
+19. **Profiles signal** (later phase, once OTel profiles stabilize; R-22).
+    - New `profiles` table and OTLP profiles service.
+20. **Semantic-convention-aware indexing** (Phase 4; R-23).
+    - Promote common attributes (for example `http.*`, `db.*`, `k8s.*`) to
+      dedicated columns or indexes, driven by measured query patterns.
+    - Builds on step 9 (generic attribute index).
+21. **Query interfaces beyond SQL** (Phase 7 or later; R-24).
+    - Evaluate PromQL compatibility and TraceQL/LogQL-style APIs so
+      Grafana and existing dashboards work without SQL.

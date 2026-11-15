@@ -206,8 +206,10 @@ In scope:
 Out of scope until later phases:
 
 * OTLP/HTTP JSON
-* OTel-Arrow (OTAP)
-* PromQL
+* OTel-Arrow (OTAP) (PLAN step 18)
+* OTel profiles signal (PLAN step 19)
+* semantic-convention-aware indexing (PLAN step 20)
+* PromQL and other non-SQL query languages (PLAN step 21)
 * full-text inverted index
 * object-storage tier
 * replication

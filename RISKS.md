@@ -21,7 +21,7 @@ Contents:
 |---|---|
 | Open | R-01, R-02, R-05, R-06, R-08, R-09, R-10, R-12, R-13, R-14, R-20 |
 | Mitigated | R-03, R-15 |
-| Accepted | R-04, R-07 (v1), R-11 (v1), R-16, R-17 (until Phase 8), R-19 |
+| Accepted | R-04, R-07 (v1), R-11 (v1), R-16, R-17 (until Phase 8), R-19, R-21, R-22, R-23, R-24 |
 | Resolved | R-18 |
 
 ## Risk register
@@ -51,6 +51,10 @@ Short form. Full description and mitigation for each risk are in
 | [R-18](#r-18) | Project licence | - | **Resolved** |
 | [R-19](#r-19) | DataFusion/Arrow upgrade cadence (monthly majors) | Maintenance cost, API churn | Accepted |
 | [R-20](#r-20) | CPU release after query cancel not measured | Cancelled queries may keep consuming CPU briefly | Open |
+| [R-21](#r-21) | No OTel-Arrow (OTAP) ingest | OTAP pipelines must convert to OTLP first | Accepted (PLAN step 18) |
+| [R-22](#r-22) | No profiles signal | OTel profiles cannot be stored | Accepted (PLAN step 19) |
+| [R-23](#r-23) | No semantic-convention awareness beyond `service.name` | Filters on common attributes (`http.*`, `db.*`) scan map columns | Accepted (PLAN step 20) |
+| [R-24](#r-24) | SQL is the only query interface | No PromQL/TraceQL/LogQL; Grafana and existing dashboards need SQL | Accepted (PLAN step 21) |
 
 ## Details
 
@@ -187,3 +191,29 @@ Short form. Full description and mitigation for each risk are in
   CPU release after cancel is not measured.
 - **Mitigation / next step:** measure with CPU accounting in the benchmark
   harness.
+
+### R-21
+
+- **Risk:** OTel-Arrow (OTAP) ingest is not supported; only OTLP.
+- **Mitigation / next step:** OTAP pipelines can export OTLP today; native
+  OTAP ingest is PLAN step 18.
+
+### R-22
+
+- **Risk:** the OTel profiles signal is not supported.
+- **Mitigation / next step:** PLAN step 19, once the OTel profiles data model
+  stabilizes.
+
+### R-23
+
+- **Risk:** no semantic-convention awareness beyond extracting
+  `service.name`; attributes such as `http.*`, `db.*`, `k8s.*` live only in
+  map columns, so filters on them cannot use column statistics.
+- **Mitigation / next step:** PLAN step 20 (promote common attributes to
+  columns or indexes based on measured query patterns).
+
+### R-24
+
+- **Risk:** SQL is the only query interface; there is no PromQL, TraceQL or
+  LogQL support.
+- **Mitigation / next step:** PLAN step 21 (evaluate compatibility APIs).
