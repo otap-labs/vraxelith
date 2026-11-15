@@ -278,7 +278,7 @@ Each entry follows the same template: **Workloads → Architecture → License (
 - **Workloads:** Full-text search, logs/SIEM (Elastic Observability/Security), and vector search.
 - **Architecture:**
   - Lucene inverted indexes plus columnar doc values, sharded and replicated.
-  - **logsdb index mode** (GA 2024-12) reduces log storage "by up to 65%" (**VR**) using index sorting, synthetic `_source` (reconstructing source from doc values), and better codecs [C75].
+  - **logsdb index mode** (GA 2024-12) reduces log storage "by up to 65%" (**VR**) using index sorting, synthetic `_source` (reconstructing non-stored values on the fly), and better codecs [C75][C118].
 - **License history (verified):**
   - Apache-2.0 until 2021.
   - With **7.11 (2021)**, source became dual **SSPL 1.0 / Elastic License 2.0**, and no Apache-2.0 distribution was produced afterward [C72].
@@ -290,7 +290,7 @@ Each entry follows the same template: **Workloads → Architecture → License (
 - **Weaknesses (analysis):** High storage/RAM cost for logs historically (logsdb mitigates); JVM tuning; license complexity.
 - **Benchmarks:**
   - Elastic Rally (vendor tool).
-  - Trail of Bits study (**IND\***: requested by AWS) using OpenSearch Benchmark's Big5 workload found **OpenSearch 2.17.1 1.6× faster than Elasticsearch 8.15.4** on that workload [C79]. Third-party summaries show Elasticsearch faster on some categories (e.g., text queries), so read the full report rather than the headline [C79].
+  - Trail of Bits study (**IND\***: requested by AWS) using OpenSearch Benchmark's Big5 workload found **OpenSearch 2.17.1 1.6× faster than Elasticsearch 8.15.4** on that workload [C79]. Category-level results differ: a secondary summary reports Elasticsearch faster on text queries [UNVERIFIED against the full report], so read the full report rather than the headline.
   - ClickHouse's OTel-logs comparison (**VR**) [C20]; OpenObserve's (**VR**, flawed — see §1.8) [C57].
 
 ### 1.13 OpenSearch
@@ -386,7 +386,7 @@ Each entry follows the same template: **Workloads → Architecture → License (
 - **Benchmarks:** Academic, artifact-evaluated (SOSP AE repo published [C95]). Baselines are FishStore and InfluxDB, not ClickHouse/Loki/Tempo. The setup is single-node.
   - Best treated as **IND** (peer-reviewed) evidence for the *design idea*, not for OTel-workload performance.
 
-### 1.21–1.23 (Other notes)
+### 1.21 Other notes
 
 - **Cortex** (Apache-2.0, CNCF) is still the upstream that Mimir forked [C27]. It's not analyzed separately.
 - **chDB** (Apache-2.0) is the only embedded ClickHouse-class engine I found. It's a direct competitor for any "embedded mode" claim [C24].
@@ -474,7 +474,7 @@ The method: for each candidate gap I list the evidence that the gap exists, the 
   - ClickHouse Cloud (SharedMergeTree) [C12]
   - Axiom [C89]
   - Honeycomb [C91]
-- **Nuance:** In OSS, ClickHouse's cloud-native engine isn't available [C12][C13], Pinot's query-from-S3 tiering is StarTree-only [C81], and Druid/Pinot treat deep store mainly as backup [C81][C83]. That leaves room in the *permissively licensed, self-hosted, object-storage-primary* niche. But GreptimeDB (Apache-2.0) and Quickwit (Apache-2.0) already occupy it.
+- **Nuance:** In OSS, ClickHouse's cloud-native engine isn't available [C12][C13], and Pinot's query-from-S3 tiering is StarTree-only (OSS Pinot treats deep store as a segment store/backup) [C81]. That leaves room in the *permissively licensed, self-hosted, object-storage-primary* niche. But GreptimeDB (Apache-2.0) and Quickwit (Apache-2.0) already occupy it.
 - **Verdict:** Required to compete. Not sufficient to win.
 
 ### G6. Native OTAP (OTel-Arrow) ingestion (speculative, early-mover option)
@@ -549,7 +549,7 @@ The method: for each candidate gap I list the evidence that the gap exists, the 
 
 **Managed service** (we sell hosting; risk = a hyperscaler or competitor hosts our code)
 
-- **Apache-2.0 / MIT:** No protection. The OpenSearch fork shows a permissive code base can be forked and hosted by a hyperscaler [C77]. Elastic's 2021 change was motivated by this [C72].
+- **Apache-2.0 / MIT:** No protection. Elastic's 2021 move from Apache-2.0 to SSPL/ELv2 [C72] was followed the same year by the AWS-led OpenSearch fork of the last permissively licensed code [C77]. That illustrates both the hosting risk and the fork risk of changing licenses later.
 - **AGPL-3.0:** Competitors may host it but must publish modifications. Grafana explicitly said AGPL "doesn't 'protect' us to the same degree" as source-available licenses [C26].
 - **ELv2 / SSPL / BSL / FSL:** Designed to block or deter competing hosted offerings [C74][C105][C101][C102]. Expect community and contributor friction (Redis' 2025 reversal to add AGPL cited community harm from SSPL [C106]).
 

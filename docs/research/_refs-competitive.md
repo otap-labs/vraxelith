@@ -159,3 +159,7 @@ Fetch notes are given where a source could not be retrieved directly.
 ## Repository metadata snapshot
 
 - [C117] GitHub REST API repository/release metadata (license SPDX, latest releases, LICENSE-file commit histories) for all repositories named in competitive-analysis.md §0. GitHub. Queried 2026-11-14 (UTC). https://docs.github.com/en/rest/repos/repos. Accessed 2026-11.
+
+## Addenda
+
+- [C118] Live log and prosper: Elasticsearch newly specialized logsdb index mode. Elasticsearch Labs (M. Settle, G. Kobar, A. Siddiqi). 2024-12-11. https://www.elastic.co/search-labs/blog/elasticsearch-logsdb-index-mode. Accessed 2026-11.

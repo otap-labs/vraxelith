@@ -1,0 +1,19 @@
+[package]
+name = "tdb-model"
+description = "Telemetry data model: Arrow schemas and OTLP-to-Arrow conversion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arrow.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
+base64 = "0.22"
+
+[dev-dependencies]
+proptest.workspace = true

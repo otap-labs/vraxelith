@@ -1,0 +1,963 @@
+//! Conversion from OTLP export requests into Arrow record batches.
+//!
+//! Each `convert_*` function validates every record, appends valid ones to a
+//! batch, and counts the rest as rejected (reported to clients through OTLP
+//! partial success). Conversion is deterministic given `(request, ingest_ns)`,
+//! which lets WAL replay reproduce exactly the rows that were acknowledged.
+
+use std::sync::Arc;
+
+use arrow::array::{
+    ArrayBuilder, ArrayRef, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListArray, ListBuilder, MapBuilder,
+    MapArray, PrimitiveArray, RecordBatch, StringBuilder, StructArray, TimestampNanosecondBuilder, UInt32Builder,
+    UInt64Builder,
+};
+use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::datatypes::{DataType, Field, Fields, TimestampNanosecondType};
+use arrow::error::ArrowError;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue, any_value::Value};
+use opentelemetry_proto::tonic::metrics::v1::{
+    Exemplar, exemplar, metric::Data, number_data_point, summary_data_point::ValueAtQuantile,
+};
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use xxhash_rust::xxh3::Xxh3;
+
+use crate::anyvalue::render_any_value;
+use crate::schema::{
+    TS_TZ, event_struct_fields, exemplar_struct_fields, link_struct_fields, logs_schema, metrics_schema,
+    quantile_struct_fields, spans_schema,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConvertError {
+    #[error("arrow error: {0}")]
+    Arrow(#[from] ArrowError),
+}
+
+/// Result of converting one export request.
+#[derive(Debug)]
+pub struct Converted {
+    pub batch: RecordBatch,
+    /// Number of rejected records (log records, spans, or data points).
+    pub rejected: u64,
+    /// Description of the first rejection, for the OTLP partial-success message.
+    pub first_error: Option<String>,
+}
+
+impl Converted {
+    pub fn accepted(&self) -> u64 {
+        self.batch.num_rows() as u64
+    }
+}
+
+#[derive(Default)]
+struct Rejections {
+    count: u64,
+    first: Option<String>,
+}
+
+impl Rejections {
+    fn reject(&mut self, msg: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(msg());
+        }
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s
+}
+
+fn ts(ns: u64) -> Option<i64> {
+    i64::try_from(ns).ok()
+}
+
+fn service_name(resource: Option<&Resource>) -> Option<&str> {
+    resource?.attributes.iter().find(|kv| kv.key == "service.name").and_then(|kv| match &kv.value {
+        Some(v) => match &v.value {
+            Some(Value::StringValue(s)) => Some(s.as_str()),
+            _ => None,
+        },
+        None => None,
+    })
+}
+
+fn non_empty(s: &str) -> Option<&str> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Builder for `Map<Utf8, Utf8>` attribute columns.
+struct AttrMap {
+    b: MapBuilder<StringBuilder, StringBuilder>,
+    scratch: String,
+}
+
+impl AttrMap {
+    fn new() -> Self {
+        Self { b: MapBuilder::new(None, StringBuilder::new(), StringBuilder::new()), scratch: String::new() }
+    }
+
+    fn append(&mut self, kvs: &[KeyValue]) -> Result<(), ArrowError> {
+        for kv in kvs {
+            self.b.keys().append_value(&kv.key);
+            match &kv.value {
+                Some(v) if v.value.is_some() => {
+                    self.scratch.clear();
+                    render_any_value(v, &mut self.scratch);
+                    self.b.values().append_value(&self.scratch);
+                }
+                _ => self.b.values().append_null(),
+            }
+        }
+        self.b.append(true)
+    }
+
+    fn finish(&mut self) -> MapArray {
+        self.b.finish()
+    }
+}
+
+fn ts_builder() -> TimestampNanosecondBuilder {
+    TimestampNanosecondBuilder::new().with_timezone(TS_TZ)
+}
+
+fn ts_array(v: Vec<i64>) -> PrimitiveArray<TimestampNanosecondType> {
+    PrimitiveArray::<TimestampNanosecondType>::new(ScalarBuffer::from(v), None).with_timezone(TS_TZ)
+}
+
+fn list_of_struct(fields: Fields, children: Vec<ArrayRef>, offsets: Vec<i32>) -> Result<ListArray, ArrowError> {
+    let values = StructArray::try_new(fields.clone(), children, None)?;
+    let item = Arc::new(Field::new("item", DataType::Struct(fields), true));
+    ListArray::try_new(item, OffsetBuffer::new(ScalarBuffer::from(offsets)), Arc::new(values), None)
+}
+
+struct ScopeInfo<'a> {
+    name: Option<&'a str>,
+    version: Option<&'a str>,
+    attributes: &'a [KeyValue],
+}
+
+fn scope_info(s: Option<&InstrumentationScope>) -> ScopeInfo<'_> {
+    match s {
+        Some(s) => ScopeInfo { name: non_empty(&s.name), version: non_empty(&s.version), attributes: &s.attributes },
+        None => ScopeInfo { name: None, version: None, attributes: &[] },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logs
+// ---------------------------------------------------------------------------
+
+pub fn convert_logs(req: &ExportLogsServiceRequest, ingest_ns: i64) -> Result<Converted, ConvertError> {
+    let mut rej = Rejections::default();
+    let mut timestamp = ts_builder();
+    let mut observed = ts_builder();
+    let mut service = StringBuilder::new();
+    let mut sev_num = Int32Builder::new();
+    let mut sev_text = StringBuilder::new();
+    let mut body = StringBuilder::new();
+    let mut trace_id = StringBuilder::new();
+    let mut span_id = StringBuilder::new();
+    let mut flags = UInt32Builder::new();
+    let mut event_name = StringBuilder::new();
+    let mut attrs = AttrMap::new();
+    let mut res_attrs = AttrMap::new();
+    let mut scope_name = StringBuilder::new();
+    let mut scope_version = StringBuilder::new();
+    let mut scope_attrs = AttrMap::new();
+    let mut dropped = UInt32Builder::new();
+    let mut scratch = String::new();
+
+    for rl in &req.resource_logs {
+        let resource = rl.resource.as_ref();
+        let svc = service_name(resource);
+        let rattrs: &[KeyValue] = resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]);
+        for sl in &rl.scope_logs {
+            let scope = scope_info(sl.scope.as_ref());
+            for lr in &sl.log_records {
+                if !(lr.trace_id.is_empty() || lr.trace_id.len() == 16) {
+                    rej.reject(|| format!("log record trace_id has invalid length {}", lr.trace_id.len()));
+                    continue;
+                }
+                if !(lr.span_id.is_empty() || lr.span_id.len() == 8) {
+                    rej.reject(|| format!("log record span_id has invalid length {}", lr.span_id.len()));
+                    continue;
+                }
+                let (Some(t), Some(o)) = (ts(lr.time_unix_nano), ts(lr.observed_time_unix_nano)) else {
+                    rej.reject(|| "log record timestamp out of range".into());
+                    continue;
+                };
+                let obs = if o != 0 { o } else { ingest_ns };
+                let time = if t != 0 { t } else { obs };
+                timestamp.append_value(time);
+                observed.append_value(obs);
+                service.append_option(svc);
+                sev_num.append_value(lr.severity_number);
+                sev_text.append_option(non_empty(&lr.severity_text));
+                match &lr.body {
+                    Some(b) if b.value.is_some() => {
+                        scratch.clear();
+                        render_any_value(b, &mut scratch);
+                        body.append_value(&scratch);
+                    }
+                    _ => body.append_null(),
+                }
+                if lr.trace_id.is_empty() || lr.trace_id.iter().all(|&b| b == 0) {
+                    trace_id.append_null();
+                } else {
+                    trace_id.append_value(hex_lower(&lr.trace_id));
+                }
+                if lr.span_id.is_empty() || lr.span_id.iter().all(|&b| b == 0) {
+                    span_id.append_null();
+                } else {
+                    span_id.append_value(hex_lower(&lr.span_id));
+                }
+                flags.append_value(lr.flags);
+                event_name.append_option(non_empty(&lr.event_name));
+                attrs.append(&lr.attributes)?;
+                res_attrs.append(rattrs)?;
+                scope_name.append_option(scope.name);
+                scope_version.append_option(scope.version);
+                scope_attrs.append(scope.attributes)?;
+                dropped.append_value(lr.dropped_attributes_count);
+            }
+        }
+    }
+
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(timestamp.finish()),
+        Arc::new(observed.finish()),
+        Arc::new(service.finish()),
+        Arc::new(sev_num.finish()),
+        Arc::new(sev_text.finish()),
+        Arc::new(body.finish()),
+        Arc::new(trace_id.finish()),
+        Arc::new(span_id.finish()),
+        Arc::new(flags.finish()),
+        Arc::new(event_name.finish()),
+        Arc::new(attrs.finish()),
+        Arc::new(res_attrs.finish()),
+        Arc::new(scope_name.finish()),
+        Arc::new(scope_version.finish()),
+        Arc::new(scope_attrs.finish()),
+        Arc::new(dropped.finish()),
+    ];
+    Ok(Converted { batch: RecordBatch::try_new(logs_schema(), cols)?, rejected: rej.count, first_error: rej.first })
+}
+
+// ---------------------------------------------------------------------------
+// Traces
+// ---------------------------------------------------------------------------
+
+fn valid_id(id: &[u8], len: usize) -> bool {
+    id.len() == len && id.iter().any(|&b| b != 0)
+}
+
+pub fn convert_spans(req: &ExportTraceServiceRequest, _ingest_ns: i64) -> Result<Converted, ConvertError> {
+    let mut rej = Rejections::default();
+    let mut trace_id = StringBuilder::new();
+    let mut span_id = StringBuilder::new();
+    let mut parent = StringBuilder::new();
+    let mut trace_state = StringBuilder::new();
+    let mut name = StringBuilder::new();
+    let mut kind = Int32Builder::new();
+    let mut start = ts_builder();
+    let mut end = ts_builder();
+    let mut duration = Int64Builder::new();
+    let mut status_code = Int32Builder::new();
+    let mut status_msg = StringBuilder::new();
+    let mut service = StringBuilder::new();
+    let mut flags = UInt32Builder::new();
+    let mut attrs = AttrMap::new();
+    let mut res_attrs = AttrMap::new();
+    let mut scope_name = StringBuilder::new();
+    let mut scope_version = StringBuilder::new();
+    let mut dropped_attrs = UInt32Builder::new();
+    let mut dropped_events = UInt32Builder::new();
+    let mut dropped_links = UInt32Builder::new();
+
+    // Flattened children of the `events` list.
+    let mut ev_off = vec![0i32];
+    let mut ev_time = Vec::new();
+    let mut ev_name = StringBuilder::new();
+    let mut ev_attrs = AttrMap::new();
+    let mut ev_dropped = UInt32Builder::new();
+    // Flattened children of the `links` list.
+    let mut ln_off = vec![0i32];
+    let mut ln_trace = StringBuilder::new();
+    let mut ln_span = StringBuilder::new();
+    let mut ln_state = StringBuilder::new();
+    let mut ln_attrs = AttrMap::new();
+    let mut ln_dropped = UInt32Builder::new();
+    let mut ln_flags = UInt32Builder::new();
+
+    for rs in &req.resource_spans {
+        let resource = rs.resource.as_ref();
+        let svc = service_name(resource);
+        let rattrs: &[KeyValue] = resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]);
+        for ss in &rs.scope_spans {
+            let scope = scope_info(ss.scope.as_ref());
+            'span: for sp in &ss.spans {
+                if !valid_id(&sp.trace_id, 16) {
+                    rej.reject(|| "span has invalid trace_id (must be 16 non-zero bytes)".into());
+                    continue;
+                }
+                if !valid_id(&sp.span_id, 8) {
+                    rej.reject(|| "span has invalid span_id (must be 8 non-zero bytes)".into());
+                    continue;
+                }
+                if !(sp.parent_span_id.is_empty() || sp.parent_span_id.len() == 8) {
+                    rej.reject(|| "span has invalid parent_span_id length".into());
+                    continue;
+                }
+                let (Some(st), Some(et)) = (ts(sp.start_time_unix_nano), ts(sp.end_time_unix_nano)) else {
+                    rej.reject(|| "span timestamp out of range".into());
+                    continue;
+                };
+                let mut ev_times = Vec::with_capacity(sp.events.len());
+                for e in &sp.events {
+                    match ts(e.time_unix_nano) {
+                        Some(t) => ev_times.push(t),
+                        None => {
+                            rej.reject(|| "span event timestamp out of range".into());
+                            continue 'span;
+                        }
+                    }
+                }
+                for l in &sp.links {
+                    if !valid_id(&l.trace_id, 16) || !valid_id(&l.span_id, 8) {
+                        rej.reject(|| "span link has invalid trace_id or span_id".into());
+                        continue 'span;
+                    }
+                }
+
+                trace_id.append_value(hex_lower(&sp.trace_id));
+                span_id.append_value(hex_lower(&sp.span_id));
+                if valid_id(&sp.parent_span_id, 8) {
+                    parent.append_value(hex_lower(&sp.parent_span_id));
+                } else {
+                    parent.append_null();
+                }
+                trace_state.append_option(non_empty(&sp.trace_state));
+                name.append_value(&sp.name);
+                kind.append_value(sp.kind);
+                start.append_value(st);
+                end.append_value(et);
+                duration.append_value(et.saturating_sub(st));
+                let (code, msg) = sp.status.as_ref().map(|s| (s.code, s.message.as_str())).unwrap_or((0, ""));
+                status_code.append_value(code);
+                status_msg.append_option(non_empty(msg));
+                service.append_option(svc);
+                flags.append_value(sp.flags);
+                attrs.append(&sp.attributes)?;
+                res_attrs.append(rattrs)?;
+                scope_name.append_option(scope.name);
+                scope_version.append_option(scope.version);
+                dropped_attrs.append_value(sp.dropped_attributes_count);
+                dropped_events.append_value(sp.dropped_events_count);
+                dropped_links.append_value(sp.dropped_links_count);
+
+                for (e, t) in sp.events.iter().zip(ev_times) {
+                    ev_time.push(t);
+                    ev_name.append_value(&e.name);
+                    ev_attrs.append(&e.attributes)?;
+                    ev_dropped.append_value(e.dropped_attributes_count);
+                }
+                ev_off.push(ev_time.len() as i32);
+                for l in &sp.links {
+                    ln_trace.append_value(hex_lower(&l.trace_id));
+                    ln_span.append_value(hex_lower(&l.span_id));
+                    ln_state.append_option(non_empty(&l.trace_state));
+                    ln_attrs.append(&l.attributes)?;
+                    ln_dropped.append_value(l.dropped_attributes_count);
+                    ln_flags.append_value(l.flags);
+                }
+                ln_off.push(ln_trace.len() as i32);
+            }
+        }
+    }
+
+    let events = list_of_struct(
+        event_struct_fields(),
+        vec![
+            Arc::new(ts_array(ev_time)),
+            Arc::new(ev_name.finish()),
+            Arc::new(ev_attrs.finish()),
+            Arc::new(ev_dropped.finish()),
+        ],
+        ev_off,
+    )?;
+    let links = list_of_struct(
+        link_struct_fields(),
+        vec![
+            Arc::new(ln_trace.finish()),
+            Arc::new(ln_span.finish()),
+            Arc::new(ln_state.finish()),
+            Arc::new(ln_attrs.finish()),
+            Arc::new(ln_dropped.finish()),
+            Arc::new(ln_flags.finish()),
+        ],
+        ln_off,
+    )?;
+
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(trace_id.finish()),
+        Arc::new(span_id.finish()),
+        Arc::new(parent.finish()),
+        Arc::new(trace_state.finish()),
+        Arc::new(name.finish()),
+        Arc::new(kind.finish()),
+        Arc::new(start.finish()),
+        Arc::new(end.finish()),
+        Arc::new(duration.finish()),
+        Arc::new(status_code.finish()),
+        Arc::new(status_msg.finish()),
+        Arc::new(service.finish()),
+        Arc::new(flags.finish()),
+        Arc::new(attrs.finish()),
+        Arc::new(res_attrs.finish()),
+        Arc::new(scope_name.finish()),
+        Arc::new(scope_version.finish()),
+        Arc::new(events),
+        Arc::new(links),
+        Arc::new(dropped_attrs.finish()),
+        Arc::new(dropped_events.finish()),
+        Arc::new(dropped_links.finish()),
+    ];
+    Ok(Converted { batch: RecordBatch::try_new(spans_schema(), cols)?, rejected: rej.count, first_error: rej.first })
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+/// Hash of the attributes in canonical (key-sorted) order.
+fn hash_attrs(h: &mut Xxh3, kvs: &[KeyValue], scratch: &mut String) {
+    let mut idx: Vec<usize> = (0..kvs.len()).collect();
+    idx.sort_by(|&a, &b| kvs[a].key.cmp(&kvs[b].key));
+    h.update(&(kvs.len() as u64).to_le_bytes());
+    for i in idx {
+        let kv = &kvs[i];
+        h.update(&(kv.key.len() as u64).to_le_bytes());
+        h.update(kv.key.as_bytes());
+        scratch.clear();
+        if let Some(v) = &kv.value {
+            render_any_value(v, scratch);
+        }
+        h.update(&(scratch.len() as u64).to_le_bytes());
+        h.update(scratch.as_bytes());
+    }
+}
+
+fn hash_str(h: &mut Xxh3, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+#[derive(Default)]
+struct ExpBuckets<'a> {
+    scale: i32,
+    zero_count: u64,
+    zero_threshold: f64,
+    pos_offset: i32,
+    pos: &'a [u64],
+    neg_offset: i32,
+    neg: &'a [u64],
+}
+
+#[derive(Default)]
+struct Point<'a> {
+    start_ns: u64,
+    time_ns: u64,
+    attrs: &'a [KeyValue],
+    flags: u32,
+    value_double: Option<f64>,
+    value_int: Option<i64>,
+    count: Option<u64>,
+    sum: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+    bucket_counts: Option<&'a [u64]>,
+    explicit_bounds: Option<&'a [f64]>,
+    exp: Option<ExpBuckets<'a>>,
+    quantiles: Option<&'a [ValueAtQuantile]>,
+    exemplars: &'a [Exemplar],
+}
+
+struct MetricCtx<'a> {
+    name: &'a str,
+    mtype: &'static str,
+    description: Option<&'a str>,
+    unit: Option<&'a str>,
+    temporality: i32,
+    is_monotonic: Option<bool>,
+    service: Option<&'a str>,
+    base_hash: Xxh3,
+    rattrs: &'a [KeyValue],
+    scope: &'a ScopeInfo<'a>,
+}
+
+struct MetricsBuilder {
+    rej: Rejections,
+    scratch: String,
+    name: StringBuilder,
+    mtype: StringBuilder,
+    description: StringBuilder,
+    unit: StringBuilder,
+    temporality: Int32Builder,
+    is_monotonic: BooleanBuilder,
+    service: StringBuilder,
+    series_id: UInt64Builder,
+    start: TimestampNanosecondBuilder,
+    time: TimestampNanosecondBuilder,
+    value_double: Float64Builder,
+    value_int: Int64Builder,
+    count: UInt64Builder,
+    sum: Float64Builder,
+    min: Float64Builder,
+    max: Float64Builder,
+    bucket_counts: ListBuilder<UInt64Builder>,
+    explicit_bounds: ListBuilder<Float64Builder>,
+    exp_scale: Int32Builder,
+    exp_zero_count: UInt64Builder,
+    exp_zero_threshold: Float64Builder,
+    exp_pos_offset: Int32Builder,
+    exp_pos: ListBuilder<UInt64Builder>,
+    exp_neg_offset: Int32Builder,
+    exp_neg: ListBuilder<UInt64Builder>,
+    q_off: Vec<i32>,
+    q_valid: Vec<bool>,
+    q_quantile: Float64Builder,
+    q_value: Float64Builder,
+    ex_off: Vec<i32>,
+    ex_time: Vec<i64>,
+    ex_double: Float64Builder,
+    ex_int: Int64Builder,
+    ex_trace: StringBuilder,
+    ex_span: StringBuilder,
+    ex_attrs: AttrMap,
+    flags: UInt32Builder,
+    attrs: AttrMap,
+    res_attrs: AttrMap,
+    scope_name: StringBuilder,
+    scope_version: StringBuilder,
+}
+
+impl MetricsBuilder {
+    fn new() -> Self {
+        Self {
+            rej: Rejections::default(),
+            scratch: String::new(),
+            name: StringBuilder::new(),
+            mtype: StringBuilder::new(),
+            description: StringBuilder::new(),
+            unit: StringBuilder::new(),
+            temporality: Int32Builder::new(),
+            is_monotonic: BooleanBuilder::new(),
+            service: StringBuilder::new(),
+            series_id: UInt64Builder::new(),
+            start: ts_builder(),
+            time: ts_builder(),
+            value_double: Float64Builder::new(),
+            value_int: Int64Builder::new(),
+            count: UInt64Builder::new(),
+            sum: Float64Builder::new(),
+            min: Float64Builder::new(),
+            max: Float64Builder::new(),
+            bucket_counts: ListBuilder::new(UInt64Builder::new()),
+            explicit_bounds: ListBuilder::new(Float64Builder::new()),
+            exp_scale: Int32Builder::new(),
+            exp_zero_count: UInt64Builder::new(),
+            exp_zero_threshold: Float64Builder::new(),
+            exp_pos_offset: Int32Builder::new(),
+            exp_pos: ListBuilder::new(UInt64Builder::new()),
+            exp_neg_offset: Int32Builder::new(),
+            exp_neg: ListBuilder::new(UInt64Builder::new()),
+            q_off: vec![0],
+            q_valid: Vec::new(),
+            q_quantile: Float64Builder::new(),
+            q_value: Float64Builder::new(),
+            ex_off: vec![0],
+            ex_time: Vec::new(),
+            ex_double: Float64Builder::new(),
+            ex_int: Int64Builder::new(),
+            ex_trace: StringBuilder::new(),
+            ex_span: StringBuilder::new(),
+            ex_attrs: AttrMap::new(),
+            flags: UInt32Builder::new(),
+            attrs: AttrMap::new(),
+            res_attrs: AttrMap::new(),
+            scope_name: StringBuilder::new(),
+            scope_version: StringBuilder::new(),
+        }
+    }
+
+    fn push(&mut self, m: &MetricCtx<'_>, p: Point<'_>) -> Result<(), ArrowError> {
+        let (Some(start), Some(time)) = (ts(p.start_ns), ts(p.time_ns)) else {
+            self.rej.reject(|| format!("metric {}: data point timestamp out of range", m.name));
+            return Ok(());
+        };
+        if time == 0 {
+            self.rej.reject(|| format!("metric {}: data point has no timestamp", m.name));
+            return Ok(());
+        }
+        let mut ex_times = Vec::with_capacity(p.exemplars.len());
+        for e in p.exemplars {
+            let ok = ts(e.time_unix_nano).filter(|_| {
+                (e.trace_id.is_empty() || e.trace_id.len() == 16) && (e.span_id.is_empty() || e.span_id.len() == 8)
+            });
+            match ok {
+                Some(t) => ex_times.push(t),
+                None => {
+                    self.rej.reject(|| format!("metric {}: invalid exemplar", m.name));
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut h = m.base_hash.clone();
+        hash_attrs(&mut h, p.attrs, &mut self.scratch);
+        self.series_id.append_value(h.digest());
+
+        self.name.append_value(m.name);
+        self.mtype.append_value(m.mtype);
+        self.description.append_option(m.description);
+        self.unit.append_option(m.unit);
+        self.temporality.append_value(m.temporality);
+        self.is_monotonic.append_option(m.is_monotonic);
+        self.service.append_option(m.service);
+        self.start.append_option(if start == 0 { None } else { Some(start) });
+        self.time.append_value(time);
+        self.value_double.append_option(p.value_double);
+        self.value_int.append_option(p.value_int);
+        self.count.append_option(p.count);
+        self.sum.append_option(p.sum);
+        self.min.append_option(p.min);
+        self.max.append_option(p.max);
+        match p.bucket_counts {
+            Some(b) => {
+                self.bucket_counts.values().append_slice(b);
+                self.bucket_counts.append(true);
+            }
+            None => self.bucket_counts.append(false),
+        }
+        match p.explicit_bounds {
+            Some(b) => {
+                self.explicit_bounds.values().append_slice(b);
+                self.explicit_bounds.append(true);
+            }
+            None => self.explicit_bounds.append(false),
+        }
+        match &p.exp {
+            Some(e) => {
+                self.exp_scale.append_value(e.scale);
+                self.exp_zero_count.append_value(e.zero_count);
+                self.exp_zero_threshold.append_value(e.zero_threshold);
+                self.exp_pos_offset.append_value(e.pos_offset);
+                self.exp_pos.values().append_slice(e.pos);
+                self.exp_pos.append(true);
+                self.exp_neg_offset.append_value(e.neg_offset);
+                self.exp_neg.values().append_slice(e.neg);
+                self.exp_neg.append(true);
+            }
+            None => {
+                self.exp_scale.append_null();
+                self.exp_zero_count.append_null();
+                self.exp_zero_threshold.append_null();
+                self.exp_pos_offset.append_null();
+                self.exp_pos.append(false);
+                self.exp_neg_offset.append_null();
+                self.exp_neg.append(false);
+            }
+        }
+        match p.quantiles {
+            Some(qs) => {
+                for q in qs {
+                    self.q_quantile.append_value(q.quantile);
+                    self.q_value.append_value(q.value);
+                }
+                self.q_valid.push(true);
+            }
+            None => self.q_valid.push(false),
+        }
+        self.q_off.push(self.q_quantile.len() as i32);
+        for (e, t) in p.exemplars.iter().zip(ex_times) {
+            self.ex_time.push(t);
+            match e.value {
+                Some(exemplar::Value::AsDouble(d)) => {
+                    self.ex_double.append_value(d);
+                    self.ex_int.append_null();
+                }
+                Some(exemplar::Value::AsInt(i)) => {
+                    self.ex_double.append_null();
+                    self.ex_int.append_value(i);
+                }
+                None => {
+                    self.ex_double.append_null();
+                    self.ex_int.append_null();
+                }
+            }
+            self.ex_trace.append_option(if e.trace_id.is_empty() { None } else { Some(hex_lower(&e.trace_id)) });
+            self.ex_span.append_option(if e.span_id.is_empty() { None } else { Some(hex_lower(&e.span_id)) });
+            self.ex_attrs.append(&e.filtered_attributes)?;
+        }
+        self.ex_off.push(self.ex_time.len() as i32);
+        self.flags.append_value(p.flags);
+        self.attrs.append(p.attrs)?;
+        self.res_attrs.append(m.rattrs)?;
+        self.scope_name.append_option(m.scope.name);
+        self.scope_version.append_option(m.scope.version);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Converted, ConvertError> {
+        let quantiles = {
+            let fields = quantile_struct_fields();
+            let values = StructArray::try_new(
+                fields.clone(),
+                vec![Arc::new(self.q_quantile.finish()), Arc::new(self.q_value.finish())],
+                None,
+            )?;
+            let item = Arc::new(Field::new("item", DataType::Struct(fields), true));
+            ListArray::try_new(
+                item,
+                OffsetBuffer::new(ScalarBuffer::from(self.q_off)),
+                Arc::new(values),
+                Some(NullBuffer::from(self.q_valid)),
+            )?
+        };
+        let exemplars = list_of_struct(
+            exemplar_struct_fields(),
+            vec![
+                Arc::new(ts_array(self.ex_time)),
+                Arc::new(self.ex_double.finish()),
+                Arc::new(self.ex_int.finish()),
+                Arc::new(self.ex_trace.finish()),
+                Arc::new(self.ex_span.finish()),
+                Arc::new(self.ex_attrs.finish()),
+            ],
+            self.ex_off,
+        )?;
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(self.name.finish()),
+            Arc::new(self.mtype.finish()),
+            Arc::new(self.description.finish()),
+            Arc::new(self.unit.finish()),
+            Arc::new(self.temporality.finish()),
+            Arc::new(self.is_monotonic.finish()),
+            Arc::new(self.service.finish()),
+            Arc::new(self.series_id.finish()),
+            Arc::new(self.start.finish()),
+            Arc::new(self.time.finish()),
+            Arc::new(self.value_double.finish()),
+            Arc::new(self.value_int.finish()),
+            Arc::new(self.count.finish()),
+            Arc::new(self.sum.finish()),
+            Arc::new(self.min.finish()),
+            Arc::new(self.max.finish()),
+            Arc::new(self.bucket_counts.finish()),
+            Arc::new(self.explicit_bounds.finish()),
+            Arc::new(self.exp_scale.finish()),
+            Arc::new(self.exp_zero_count.finish()),
+            Arc::new(self.exp_zero_threshold.finish()),
+            Arc::new(self.exp_pos_offset.finish()),
+            Arc::new(self.exp_pos.finish()),
+            Arc::new(self.exp_neg_offset.finish()),
+            Arc::new(self.exp_neg.finish()),
+            Arc::new(quantiles),
+            Arc::new(exemplars),
+            Arc::new(self.flags.finish()),
+            Arc::new(self.attrs.finish()),
+            Arc::new(self.res_attrs.finish()),
+            Arc::new(self.scope_name.finish()),
+            Arc::new(self.scope_version.finish()),
+        ];
+        Ok(Converted {
+            batch: RecordBatch::try_new(metrics_schema(), cols)?,
+            rejected: self.rej.count,
+            first_error: self.rej.first,
+        })
+    }
+}
+
+pub fn convert_metrics(req: &ExportMetricsServiceRequest, _ingest_ns: i64) -> Result<Converted, ConvertError> {
+    let mut b = MetricsBuilder::new();
+    let mut scratch = String::new();
+    for rm in &req.resource_metrics {
+        let resource = rm.resource.as_ref();
+        let svc = service_name(resource);
+        let rattrs: &[KeyValue] = resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]);
+        let mut res_hash = Xxh3::new();
+        hash_attrs(&mut res_hash, rattrs, &mut scratch);
+        for sm in &rm.scope_metrics {
+            let scope = scope_info(sm.scope.as_ref());
+            let mut scope_hash = res_hash.clone();
+            hash_str(&mut scope_hash, scope.name.unwrap_or(""));
+            hash_str(&mut scope_hash, scope.version.unwrap_or(""));
+            for metric in &sm.metrics {
+                let Some(data) = &metric.data else {
+                    // A metric without data carries no data points; nothing to store or reject.
+                    continue;
+                };
+                let (mtype, temporality, is_monotonic) = match data {
+                    Data::Gauge(_) => ("gauge", 0, None),
+                    Data::Sum(s) => ("sum", s.aggregation_temporality, Some(s.is_monotonic)),
+                    Data::Histogram(h) => ("histogram", h.aggregation_temporality, None),
+                    Data::ExponentialHistogram(h) => ("exponential_histogram", h.aggregation_temporality, None),
+                    Data::Summary(_) => ("summary", 0, None),
+                };
+                let mut base_hash = scope_hash.clone();
+                hash_str(&mut base_hash, &metric.name);
+                hash_str(&mut base_hash, mtype);
+                hash_str(&mut base_hash, &metric.unit);
+                let ctx = MetricCtx {
+                    name: &metric.name,
+                    mtype,
+                    description: non_empty(&metric.description),
+                    unit: non_empty(&metric.unit),
+                    temporality,
+                    is_monotonic,
+                    service: svc,
+                    base_hash,
+                    rattrs,
+                    scope: &scope,
+                };
+                if metric.name.is_empty() {
+                    let n = match data {
+                        Data::Gauge(g) => g.data_points.len(),
+                        Data::Sum(s) => s.data_points.len(),
+                        Data::Histogram(h) => h.data_points.len(),
+                        Data::ExponentialHistogram(h) => h.data_points.len(),
+                        Data::Summary(s) => s.data_points.len(),
+                    };
+                    for _ in 0..n {
+                        b.rej.reject(|| "metric has empty name".into());
+                    }
+                    continue;
+                }
+                match data {
+                    Data::Gauge(g) => push_number_points(&mut b, &ctx, &g.data_points)?,
+                    Data::Sum(s) => push_number_points(&mut b, &ctx, &s.data_points)?,
+                    Data::Histogram(h) => {
+                        for dp in &h.data_points {
+                            if !dp.bucket_counts.is_empty() && dp.bucket_counts.len() != dp.explicit_bounds.len() + 1
+                            {
+                                b.rej.reject(|| {
+                                    format!("histogram {}: bucket_counts length must be bounds + 1", metric.name)
+                                });
+                                continue;
+                            }
+                            b.push(
+                                &ctx,
+                                Point {
+                                    start_ns: dp.start_time_unix_nano,
+                                    time_ns: dp.time_unix_nano,
+                                    attrs: &dp.attributes,
+                                    flags: dp.flags,
+                                    count: Some(dp.count),
+                                    sum: dp.sum,
+                                    min: dp.min,
+                                    max: dp.max,
+                                    bucket_counts: Some(&dp.bucket_counts),
+                                    explicit_bounds: Some(&dp.explicit_bounds),
+                                    exemplars: &dp.exemplars,
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
+                    }
+                    Data::ExponentialHistogram(h) => {
+                        for dp in &h.data_points {
+                            let pos = dp.positive.as_ref();
+                            let neg = dp.negative.as_ref();
+                            b.push(
+                                &ctx,
+                                Point {
+                                    start_ns: dp.start_time_unix_nano,
+                                    time_ns: dp.time_unix_nano,
+                                    attrs: &dp.attributes,
+                                    flags: dp.flags,
+                                    count: Some(dp.count),
+                                    sum: dp.sum,
+                                    min: dp.min,
+                                    max: dp.max,
+                                    exp: Some(ExpBuckets {
+                                        scale: dp.scale,
+                                        zero_count: dp.zero_count,
+                                        zero_threshold: dp.zero_threshold,
+                                        pos_offset: pos.map_or(0, |p| p.offset),
+                                        pos: pos.map_or(&[][..], |p| &p.bucket_counts),
+                                        neg_offset: neg.map_or(0, |p| p.offset),
+                                        neg: neg.map_or(&[][..], |p| &p.bucket_counts),
+                                    }),
+                                    exemplars: &dp.exemplars,
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
+                    }
+                    Data::Summary(s) => {
+                        for dp in &s.data_points {
+                            b.push(
+                                &ctx,
+                                Point {
+                                    start_ns: dp.start_time_unix_nano,
+                                    time_ns: dp.time_unix_nano,
+                                    attrs: &dp.attributes,
+                                    flags: dp.flags,
+                                    count: Some(dp.count),
+                                    sum: Some(dp.sum),
+                                    quantiles: Some(&dp.quantile_values),
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    b.finish()
+}
+
+fn push_number_points(
+    b: &mut MetricsBuilder,
+    ctx: &MetricCtx<'_>,
+    points: &[opentelemetry_proto::tonic::metrics::v1::NumberDataPoint],
+) -> Result<(), ArrowError> {
+    for dp in points {
+        let (vd, vi) = match dp.value {
+            Some(number_data_point::Value::AsDouble(d)) => (Some(d), None),
+            Some(number_data_point::Value::AsInt(i)) => (None, Some(i)),
+            None => {
+                b.rej.reject(|| format!("metric {}: number data point has no value", ctx.name));
+                continue;
+            }
+        };
+        b.push(
+            ctx,
+            Point {
+                start_ns: dp.start_time_unix_nano,
+                time_ns: dp.time_unix_nano,
+                attrs: &dp.attributes,
+                flags: dp.flags,
+                value_double: vd,
+                value_int: vi,
+                exemplars: &dp.exemplars,
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
