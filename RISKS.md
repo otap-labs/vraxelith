@@ -22,6 +22,6 @@ described), **Accepted** (known limitation, documented).
 | R-15 | Compaction reads all inputs into memory (bounded by `max_input_bytes`) | Memory spikes during compaction | Mitigated | Bounded by config; streaming k-way merge later |
 | R-16 | OTLP/HTTP JSON and invalid-UTF-8 replacement (spec: replace, prost: reject) are not supported | Some clients' requests are rejected as a whole | Accepted | Documented in `docs/design/otlp.md`; implement JSON in Phase 5 |
 | R-17 | Single node: no replication | Host or disk loss loses data since last backup | Accepted until Phase 8 | Backups via admin API; replication design in Phase 8 |
-| R-18 | Project licence undecided | Blocks external distribution | Open — owner decision | See `docs/research/competitive-analysis.md` Part 3 |
+| R-18 | Project licence | — | **Resolved** | Apache-2.0 chosen; `LICENSE`, `NOTICE` added |
 | R-19 | DataFusion/Arrow upgrade cadence (monthly majors) | Maintenance cost, API churn | Accepted | Pin versions; upgrade deliberately with full test suite |
 | R-20 | Query cancellation is tested at API level (timeout, abort) but CPU release after cancel is not measured | Cancelled queries may keep consuming CPU briefly | Open | Measure with CPU accounting in the benchmark harness |

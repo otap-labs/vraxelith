@@ -3,12 +3,12 @@
 ## Workspace layout and dependency direction
 
 ```text
-tdb-wal      (no internal deps)        WAL: framing, group commit, recovery
-tdb-model    (no internal deps)        Arrow schemas, OTLP→Arrow, synthetic data
-tdb-storage  → tdb-wal, tdb-model      Engine: memtables, segments, manifest, maintenance
-tdb-query    → tdb-storage, tdb-model  DataFusion TableProvider, pruning, limits
-tdb-server   → storage, query, model   Binary `tdb`: OTLP gRPC/HTTP, HTTP API, auth, TLS
-tdb-bench    → storage, query, model   Benchmark harness
+vraxelith-wal      (no internal deps)        WAL: framing, group commit, recovery
+vraxelith-model    (no internal deps)        Arrow schemas, OTLP→Arrow, synthetic data
+vraxelith-storage  → vraxelith-wal, vraxelith-model      Engine: memtables, segments, manifest, maintenance
+vraxelith-query    → vraxelith-storage, vraxelith-model  DataFusion TableProvider, pruning, limits
+vraxelith-server   → storage, query, model   Binary `vraxelith`: OTLP gRPC/HTTP, HTTP API, auth, TLS
+vraxelith-bench    → storage, query, model   Benchmark harness
 ```
 
 Keep the direction acyclic: storage must not depend on query or server.
@@ -19,13 +19,13 @@ Keep the direction acyclic: storage must not depend on query or server.
 source scripts/env.sh                  # always: keeps caches/temp inside the repo
 cargo build --workspace
 cargo test --workspace                 # ~2–3 min after the first build
-cargo test -p tdb-storage --test crash # fault injection only
-cargo test -p tdb-server --test kill9 -- --nocapture
+cargo test -p vraxelith-storage --test crash # fault injection only
+cargo test -p vraxelith-server --test kill9 -- --nocapture
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
 
-`TDB_KEEP=1` keeps the kill -9 test's data directory for inspection.
+`VRAXELITH_KEEP=1` keeps the kill -9 test's data directory for inspection.
 
 ## Invariants to preserve (read before changing storage code)
 
@@ -69,10 +69,10 @@ cargo fmt --all
 
 | Structure | Version marker | Location |
 |---|---|---|
-| WAL segment | magic `TDBWAL\0\x01` + `FORMAT_VERSION` | `tdb-wal/src/format.rs` |
-| WAL payload | `PAYLOAD_VERSION`, `CONVERTER_VERSION` | `tdb-storage/src/payload.rs` |
-| Manifest | envelope magic + `format_version` | `tdb-storage/src/manifest.rs` |
-| Segment | Parquet + `created_by = telemetry-db <ver>` + embedded Arrow schema | `segment.rs` |
-| Trace filter | magic `TDBTFLT1` | `segment.rs` |
+| WAL segment | magic `VRXWAL\0\x01` + `FORMAT_VERSION` | `vraxelith-wal/src/format.rs` |
+| WAL payload | `PAYLOAD_VERSION`, `CONVERTER_VERSION` | `vraxelith-storage/src/payload.rs` |
+| Manifest | envelope magic + `format_version` | `vraxelith-storage/src/manifest.rs` |
+| Segment | Parquet + `created_by = vraxelith <ver>` + embedded Arrow schema | `segment.rs` |
+| Trace filter | magic `VRXTFLT1` | `segment.rs` |
 
 Readers must reject versions newer than they understand.

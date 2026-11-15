@@ -1,6 +1,7 @@
-# telemetry-db
+# Vraxelith
 
-A Rust-native database for OpenTelemetry logs, traces, and metrics.
+**Vraxelith** (*VRAK-seh-lith*, /ˈvræk.sə.lɪθ/) is a Rust-native database
+for OpenTelemetry logs, traces, and metrics.
 
 **Status: pre-release, not production-ready.** See
 [`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md) for exactly what is
@@ -28,13 +29,13 @@ implemented, tested, and benchmarked.
 
 ```bash
 source scripts/env.sh            # repo-local cargo cache and temp dir
-cargo build --release -p tdb-server
-cat > /tmp/tdb.toml <<'EOF'
-data_dir = "/tmp/tdb-data"
+cargo build --release -p vraxelith-server
+cat > /tmp/vraxelith.toml <<'EOF'
+data_dir = "/tmp/vraxelith-data"
 [auth]
 mode = "none"   # development only
 EOF
-./target/release/tdb serve --config /tmp/tdb.toml
+./target/release/vraxelith serve --config /tmp/vraxelith.toml
 # send OTLP to localhost:4317 (gRPC) or localhost:4318 (HTTP), then:
 curl -s -d '{"sql":"SELECT service_name, count(*) FROM spans GROUP BY 1"}' localhost:4318/api/v1/query
 ```
@@ -46,12 +47,12 @@ Production configuration, Docker, backups, and upgrades:
 
 | Path | Contents |
 |---|---|
-| `crates/tdb-wal` | Write-ahead log |
-| `crates/tdb-model` | Arrow schemas, OTLP→Arrow conversion, synthetic data |
-| `crates/tdb-storage` | Engine: memtables, segments, manifest, flush, compaction, retention, recovery |
-| `crates/tdb-query` | DataFusion integration, pruning, query limits |
-| `crates/tdb-server` | `tdb` binary: OTLP, HTTP API, auth, TLS, admin |
-| `crates/tdb-bench` | Benchmark harness |
+| `crates/vraxelith-wal` | Write-ahead log |
+| `crates/vraxelith-model` | Arrow schemas, OTLP→Arrow conversion, synthetic data |
+| `crates/vraxelith-storage` | Engine: memtables, segments, manifest, flush, compaction, retention, recovery |
+| `crates/vraxelith-query` | DataFusion integration, pruning, query limits |
+| `crates/vraxelith-server` | `vraxelith` binary: OTLP, HTTP API, auth, TLS, admin |
+| `crates/vraxelith-bench` | Benchmark harness |
 | `docs/research` | Literature review, system comparisons, trade-offs, competitive and licence analysis |
 | `docs/design` | Storage engine, query, data model, OTLP behaviour |
 | `docs/adr` | Architecture decision records |
@@ -63,13 +64,21 @@ Production configuration, Docker, backups, and upgrades:
 source scripts/env.sh
 cargo test --workspace            # unit, property, fault-injection, kill -9 tests
 cargo clippy --workspace --all-targets
-cargo run --release -p tdb-bench -- --dir /path/on/disk/bench --out bench-results/run.json
+cargo run --release -p vraxelith-bench -- --dir /path/on/disk/bench --out bench-results/run.json
 ```
 
 See [`docs/developer-guide.md`](docs/developer-guide.md).
 
+## About the name
+
+*Vraxelith* (*VRAK-seh-lith*) is an invented word. The ending *-lith* comes
+from the Greek *lithos*, "stone", as in *monolith*: your telemetry, written in
+stone. Data is stored in immutable segments behind a crash-safe write-ahead
+log, so once Vraxelith acknowledges a write, it stays written.
+
 ## Licence
 
-Not yet decided (see `DECISIONS.md`). Third-party dependencies are listed with
-licences in `docs/research/competitive-analysis.md` Part 3; none impose
-copyleft obligations on this code.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE).
+Unless you explicitly state otherwise, any contribution you submit for
+inclusion in this project is licensed under Apache-2.0, without additional
+terms or conditions.

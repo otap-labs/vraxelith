@@ -1,7 +1,7 @@
 # Data Model and OTLP Mapping
 
-Schemas are defined in `crates/tdb-model/src/schema.rs`; conversion in
-`crates/tdb-model/src/convert.rs`. All timestamps are
+Schemas are defined in `crates/vraxelith-model/src/schema.rs`; conversion in
+`crates/vraxelith-model/src/convert.rs`. All timestamps are
 `Timestamp(Nanosecond, "UTC")`. Ids are lowercase hex strings.
 
 ## Tables

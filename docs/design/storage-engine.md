@@ -3,7 +3,7 @@
 This document explains the single-node storage engine: the theory it relies
 on, the on-disk formats, the concurrency model, and the crash-recovery
 protocol, with worked failure scenarios. Code references are to
-`crates/tdb-wal` and `crates/tdb-storage`.
+`crates/vraxelith-wal` and `crates/vraxelith-storage`.
 
 ## 1. Background theory
 
@@ -198,7 +198,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 
 | # | Crash point | State on disk | Recovery result | Test |
 |---|---|---|---|---|
-| F1 | Before WAL fsync completes | Record possibly partially written | Torn tail truncated; request was never acknowledged; client retries | `tdb-wal` `arbitrary_truncation_recovers_a_prefix`, `io_failures_poison...` |
+| F1 | Before WAL fsync completes | Record possibly partially written | Torn tail truncated; request was never acknowledged; client retries | `vraxelith-wal` `arbitrary_truncation_recovers_a_prefix`, `io_failures_poison...` |
 | F2 | After WAL fsync, before reply | Record durable | Replayed; client may retry → duplicate rows (at-least-once, see R-04) | `kill9` |
 | F3 | During segment write (before rename) | `*.parquet.tmp` | Orphan deleted; records replayed from WAL | `crash.rs` `segment-before-sync` |
 | F4 | After segment rename, before manifest rename | Unreferenced `.parquet` | Orphan deleted; records replayed | `crash.rs` `manifest-before-rename` |
@@ -206,7 +206,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F6 | During compaction before publish | Output orphan, inputs live | Orphan deleted; inputs intact | `crash.rs` `compaction-before-write` |
 | F7 | After compaction publish, before input deletion | Inputs unreferenced | Inputs deleted as orphans | `crash.rs` (compaction, `manifest-after-rename`) |
 | F8 | `fsync` returns EIO | Unknown | WAL poisoned → engine read-only, readiness fails; restart recovers from disk | `wal_fsync_failure_makes_engine_read_only_and_recovers` |
-| F9 | SIGKILL at arbitrary times under concurrent load | Any of the above | All acknowledged traces present exactly once | `tdb-server/tests/kill9.rs` |
+| F9 | SIGKILL at arbitrary times under concurrent load | Any of the above | All acknowledged traces present exactly once | `vraxelith-server/tests/kill9.rs` |
 | F10 | Bit flip in a segment | Corrupt file | Detected by `verify` (CRC + decode) | `corrupt_segment_is_detected_by_verify` |
 | F11 | Bit flip in a sealed WAL segment | Corrupt record | Startup refuses with corruption error | `corruption_in_sealed_segment_is_an_error` |
 

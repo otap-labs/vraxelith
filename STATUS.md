@@ -34,12 +34,12 @@ _Last updated: 2026-11-14._ Checkpoint for continuing work in a new session.
 2. R-02: track WAL synced offset so in-region corruption is reported.
 3. Disk-full tests, fuzzing, soak test (release gates).
 4. Trace-by-id scaling at 10³–10⁴ segments (ADR-0004 revisit).
-5. Licence decision (owner).
+5. Make the repository public once ready (licence: Apache-2.0).
 
 ## How to resume
 
 ```bash
-cd telemetry-db && source scripts/env.sh   # repo-local CARGO_HOME, TMPDIR
+cd vraxelith && source scripts/env.sh   # repo-local CARGO_HOME, TMPDIR
 cargo test --workspace
 ```
 

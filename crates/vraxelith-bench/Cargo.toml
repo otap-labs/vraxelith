@@ -1,0 +1,21 @@
+[package]
+name = "vraxelith-bench"
+description = "Reproducible benchmark harness for Vraxelith"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vraxelith-storage = { path = "../vraxelith-storage" }
+vraxelith-query = { path = "../vraxelith-query" }
+vraxelith-model = { path = "../vraxelith-model" }
+arrow.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"

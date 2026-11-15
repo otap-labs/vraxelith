@@ -6,22 +6,22 @@
 
 ```bash
 source scripts/env.sh                        # keeps cargo caches inside the repo
-cargo build --release --locked -p tdb-server # binary: target/release/tdb
+cargo build --release --locked -p vraxelith-server # binary: target/release/vraxelith
 ```
 
 ### Docker
 
 ```bash
-export TDB_INGEST_KEY=$(openssl rand -hex 24) TDB_QUERY_KEY=$(openssl rand -hex 24) TDB_ADMIN_KEY=$(openssl rand -hex 24)
+export VRAXELITH_INGEST_KEY=$(openssl rand -hex 24) VRAXELITH_QUERY_KEY=$(openssl rand -hex 24) VRAXELITH_ADMIN_KEY=$(openssl rand -hex 24)
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-The image runs as uid 10001, stores data in the `/var/lib/tdb` volume, and
-uses `deploy/tdb.toml`.
+The image runs as uid 10001, stores data in the `/var/lib/vraxelith` volume, and
+uses `deploy/vraxelith.toml`.
 
 ## Configuration
 
-`tdb check-config --config tdb.toml` validates a file without starting the
+`vraxelith check-config --config vraxelith.toml` validates a file without starting the
 server (unknown keys are errors). Key sections (defaults in parentheses):
 
 | Key | Meaning |
@@ -48,8 +48,8 @@ server (unknown keys are errors). Key sections (defaults in parentheses):
 ### API keys
 
 ```bash
-tdb gen-key                      # prints a random key and its sha256
-echo -n "$KEY" | tdb hash-key    # sha256 of an existing key
+vraxelith gen-key                      # prints a random key and its sha256
+echo -n "$KEY" | vraxelith hash-key    # sha256 of an existing key
 ```
 
 Put only the `sha256` in the config, or reference an environment variable
@@ -62,9 +62,9 @@ Any OTLP exporter works. OpenTelemetry Collector example:
 
 ```yaml
 exporters:
-  otlp/tdb:
-    endpoint: tdb.example.com:4317
-    headers: { authorization: "Bearer ${env:TDB_INGEST_KEY}" }
+  otlp/vraxelith:
+    endpoint: vraxelith.example.com:4317
+    headers: { authorization: "Bearer ${env:VRAXELITH_INGEST_KEY}" }
     compression: gzip
     retry_on_failure: { enabled: true }
     sending_queue: { enabled: true }
@@ -76,9 +76,9 @@ Unsupported: OTLP/HTTP JSON (415). See `docs/design/otlp.md`.
 ## Querying
 
 ```bash
-curl -s -H "authorization: Bearer $TDB_QUERY_KEY" -H 'content-type: application/json' \
+curl -s -H "authorization: Bearer $VRAXELITH_QUERY_KEY" -H 'content-type: application/json' \
   -d '{"sql":"SELECT service_name, count(*) FROM spans GROUP BY 1"}' http://localhost:4318/api/v1/query
-curl -s -H "authorization: Bearer $TDB_QUERY_KEY" http://localhost:4318/api/v1/traces/<32-hex trace id>
+curl -s -H "authorization: Bearer $VRAXELITH_QUERY_KEY" http://localhost:4318/api/v1/traces/<32-hex trace id>
 ```
 
 Tables: `logs`, `spans`, `metrics` (schemas in `docs/design/data-model.md`).
@@ -87,18 +87,18 @@ Attributes are maps: `attributes['http.route']`. SQL is read-only.
 ## Monitoring
 
 `GET /metrics` (admin key) exposes Prometheus text: engine gauges
-(`tdb_engine_*`: ingested/rejected rows, memtable bytes, segments, WAL
-segments, compactions, `tdb_engine_fatal`), ingest request counters by
+(`vraxelith_engine_*`: ingested/rejected rows, memtable bytes, segments, WAL
+segments, compactions, `vraxelith_engine_fatal`), ingest request counters by
 transport/signal/outcome, latency summaries, auth failures.
 
 Alert on:
 
-* `tdb_engine_fatal == 1` or `/health/ready` ≠ 200 — engine is read-only after
+* `vraxelith_engine_fatal == 1` or `/health/ready` ≠ 200 — engine is read-only after
   an I/O error. **Restart** the process (after checking the disk); recovery
   re-reads state from disk.
-* `tdb_engine_backpressure_rejections` increasing — memtables are full; flush
+* `vraxelith_engine_backpressure_rejections` increasing — memtables are full; flush
   is not keeping up or memory budget is too small.
-* `tdb_engine_wal_segments` growing without bound — flushes are failing.
+* `vraxelith_engine_wal_segments` growing without bound — flushes are failing.
 * Disk usage of `data_dir`.
 
 Audit events are logged on the `audit` target (authorization failures,
@@ -120,7 +120,7 @@ formats.
 ## Backup and restore
 
 ```bash
-curl -X POST -H "authorization: Bearer $TDB_ADMIN_KEY" -H 'content-type: application/json' \
+curl -X POST -H "authorization: Bearer $VRAXELITH_ADMIN_KEY" -H 'content-type: application/json' \
   -d '{"name":"2026-11-14"}' http://localhost:4318/admin/backup
 ```
 
@@ -139,17 +139,17 @@ safe, but deleting live data (retention) does not free space held by backups.
 
 * Online: `POST /admin/verify` (admin) — verifies CRC32C and decodes every
   segment; returns a JSON report; HTTP 500 if errors were found.
-* Offline: `tdb verify --config tdb.toml` (server must be stopped; the data
+* Offline: `vraxelith verify --config vraxelith.toml` (server must be stopped; the data
   directory is locked by the running server).
 
 ## Recovery and troubleshooting
 
 | Symptom | Cause | Action |
 |---|---|---|
-| `data directory ... is in use by another process` | Another `tdb` holds the lock | Stop the other process |
+| `data directory ... is in use by another process` | Another `vraxelith` holds the lock | Stop the other process |
 | Startup error `WAL corruption ... in <file>` (not the last file) | Media corruption in a sealed WAL segment | Restore from backup, or (accepting loss) move the damaged WAL file and later ones aside |
 | Startup warning `truncating torn tail` | Crash during a WAL write | None; truncated bytes were never acknowledged |
-| `segment ... has N bytes, manifest says M` | Segment file damaged or replaced | Restore that file from backup; `tdb verify` |
-| 503 with `Retry-After` on ingest | Memory budget exceeded or engine read-only | Check `/health/ready`, disk, `tdb_engine_memtable_bytes` |
+| `segment ... has N bytes, manifest says M` | Segment file damaged or replaced | Restore that file from backup; `vraxelith verify` |
+| 503 with `Retry-After` on ingest | Memory budget exceeded or engine read-only | Check `/health/ready`, disk, `vraxelith_engine_memtable_bytes` |
 | Queries return 413 | Result above `query.max_result_rows` | Add `LIMIT` or aggregate |
 | Queries return 429 | `max_concurrent_queries` reached | Retry, or raise the limit if memory allows |

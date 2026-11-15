@@ -1,0 +1,292 @@
+//! The manifest: the single source of truth for which segment files are live.
+//!
+//! The manifest is a JSON document wrapped in a checksummed envelope and
+//! replaced atomically:
+//!
+//! 1. write `MANIFEST.tmp`, `fsync` it;
+//! 2. `rename("MANIFEST.tmp", "MANIFEST")`;
+//! 3. `fsync` the data directory.
+//!
+//! After step 3 the new manifest is durable. A crash before step 2 leaves the
+//! old manifest in place; the temp file is removed on startup. Segment files
+//! are always fully written and synced *before* a manifest that references them
+//! is published, so a published manifest never points at a partial file.
+//! Files present on disk but absent from the manifest are orphans (crash
+//! between segment write and publication, or between publication and deletion)
+//! and are removed during recovery.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use vraxelith_model::Signal;
+
+use crate::error::{Error, Result};
+
+pub const MANIFEST_FILE: &str = "MANIFEST";
+const MANIFEST_TMP: &str = "MANIFEST.tmp";
+const ENVELOPE_MAGIC: &str = "VRAXELITH_MANIFEST";
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+
+/// Identifies the stream of data for one tenant and one signal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StreamKey {
+    pub tenant: String,
+    pub signal: SignalTag,
+}
+
+impl StreamKey {
+    pub fn new(tenant: impl Into<String>, signal: Signal) -> Self {
+        Self {
+            tenant: tenant.into(),
+            signal: SignalTag(signal),
+        }
+    }
+    pub fn signal(&self) -> Signal {
+        self.signal.0
+    }
+}
+
+impl std::fmt::Display for StreamKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.tenant, self.signal.0)
+    }
+}
+
+/// Serde wrapper so the manifest stores signals by table name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SignalTag(pub Signal);
+
+impl Serialize for SignalTag {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0.table_name())
+    }
+}
+
+impl<'de> Deserialize<'de> for SignalTag {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Signal::from_table_name(&s)
+            .map(SignalTag)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown signal {s}")))
+    }
+}
+
+/// Metadata of one immutable segment file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SegmentMeta {
+    pub id: u64,
+    pub stream: StreamKey,
+    /// Start of the time partition (ns since epoch) this segment belongs to.
+    pub partition_start: i64,
+    pub min_time: i64,
+    pub max_time: i64,
+    pub rows: u64,
+    pub file_bytes: u64,
+    /// CRC32C of the whole Parquet file, verified by integrity checks.
+    pub file_crc32c: u32,
+    /// Path relative to the data directory.
+    pub path: String,
+    /// Relative path of the trace-id filter sidecar, if any.
+    pub trace_filter_path: Option<String>,
+    pub trace_filter_crc32c: Option<u32>,
+    /// Number of compactions that produced this segment (0 = flushed).
+    pub level: u32,
+    pub created_ms: u64,
+    /// Inclusive WAL sequence range of the rows (informational; merged segments
+    /// carry the union of their inputs' ranges).
+    pub min_seq: u64,
+    pub max_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StreamState {
+    /// Every WAL record of this stream with `seq <= flushed_seq` is contained
+    /// in live segments (or was removed by retention).
+    pub flushed_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format_version: u32,
+    /// Incremented on every publication.
+    pub version: u64,
+    pub next_segment_id: u64,
+    /// Highest WAL sequence number ever applied to a segment. On startup the
+    /// WAL continues at least from `max_seq + 1`, even if all WAL files were
+    /// removed after a checkpoint.
+    pub max_seq: u64,
+    pub streams: BTreeMap<String, StreamEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StreamEntry {
+    pub key: Option<StreamKey>,
+    pub state: StreamState,
+    pub segments: Vec<SegmentMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    magic: String,
+    format_version: u32,
+    crc32c: u32,
+    body: String,
+}
+
+impl Manifest {
+    pub fn new() -> Self {
+        Manifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            next_segment_id: 1,
+            ..Default::default()
+        }
+    }
+
+    pub fn stream_mut(&mut self, key: &StreamKey) -> &mut StreamEntry {
+        let e = self.streams.entry(key.to_string()).or_default();
+        if e.key.is_none() {
+            e.key = Some(key.clone());
+        }
+        e
+    }
+
+    pub fn stream(&self, key: &StreamKey) -> Option<&StreamEntry> {
+        self.streams.get(&key.to_string())
+    }
+
+    pub fn flushed_seq(&self, key: &StreamKey) -> u64 {
+        self.stream(key).map_or(0, |e| e.state.flushed_seq)
+    }
+
+    pub fn all_segments(&self) -> impl Iterator<Item = &SegmentMeta> {
+        self.streams.values().flat_map(|e| e.segments.iter())
+    }
+
+    pub fn load(dir: &Path) -> Result<Option<Manifest>> {
+        let path = dir.join(MANIFEST_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        let env: Envelope = serde_json::from_str(&text)
+            .map_err(|e| Error::Corruption(format!("manifest envelope: {e}")))?;
+        if env.magic != ENVELOPE_MAGIC {
+            return Err(Error::Corruption("manifest magic mismatch".into()));
+        }
+        if env.format_version > MANIFEST_FORMAT_VERSION {
+            return Err(Error::Corruption(format!(
+                "manifest format {} is newer than supported {}",
+                env.format_version, MANIFEST_FORMAT_VERSION
+            )));
+        }
+        if crc32c::crc32c(env.body.as_bytes()) != env.crc32c {
+            return Err(Error::Corruption("manifest checksum mismatch".into()));
+        }
+        let m: Manifest = serde_json::from_str(&env.body)
+            .map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
+        Ok(Some(m))
+    }
+
+    /// Atomically replace the manifest in `dir`.
+    pub fn store(&self, dir: &Path) -> Result<()> {
+        let body = serde_json::to_string(self)
+            .map_err(|e| Error::Corruption(format!("serialize manifest: {e}")))?;
+        let env = Envelope {
+            magic: ENVELOPE_MAGIC.into(),
+            format_version: MANIFEST_FORMAT_VERSION,
+            crc32c: crc32c::crc32c(body.as_bytes()),
+            body,
+        };
+        let text = serde_json::to_string(&env)
+            .map_err(|e| Error::Corruption(format!("serialize envelope: {e}")))?;
+        let tmp = dir.join(MANIFEST_TMP);
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| Error::io(&tmp, e))?;
+            f.write_all(text.as_bytes())
+                .map_err(|e| Error::io(&tmp, e))?;
+            crate::failpoint!("manifest-before-sync");
+            f.sync_all().map_err(|e| Error::io(&tmp, e))?;
+        }
+        crate::failpoint!("manifest-before-rename");
+        let dst = dir.join(MANIFEST_FILE);
+        fs::rename(&tmp, &dst).map_err(|e| Error::io(&dst, e))?;
+        crate::failpoint!("manifest-after-rename");
+        sync_dir(dir)
+    }
+
+    pub fn remove_temp(dir: &Path) -> Result<()> {
+        let tmp = dir.join(MANIFEST_TMP);
+        match fs::remove_file(&tmp) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(&tmp, e)),
+        }
+    }
+}
+
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    let f = File::open(dir).map_err(|e| Error::io(dir, e))?;
+    f.sync_all().map_err(|e| Error::io(dir, e))
+}
+
+/// Create `dir` and every missing ancestor, syncing each parent so the new
+/// directory entries are durable.
+pub fn create_dir_durable(dir: &Path) -> Result<()> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.exists() {
+            break;
+        }
+        missing.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    for d in missing.iter().rev() {
+        match fs::create_dir(d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::io(d, e)),
+        }
+        if let Some(p) = d.parent() {
+            sync_dir(p)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_load_roundtrip_and_corruption() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(Manifest::load(d.path()).unwrap().is_none());
+        let mut m = Manifest::new();
+        let k = StreamKey::new("t1", Signal::Logs);
+        m.stream_mut(&k).state.flushed_seq = 7;
+        m.version = 3;
+        m.store(d.path()).unwrap();
+        let l = Manifest::load(d.path()).unwrap().unwrap();
+        assert_eq!(l, m);
+        assert_eq!(l.flushed_seq(&k), 7);
+        let p = d.path().join(MANIFEST_FILE);
+        let s = fs::read_to_string(&p)
+            .unwrap()
+            .replace("\\\"flushed_seq\\\":7", "\\\"flushed_seq\\\":8");
+        fs::write(&p, s).unwrap();
+        assert!(matches!(
+            Manifest::load(d.path()),
+            Err(Error::Corruption(_))
+        ));
+    }
+}

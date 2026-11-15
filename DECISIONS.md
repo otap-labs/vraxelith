@@ -16,9 +16,8 @@ alternatives, and consequences.
 Supporting analysis: [`docs/architecture-evaluation.md`](docs/architecture-evaluation.md),
 [`docs/requirements.md`](docs/requirements.md), [`docs/research/`](docs/research/).
 
-## Decisions pending an external owner
+## Project licence
 
-* **Project licence** (Apache-2.0 vs AGPL-3.0 vs source-available such as
-  BSL/FSL/ELv2). This is a business decision; options and trade-offs are in
-  `docs/research/competitive-analysis.md` Part 3. Until decided, crates are
-  marked `license = "UNLICENSED"` and `publish = false`.
+Apache-2.0 (decided 2026-11-14 by the project owner). Rationale: same licence
+as Arrow, Parquet, and DataFusion; patent grant; permits embedding/OEM use.
+See `LICENSE` and `NOTICE`.

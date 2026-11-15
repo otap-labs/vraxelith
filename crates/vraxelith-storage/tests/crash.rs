@@ -1,0 +1,155 @@
+//! Crash-injection tests. Each failpoint makes one step of flush, compaction,
+//! or manifest publication fail; the engine must then refuse writes, and after
+//! a restart every acknowledged row must be present exactly once.
+
+mod common;
+
+use common::{Model, config};
+use vraxelith_model::{convert_logs, convert_spans, synth};
+use vraxelith_storage::{Engine, Error, OtlpRequest, StreamKey};
+
+const BASE: u64 = 1_700_000_000_000_000_000;
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn ingest_some(engine: &Engine, model: &mut Model, seed: u64, n: u64) {
+    for i in 0..n {
+        let s = seed * 100 + i;
+        if i % 2 == 0 {
+            let r = synth::logs_request(s, 1, 30, BASE + i * 30_000_000_000, 60_000_000_000);
+            model.add(
+                &StreamKey::new("t", vraxelith_model::Signal::Logs),
+                &convert_logs(&r, 0).unwrap().batch,
+            );
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+        } else {
+            let (r, _) = synth::traces_request(s, 10, 3, BASE + i * 30_000_000_000, 60_000_000_000);
+            model.add(
+                &StreamKey::new("t", vraxelith_model::Signal::Traces),
+                &convert_spans(&r, 0).unwrap().batch,
+            );
+            engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
+        }
+    }
+}
+
+#[test]
+fn crashes_during_flush_compaction_and_publication_lose_nothing() {
+    let scenario = fail::FailScenario::setup();
+    let points = [
+        ("segment-before-sync", false),
+        ("manifest-before-sync", false),
+        ("manifest-before-rename", false),
+        ("manifest-after-rename", false),
+        ("compaction-before-write", true),
+        ("segment-before-sync", true),
+        ("manifest-before-rename", true),
+        ("manifest-after-rename", true),
+    ];
+    for (fp, during_compaction) in points {
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut model = Model::default();
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        rt.block_on(async {
+            if during_compaction {
+                for round in 0..4 {
+                    ingest_some(&engine, &mut model, round, 6).await;
+                    engine.flush(true).await.unwrap();
+                }
+            } else {
+                ingest_some(&engine, &mut model, 0, 10).await;
+                engine.flush(true).await.unwrap();
+                ingest_some(&engine, &mut model, 1, 10).await;
+            }
+            fail::cfg(fp, "return").unwrap();
+            let r = if during_compaction {
+                engine.compact().await.map(|_| ())
+            } else {
+                engine.flush(true).await.map(|_| ())
+            };
+            fail::remove(fp);
+            assert!(
+                r.is_err(),
+                "{fp} (compaction={during_compaction}) should fail"
+            );
+            // Fatal manifest errors make the engine read-only.
+            if fp.starts_with("manifest") {
+                let w = engine
+                    .ingest(
+                        "t",
+                        OtlpRequest::Logs(synth::logs_request(1, 1, 1, BASE, 1)),
+                    )
+                    .await;
+                assert!(matches!(w, Err(Error::Fatal(_))), "{fp}: {w:?}");
+            }
+        });
+        drop(engine);
+        let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        model.check(&engine);
+        assert!(
+            rt.block_on(engine.verify()).unwrap().errors.is_empty(),
+            "{fp}"
+        );
+        // Leftover temp files or unreferenced segments are cleaned up at startup.
+        let _ = info.orphan_files_removed;
+        // The recovered engine is fully functional.
+        rt.block_on(async {
+            ingest_some(&engine, &mut model, 9, 4).await;
+            engine.flush(true).await.unwrap();
+            while engine.compact().await.unwrap() > 0 {}
+        });
+        model.check(&engine);
+        drop(engine);
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        model.check(&engine);
+    }
+    scenario.teardown();
+}
+
+#[test]
+fn wal_fsync_failure_makes_engine_read_only_and_recovers() {
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(async {
+        ingest_some(&engine, &mut model, 0, 6).await;
+        fail::cfg("wal-sync", "return").unwrap();
+        let r = engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(777, 1, 5, BASE, 1)),
+            )
+            .await;
+        fail::remove("wal-sync");
+        assert!(matches!(r, Err(Error::Fatal(_))), "{r:?}");
+        // Unacknowledged rows must not become visible.
+        model.check(&engine);
+        assert!(engine.flush(true).await.is_err());
+    });
+    drop(engine);
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    // The failed record may have reached disk; it was never acknowledged, so
+    // it is allowed (not required) to appear. Everything acknowledged must.
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let got = common::stream_rows(&engine, &key);
+    let want = &model.rows[&key];
+    assert!(
+        got.len() == want.len() || got.len() == want.len() + 5,
+        "{} vs {}",
+        got.len(),
+        want.len()
+    );
+    for w in want {
+        assert!(got.binary_search(w).is_ok());
+    }
+    scenario.teardown();
+}

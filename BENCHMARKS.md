@@ -1,6 +1,6 @@
 # Benchmarks
 
-All numbers below were measured by `crates/tdb-bench` and are reproducible
+All numbers below were measured by `crates/vraxelith-bench` and are reproducible
 from the raw JSON/logs in `bench-results/`. **No competitor comparisons have
 been run yet**; nothing here supports a claim relative to other systems.
 
@@ -127,10 +127,10 @@ with 10³–10⁴ segments is the open question for ADR-0004.
 
 ```bash
 source scripts/env.sh
-cargo build --release -p tdb-bench
-./target/release/tdb-bench --dir /fresh/dir --sync always --concurrency 8  --out bench-results/a.json
-./target/release/tdb-bench --dir /fresh/dir2 --sync interval --concurrency 8 --out bench-results/b.json
-./target/release/tdb-bench --dir /fresh/dir3 --sync always --concurrency 32 --out bench-results/c.json
+cargo build --release -p vraxelith-bench
+./target/release/vraxelith-bench --dir /fresh/dir --sync always --concurrency 8  --out bench-results/a.json
+./target/release/vraxelith-bench --dir /fresh/dir2 --sync interval --concurrency 8 --out bench-results/b.json
+./target/release/vraxelith-bench --dir /fresh/dir3 --sync always --concurrency 32 --out bench-results/c.json
 ```
 
 Raw outputs of the runs above: `bench-results/2026-11-14-*.json` and `.log`.

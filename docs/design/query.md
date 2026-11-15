@@ -1,6 +1,6 @@
 # Query Planning and Execution
 
-Implementation: `crates/tdb-query`. Engine: Apache DataFusion (ADR-0007).
+Implementation: `crates/vraxelith-query`. Engine: Apache DataFusion (ADR-0007).
 
 ## 1. Theory in brief
 

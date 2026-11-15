@@ -6,9 +6,9 @@
 
 * One WAL shared by all streams; one record per accepted OTLP request,
   containing the re-encoded request, tenant, and ingest timestamp
-  (`crates/tdb-storage/src/payload.rs`).
+  (`crates/vraxelith-storage/src/payload.rs`).
 * Record framing: 24-byte header (CRC32C over length/seq/kind/flags + payload,
-  length, sequence number, kind) — `crates/tdb-wal/src/format.rs`.
+  length, sequence number, kind) — `crates/vraxelith-wal/src/format.rs`.
 * A single writer thread batches all queued records into one `write` and one
   `fdatasync` (group commit). Producers are bounded by an in-flight byte
   semaphore (backpressure).

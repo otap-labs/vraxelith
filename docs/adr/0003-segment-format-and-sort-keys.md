@@ -13,7 +13,7 @@
     statistics and bloom filters prune trace lookups
   * metrics: `(metric_name, series_id, timestamp)` — contiguous series
 * Attributes are `Map<Utf8,Utf8>` columns; non-string values are rendered as
-  canonical strings / JSON (`crates/tdb-model/src/anyvalue.rs`).
+  canonical strings / JSON (`crates/vraxelith-model/src/anyvalue.rs`).
 
 ## Why Parquet rather than a custom format?
 

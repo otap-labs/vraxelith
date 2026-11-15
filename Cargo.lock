@@ -3368,134 +3368,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tdb-bench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow",
- "clap",
- "libc",
- "opentelemetry-proto",
- "prost",
- "serde",
- "serde_json",
- "tdb-model",
- "tdb-query",
- "tdb-storage",
- "tokio",
-]
-
-[[package]]
-name = "tdb-model"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "base64 0.22.1",
- "opentelemetry-proto",
- "proptest",
- "prost",
- "serde_json",
- "thiserror",
- "xxhash-rust",
-]
-
-[[package]]
-name = "tdb-query"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "async-trait",
- "datafusion",
- "futures",
- "parking_lot",
- "tdb-model",
- "tdb-storage",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "tdb-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow",
- "axum",
- "bytes",
- "clap",
- "flate2",
- "futures",
- "hex",
- "hyper",
- "hyper-util",
- "opentelemetry-proto",
- "parking_lot",
- "prost",
- "rcgen",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tdb-model",
- "tdb-query",
- "tdb-storage",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "toml",
- "tonic",
- "tower",
- "tracing",
- "tracing-subscriber",
- "zstd 0.13.5",
-]
-
-[[package]]
-name = "tdb-storage"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "bytes",
- "crc32c",
- "fail",
- "opentelemetry-proto",
- "parking_lot",
- "parquet",
- "proptest",
- "prost",
- "serde",
- "serde_json",
- "tdb-model",
- "tdb-storage",
- "tdb-wal",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "xorf",
- "xxhash-rust",
-]
-
-[[package]]
-name = "tdb-wal"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32c",
- "fail",
- "parking_lot",
- "proptest",
- "tdb-wal",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3985,6 +3857,134 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vraxelith-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "clap",
+ "libc",
+ "opentelemetry-proto",
+ "prost",
+ "serde",
+ "serde_json",
+ "tokio",
+ "vraxelith-model",
+ "vraxelith-query",
+ "vraxelith-storage",
+]
+
+[[package]]
+name = "vraxelith-model"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "base64 0.22.1",
+ "opentelemetry-proto",
+ "proptest",
+ "prost",
+ "serde_json",
+ "thiserror",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "vraxelith-query"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "datafusion",
+ "futures",
+ "parking_lot",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "vraxelith-model",
+ "vraxelith-storage",
+]
+
+[[package]]
+name = "vraxelith-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "axum",
+ "bytes",
+ "clap",
+ "flate2",
+ "futures",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "opentelemetry-proto",
+ "parking_lot",
+ "prost",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tonic",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "vraxelith-model",
+ "vraxelith-query",
+ "vraxelith-storage",
+ "zstd 0.13.5",
+]
+
+[[package]]
+name = "vraxelith-storage"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "bytes",
+ "crc32c",
+ "fail",
+ "opentelemetry-proto",
+ "parking_lot",
+ "parquet",
+ "proptest",
+ "prost",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "vraxelith-model",
+ "vraxelith-storage",
+ "vraxelith-wal",
+ "xorf",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "vraxelith-wal"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "fail",
+ "parking_lot",
+ "proptest",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "vraxelith-wal",
+]
 
 [[package]]
 name = "wait-timeout"

@@ -14,21 +14,21 @@ production-validated.
 
 | Capability | Implemented | Tested | Benchmarked | Evidence |
 |---|---|---|---|---|
-| OTLP/gRPC ingest (logs, traces, metrics; gzip/zstd) | ✅ | ✅ | ✅ in-process only | `tdb-server/tests/server.rs`, `BENCHMARKS.md` |
+| OTLP/gRPC ingest (logs, traces, metrics; gzip/zstd) | ✅ | ✅ | ✅ in-process only | `vraxelith-server/tests/server.rs`, `BENCHMARKS.md` |
 | OTLP/HTTP protobuf ingest | ✅ | ✅ | ❌ | `server.rs` (gzip, 415, bad protobuf) |
 | OTLP/HTTP JSON | ❌ | — | — | RISKS R-16 |
-| Partial success for invalid records | ✅ | ✅ | — | `server.rs`, `tdb-model/tests/convert.rs` |
-| Durable ack (fsync + group commit) | ✅ | ✅ (process crash) | ✅ latency | `tdb-wal/tests`, `kill9.rs`; power loss **unverified** (R-01) |
+| Partial success for invalid records | ✅ | ✅ | — | `server.rs`, `vraxelith-model/tests/convert.rs` |
+| Durable ack (fsync + group commit) | ✅ | ✅ (process crash) | ✅ latency | `vraxelith-wal/tests`, `kill9.rs`; power loss **unverified** (R-01) |
 | Torn-write detection and truncation | ✅ | ✅ property tests | — | `arbitrary_truncation_recovers_a_prefix`, `bit_flip_in_tail_segment...` |
 | fsync failure handling (poison, read-only) | ✅ | ✅ fault injection | — | `failpoints.rs`, `crash.rs` |
-| Crash during flush / compaction / manifest publication | ✅ | ✅ 8 injection points | — | `tdb-storage/tests/crash.rs` |
-| SIGKILL under concurrent load | ✅ | ✅ 5 kills/run, repeated 4 runs | — | `tdb-server/tests/kill9.rs` |
+| Crash during flush / compaction / manifest publication | ✅ | ✅ 8 injection points | — | `vraxelith-storage/tests/crash.rs` |
+| SIGKILL under concurrent load | ✅ | ✅ 5 kills/run, repeated 4 runs | — | `vraxelith-server/tests/kill9.rs` |
 | Deterministic recovery, no duplicates | ✅ | ✅ reference model, 6 restart cycles | — | `engine.rs` `reference_model_across...` |
 | Concurrent reads and writes | ✅ | ✅ | ✅ | `concurrent_ingest_and_snapshots_are_consistent`, query tests during compaction |
 | Bounded memory (memtables, WAL queue, queries, requests) | ✅ | ✅ (memtable backpressure, query limits) | Partial (peak RSS reported) | R-06, R-09 residual |
 | Retention + safe reclamation with live readers | ✅ | ✅ | ❌ cost not measured | `retention_drops_expired_segments_and_files` |
 | Compaction (size-tiered) | ✅ | ✅ | ✅ time and bytes | `BENCHMARKS.md` |
-| SQL query, time pruning, trace-id pruning, Parquet pushdown | ✅ | ✅ | ✅ latency | `tdb-query/tests/query.rs`, `BENCHMARKS.md` |
+| SQL query, time pruning, trace-id pruning, Parquet pushdown | ✅ | ✅ | ✅ latency | `vraxelith-query/tests/query.rs`, `BENCHMARKS.md` |
 | Query timeout, memory limit, concurrency limit, result cap, cancellation | ✅ | ✅ (API level) | ❌ CPU after cancel (R-20) | `query.rs` |
 | TLS (gRPC + HTTP) | ✅ | ✅ | ❌ | `tls_serves_grpc_and_http` |
 | API-key auth, roles, tenant binding | ✅ | ✅ | — | `auth.rs` tests, `server.rs` |
@@ -63,4 +63,4 @@ production-validated.
 7. ☐ Benchmarks against at least two competitors with matched durability.
 8. ☐ Upgrade test across two released versions.
 9. ☐ Security review (auth, input limits, path handling) by a second party.
-10. ☐ Licence decided (R-18).
+10. ☑ Licence decided: Apache-2.0 (R-18).
