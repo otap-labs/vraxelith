@@ -442,14 +442,11 @@ fn empty_data_directory_with_old_schema_version_is_upgraded() {
     let rt = rt();
     {
         let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
-        // Unflushed data lives only in the WAL as OTLP and is reconverted.
-        rt.block_on(engine.ingest("t", fixtures(2)[0].0.clone()))
-            .unwrap();
-        drop(engine);
+        rt.block_on(engine.shutdown()).unwrap();
     }
     rewrite_manifest(d.path(), |m| m.table_schema_version = 1);
     let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
-    assert_eq!(info.wal_records_replayed, 1);
+    assert_eq!(info.wal_records_replayed, 0);
     assert_eq!(
         Manifest::load(d.path())
             .unwrap()
@@ -458,4 +455,55 @@ fn empty_data_directory_with_old_schema_version_is_upgraded() {
         SCHEMA_VERSION
     );
     drop(engine);
+}
+
+#[test]
+fn wal_written_by_an_older_converter_is_refused_not_reinterpreted() {
+    // An old WAL-only directory holds a request with a valid point and a
+    // no-recorded-value point. Converter v1 rejected the marker; replaying the
+    // stored request with v2 would accept it and change the acknowledged data.
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    {
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        rt.block_on(engine.shutdown()).unwrap();
+    }
+    let mut req = metrics(2);
+    if let Some(Data::Gauge(g)) = &mut req.resource_metrics[0].scope_metrics[0].metrics[0].data {
+        g.data_points[0].value = None;
+        g.data_points[0].flags = 1;
+    }
+    let mut payload = vraxelith_storage::payload::IngestPayload {
+        signal: Signal::Metrics,
+        tenant: "t".into(),
+        ingest_ns: 1,
+        request: prost::Message::encode_to_vec(&req).into(),
+    }
+    .encode()
+    .to_vec();
+    payload[1..3].copy_from_slice(&1u16.to_le_bytes()); // converter version 1
+    {
+        let (wal, _) =
+            vraxelith_wal::Wal::open(vraxelith_wal::WalConfig::new(d.path().join("wal"))).unwrap();
+        rt.block_on(wal.append(Signal::Metrics.as_u8(), payload.into()))
+            .unwrap();
+        wal.close().unwrap();
+    }
+    rewrite_manifest(d.path(), |m| m.table_schema_version = 1);
+
+    match rt.block_on(Engine::open(config(d.path()))) {
+        Err(Error::IncompatibleSchema(msg)) => {
+            assert!(msg.contains("converter version 1"), "{msg}")
+        }
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("version-1 WAL payload was replayed by converter version 2"),
+    }
+    // The failed open must not have upgraded the directory.
+    assert_eq!(
+        Manifest::load(d.path())
+            .unwrap()
+            .unwrap()
+            .table_schema_version,
+        1
+    );
 }

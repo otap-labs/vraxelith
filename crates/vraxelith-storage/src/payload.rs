@@ -19,11 +19,12 @@
 //!
 //! * 1: table schema version 1.
 //! * 2: table schema version 2 (typed attributes, complete resource/scope
-//!   columns, `series_id` v2, no-recorded-value points). Version-1 payloads
-//!   are replayed with the version-2 converter: their rows can only be stored
-//!   in the version-2 schema, and version 2 keeps every field version 1 kept
-//!   (it only adds information). This happens only when an engine upgrades a
-//!   data directory without segments (see `check_schema_version`).
+//!   columns, `series_id` v2, no-recorded-value points).
+//!
+//! Version-1 payloads are refused with [`Error::IncompatibleSchema`]. The WAL
+//! stores the original request, including records version 1 rejected (for
+//! example no-recorded-value points); replaying it with version 2 would
+//! accept them and change the acknowledged dataset.
 
 use bytes::{BufMut, Bytes, BytesMut};
 use vraxelith_model::Signal;
@@ -32,8 +33,6 @@ use crate::error::{Error, Result};
 
 pub const PAYLOAD_VERSION: u8 = 1;
 pub const CONVERTER_VERSION: u16 = 2;
-/// Converter versions whose payloads replay with the current converter.
-const REPLAYABLE_CONVERTER_VERSIONS: [u16; 2] = [1, 2];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestPayload {
@@ -66,7 +65,15 @@ impl IngestPayload {
             return Err(bad(&format!("unsupported payload version {version}")));
         }
         let conv = u16::from_le_bytes([p[1], p[2]]);
-        if !REPLAYABLE_CONVERTER_VERSIONS.contains(&conv) {
+        if conv < CONVERTER_VERSION {
+            return Err(Error::IncompatibleSchema(format!(
+                "a WAL record was written by converter version {conv}; replaying it with \
+                 version {CONVERTER_VERSION} could accept records that were rejected when it \
+                 was acknowledged. Recover with the build that wrote it (shutting it down \
+                 cleanly flushes the WAL), or start from an empty data directory."
+            )));
+        }
+        if conv != CONVERTER_VERSION {
             return Err(bad(&format!("unsupported converter version {conv}")));
         }
         let tlen = u16::from_le_bytes([p[3], p[4]]) as usize;
@@ -120,14 +127,13 @@ mod tests {
             b[1..3].copy_from_slice(&v.to_le_bytes());
             IngestPayload::decode(Signal::Logs.as_u8(), b.freeze())
         };
-        assert_eq!(
-            with_conv(1).unwrap(),
-            p,
-            "version-1 payloads upgrade on replay"
+        assert!(
+            matches!(with_conv(1), Err(Error::IncompatibleSchema(_))),
+            "version-1 payloads must not be reinterpreted by version 2"
         );
         assert_eq!(with_conv(2).unwrap(), p);
         assert!(
-            with_conv(3).is_err(),
+            matches!(with_conv(3), Err(Error::Corruption(_))),
             "unknown converter version must be refused"
         );
     }

@@ -396,12 +396,12 @@ impl Engine {
         let lock = acquire_lock(&dir)?;
         create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         Manifest::remove_temp(&dir)?;
-        let manifest = match Manifest::load(&dir)? {
+        let (manifest, schema_upgrade) = match Manifest::load(&dir)? {
             Some(m) => check_schema_version(m, &dir)?,
             None => {
                 let m = Manifest::new();
                 m.store(&dir)?;
-                m
+                (m, false)
             }
         };
         let mut info = RecoveryInfo {
@@ -503,6 +503,12 @@ impl Engine {
             .map_err(|e| replay_err.take().unwrap_or(Error::Wal(e)))?;
         if let Some(e) = replay_err {
             return Err(e);
+        }
+        // Every WAL payload decoded with the current converter version, so the
+        // in-place schema upgrade can be made durable now (before any flush
+        // during replay writes segments in the new schema).
+        if schema_upgrade {
+            engine.manifest.lock().await.store(&dir)?;
         }
         for (seq, p) in pending {
             let req = OtlpRequest::decode(p.signal, &p.request)?;
@@ -1236,17 +1242,17 @@ fn write_segment(
 
 /// Reader rule: a build opens only data directories whose segments use its
 /// own table schema version. A directory without segments is upgraded in
-/// place; its WAL holds raw OTLP requests, which are converted with the
-/// current schema on replay.
-fn check_schema_version(mut m: Manifest, dir: &Path) -> Result<Manifest> {
+/// place (returned flag), but only once WAL replay has shown that every WAL
+/// payload was written by the current converter version (older payloads are
+/// refused by `IngestPayload::decode`); the caller persists the upgrade then.
+fn check_schema_version(mut m: Manifest, dir: &Path) -> Result<(Manifest, bool)> {
     let want = vraxelith_model::SCHEMA_VERSION;
     if m.table_schema_version == want {
-        return Ok(m);
+        return Ok((m, false));
     }
     if m.all_segments().next().is_none() {
         m.table_schema_version = want;
-        m.store(dir)?;
-        return Ok(m);
+        return Ok((m, true));
     }
     Err(Error::IncompatibleSchema(format!(
         "{} holds segments with table schema version {}, but this build reads only \
