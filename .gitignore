@@ -7,3 +7,5 @@ docs/research/.scratch*
 /.scratch/
 /.g.sh
 /.urlcheck.txt
+/.cargo-home/
+/.tmp/
