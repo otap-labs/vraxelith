@@ -1,0 +1,292 @@
+//! Query layer: exposes each tenant's streams as DataFusion tables.
+//!
+//! Tenant isolation is structural: a [`QueryEngine::session`] for tenant `t`
+//! registers only `t`'s streams, so no SQL text can reach another tenant's
+//! data.
+//!
+//! Access-path selection (see `docs/design/query.md`):
+//! 1. **Segment pruning** by the time range implied by filters on the
+//!    signal's time column, using per-segment min/max time from the manifest.
+//! 2. **Trace-id pruning**: `trace_id = '<hex>'` / `trace_id IN (...)` probes
+//!    each remaining segment's binary fuse filter; segments that cannot
+//!    contain the id are skipped without I/O.
+//! 3. **Parquet pushdown** on surviving segments: row-group min/max
+//!    statistics, page index, bloom filters, and late materialization
+//!    (row-level filter pushdown) via DataFusion's `ParquetSource`.
+//! 4. Committed memtable rows are scanned from memory.
+//!
+//! Filters are reported to DataFusion as `Inexact`, so they are always
+//! re-applied above the scan; pruning only ever removes data that cannot match.
+
+mod pruning;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use async_trait::async_trait;
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::DFSchema;
+use datafusion::datasource::TableType;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::utils::conjunction;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::StreamExt;
+use tdb_model::Signal;
+use tdb_storage::{Engine, StreamKey};
+use tokio::sync::Semaphore;
+
+pub use pruning::{TimeRange, extract_time_range, extract_trace_ids};
+
+#[derive(Debug, thiserror::Error)]
+pub enum QueryError {
+    #[error("{0}")]
+    DataFusion(#[from] DataFusionError),
+    #[error("query exceeded the {0:?} timeout")]
+    Timeout(Duration),
+    #[error("result exceeds {0} rows; add a LIMIT or narrow the query")]
+    TooManyRows(usize),
+    #[error("too many concurrent queries")]
+    Overloaded,
+    #[error("invalid query: {0}")]
+    Invalid(String),
+}
+
+impl QueryError {
+    /// True for errors caused by the query itself rather than the server.
+    pub fn is_client_error(&self) -> bool {
+        match self {
+            QueryError::DataFusion(e) => matches!(
+                e.find_root(),
+                DataFusionError::SQL(..)
+                    | DataFusionError::Plan(_)
+                    | DataFusionError::SchemaError(..)
+                    | DataFusionError::ResourcesExhausted(_)
+            ),
+            QueryError::Invalid(_) | QueryError::TooManyRows(_) | QueryError::Timeout(_) => true,
+            QueryError::Overloaded => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryConfig {
+    /// Memory limit for one query's operators (sorts, aggregations, joins).
+    /// Operators that support spilling spill; others fail the query.
+    pub memory_limit_bytes: usize,
+    pub max_concurrent_queries: usize,
+    pub timeout: Duration,
+    pub max_result_rows: usize,
+    pub target_partitions: usize,
+    pub batch_size: usize,
+}
+
+impl Default for QueryConfig {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: 512 << 20,
+            max_concurrent_queries: 16,
+            timeout: Duration::from_secs(60),
+            max_result_rows: 100_000,
+            target_partitions: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+            batch_size: 8192,
+        }
+    }
+}
+
+pub struct QueryEngine {
+    engine: Arc<Engine>,
+    cfg: QueryConfig,
+    slots: Arc<Semaphore>,
+}
+
+impl QueryEngine {
+    pub fn new(engine: Arc<Engine>, cfg: QueryConfig) -> Self {
+        let slots = Arc::new(Semaphore::new(cfg.max_concurrent_queries));
+        Self { engine, cfg, slots }
+    }
+
+    pub fn config(&self) -> &QueryConfig {
+        &self.cfg
+    }
+
+    /// A DataFusion session that can only see `tenant`'s data.
+    pub fn session(&self, tenant: &str) -> Result<SessionContext, QueryError> {
+        tdb_storage::validate_tenant(tenant).map_err(|e| QueryError::Invalid(e.to_string()))?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(self.cfg.memory_limit_bytes)))
+            .build_arc()?;
+        let config = SessionConfig::new()
+            .with_target_partitions(self.cfg.target_partitions)
+            .with_batch_size(self.cfg.batch_size)
+            .with_information_schema(true);
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        for signal in Signal::ALL {
+            let table = TelemetryTable { engine: self.engine.clone(), key: StreamKey::new(tenant, signal) };
+            ctx.register_table(signal.table_name(), Arc::new(table))?;
+        }
+        Ok(ctx)
+    }
+
+    /// Run a read-only SQL query for `tenant`, enforcing the concurrency
+    /// limit, timeout, memory limit, and result-size limit. Dropping the
+    /// returned future cancels the query.
+    pub async fn sql(&self, tenant: &str, sql: &str) -> Result<Vec<RecordBatch>, QueryError> {
+        let _slot = self.slots.clone().try_acquire_owned().map_err(|_| QueryError::Overloaded)?;
+        let ctx = self.session(tenant)?;
+        let max_rows = self.cfg.max_result_rows;
+        let run = async {
+            let df = ctx.sql_with_options(sql, read_only_options()).await?;
+            let plan = df.create_physical_plan().await?;
+            collect_bounded(plan, ctx.task_ctx(), max_rows).await
+        };
+        tokio::time::timeout(self.cfg.timeout, run).await.map_err(|_| QueryError::Timeout(self.cfg.timeout))?
+    }
+
+    /// The physical plan of a query, for EXPLAIN-style introspection.
+    pub async fn explain(&self, tenant: &str, sql: &str) -> Result<String, QueryError> {
+        let ctx = self.session(tenant)?;
+        let df = ctx.sql_with_options(sql, read_only_options()).await?;
+        let plan = df.create_physical_plan().await?;
+        Ok(datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())
+    }
+
+    /// All spans of a trace, ordered by start time.
+    pub async fn trace(&self, tenant: &str, trace_id_hex: &str) -> Result<Vec<RecordBatch>, QueryError> {
+        let id = trace_id_hex.to_ascii_lowercase();
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(QueryError::Invalid("trace id must be 32 hex characters".into()));
+        }
+        self.sql(tenant, &format!("SELECT * FROM spans WHERE trace_id = '{id}' ORDER BY start_time")).await
+    }
+}
+
+fn read_only_options() -> datafusion::execution::context::SQLOptions {
+    datafusion::execution::context::SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+}
+
+async fn collect_bounded(
+    plan: Arc<dyn ExecutionPlan>,
+    task: Arc<datafusion::execution::TaskContext>,
+    max_rows: usize,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    let mut stream = execute_stream(plan, task)?;
+    let mut out = Vec::new();
+    let mut rows = 0;
+    while let Some(b) = stream.next().await {
+        let b = b?;
+        rows += b.num_rows();
+        if rows > max_rows {
+            return Err(QueryError::TooManyRows(max_rows));
+        }
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// One tenant's stream as a DataFusion table.
+pub struct TelemetryTable {
+    engine: Arc<Engine>,
+    key: StreamKey,
+}
+
+impl std::fmt::Debug for TelemetryTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryTable").field("key", &self.key).finish()
+    }
+}
+
+#[async_trait]
+impl TableProvider for TelemetryTable {
+    fn schema(&self) -> SchemaRef {
+        self.key.signal().schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let signal = self.key.signal();
+        let schema = signal.schema();
+        let snap = self.engine.snapshot(&self.key);
+        let range = extract_time_range(filters, signal.time_column());
+        let trace_ids = match signal {
+            Signal::Traces | Signal::Logs => extract_trace_ids(filters),
+            Signal::Metrics => None,
+        };
+
+        let segments: Vec<_> = snap
+            .segments
+            .iter()
+            .filter(|s| range.overlaps(s.meta.min_time, s.meta.max_time))
+            .filter(|s| trace_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| s.may_contain_trace(id))))
+            .collect();
+        tracing::debug!(
+            stream = %self.key, total = snap.segments.len(), selected = segments.len(),
+            ?range, trace_ids = ?trace_ids.as_ref().map(|v| v.len()), "segment pruning"
+        );
+
+        let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        if !snap.mem.is_empty() {
+            inputs.push(MemorySourceConfig::try_new_exec(&[snap.mem.clone()], schema.clone(), projection.cloned())?);
+        }
+        if !segments.is_empty() {
+            let mut source = ParquetSource::new(schema.clone())
+                .with_pushdown_filters(true)
+                .with_reorder_filters(true)
+                .with_enable_page_index(true)
+                .with_bloom_filter_on_read(true);
+            if let Some(expr) = conjunction(filters.iter().cloned()) {
+                let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+                let predicate = state.create_physical_expr(expr, &df_schema)?;
+                source = source.with_predicate(predicate);
+            }
+            let n_groups = state.config().target_partitions().clamp(1, segments.len());
+            let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
+            for (i, s) in segments.iter().enumerate() {
+                let path = s.path.to_string_lossy().into_owned();
+                groups[i % n_groups].push(PartitionedFile::new(path, s.meta.file_bytes));
+            }
+            let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+            inputs.push(DataSourceExec::from_data_source(config));
+        }
+        if inputs.is_empty() {
+            let projected = match projection {
+                Some(p) => Arc::new(schema.project(p)?),
+                None => schema,
+            };
+            return Ok(Arc::new(EmptyExec::new(projected)));
+        }
+        UnionExec::try_new(inputs)
+    }
+}
