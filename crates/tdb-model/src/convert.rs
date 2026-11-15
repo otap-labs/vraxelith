@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayBuilder, ArrayRef, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListArray, ListBuilder, MapBuilder,
-    MapArray, PrimitiveArray, RecordBatch, StringBuilder, StructArray, TimestampNanosecondBuilder, UInt32Builder,
-    UInt64Builder,
+    ArrayBuilder, ArrayRef, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListArray,
+    ListBuilder, MapArray, MapBuilder, PrimitiveArray, RecordBatch, StringBuilder, StructArray,
+    TimestampNanosecondBuilder, UInt32Builder, UInt64Builder,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, TimestampNanosecondType};
@@ -27,8 +27,8 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::anyvalue::render_any_value;
 use crate::schema::{
-    TS_TZ, event_struct_fields, exemplar_struct_fields, link_struct_fields, logs_schema, metrics_schema,
-    quantile_struct_fields, spans_schema,
+    TS_TZ, event_struct_fields, exemplar_struct_fields, link_struct_fields, logs_schema,
+    metrics_schema, quantile_struct_fields, spans_schema,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -84,13 +84,17 @@ fn ts(ns: u64) -> Option<i64> {
 }
 
 fn service_name(resource: Option<&Resource>) -> Option<&str> {
-    resource?.attributes.iter().find(|kv| kv.key == "service.name").and_then(|kv| match &kv.value {
-        Some(v) => match &v.value {
-            Some(Value::StringValue(s)) => Some(s.as_str()),
-            _ => None,
-        },
-        None => None,
-    })
+    resource?
+        .attributes
+        .iter()
+        .find(|kv| kv.key == "service.name")
+        .and_then(|kv| match &kv.value {
+            Some(v) => match &v.value {
+                Some(Value::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            },
+            None => None,
+        })
 }
 
 fn non_empty(s: &str) -> Option<&str> {
@@ -105,7 +109,10 @@ struct AttrMap {
 
 impl AttrMap {
     fn new() -> Self {
-        Self { b: MapBuilder::new(None, StringBuilder::new(), StringBuilder::new()), scratch: String::new() }
+        Self {
+            b: MapBuilder::new(None, StringBuilder::new(), StringBuilder::new()),
+            scratch: String::new(),
+        }
     }
 
     fn append(&mut self, kvs: &[KeyValue]) -> Result<(), ArrowError> {
@@ -136,10 +143,19 @@ fn ts_array(v: Vec<i64>) -> PrimitiveArray<TimestampNanosecondType> {
     PrimitiveArray::<TimestampNanosecondType>::new(ScalarBuffer::from(v), None).with_timezone(TS_TZ)
 }
 
-fn list_of_struct(fields: Fields, children: Vec<ArrayRef>, offsets: Vec<i32>) -> Result<ListArray, ArrowError> {
+fn list_of_struct(
+    fields: Fields,
+    children: Vec<ArrayRef>,
+    offsets: Vec<i32>,
+) -> Result<ListArray, ArrowError> {
     let values = StructArray::try_new(fields.clone(), children, None)?;
     let item = Arc::new(Field::new("item", DataType::Struct(fields), true));
-    ListArray::try_new(item, OffsetBuffer::new(ScalarBuffer::from(offsets)), Arc::new(values), None)
+    ListArray::try_new(
+        item,
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Arc::new(values),
+        None,
+    )
 }
 
 struct ScopeInfo<'a> {
@@ -150,8 +166,16 @@ struct ScopeInfo<'a> {
 
 fn scope_info(s: Option<&InstrumentationScope>) -> ScopeInfo<'_> {
     match s {
-        Some(s) => ScopeInfo { name: non_empty(&s.name), version: non_empty(&s.version), attributes: &s.attributes },
-        None => ScopeInfo { name: None, version: None, attributes: &[] },
+        Some(s) => ScopeInfo {
+            name: non_empty(&s.name),
+            version: non_empty(&s.version),
+            attributes: &s.attributes,
+        },
+        None => ScopeInfo {
+            name: None,
+            version: None,
+            attributes: &[],
+        },
     }
 }
 
@@ -159,7 +183,10 @@ fn scope_info(s: Option<&InstrumentationScope>) -> ScopeInfo<'_> {
 // Logs
 // ---------------------------------------------------------------------------
 
-pub fn convert_logs(req: &ExportLogsServiceRequest, ingest_ns: i64) -> Result<Converted, ConvertError> {
+pub fn convert_logs(
+    req: &ExportLogsServiceRequest,
+    ingest_ns: i64,
+) -> Result<Converted, ConvertError> {
     let mut rej = Rejections::default();
     let mut timestamp = ts_builder();
     let mut observed = ts_builder();
@@ -187,14 +214,22 @@ pub fn convert_logs(req: &ExportLogsServiceRequest, ingest_ns: i64) -> Result<Co
             let scope = scope_info(sl.scope.as_ref());
             for lr in &sl.log_records {
                 if !(lr.trace_id.is_empty() || lr.trace_id.len() == 16) {
-                    rej.reject(|| format!("log record trace_id has invalid length {}", lr.trace_id.len()));
+                    rej.reject(|| {
+                        format!(
+                            "log record trace_id has invalid length {}",
+                            lr.trace_id.len()
+                        )
+                    });
                     continue;
                 }
                 if !(lr.span_id.is_empty() || lr.span_id.len() == 8) {
-                    rej.reject(|| format!("log record span_id has invalid length {}", lr.span_id.len()));
+                    rej.reject(|| {
+                        format!("log record span_id has invalid length {}", lr.span_id.len())
+                    });
                     continue;
                 }
-                let (Some(t), Some(o)) = (ts(lr.time_unix_nano), ts(lr.observed_time_unix_nano)) else {
+                let (Some(t), Some(o)) = (ts(lr.time_unix_nano), ts(lr.observed_time_unix_nano))
+                else {
                     rej.reject(|| "log record timestamp out of range".into());
                     continue;
                 };
@@ -253,7 +288,11 @@ pub fn convert_logs(req: &ExportLogsServiceRequest, ingest_ns: i64) -> Result<Co
         Arc::new(scope_attrs.finish()),
         Arc::new(dropped.finish()),
     ];
-    Ok(Converted { batch: RecordBatch::try_new(logs_schema(), cols)?, rejected: rej.count, first_error: rej.first })
+    Ok(Converted {
+        batch: RecordBatch::try_new(logs_schema(), cols)?,
+        rejected: rej.count,
+        first_error: rej.first,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +303,10 @@ fn valid_id(id: &[u8], len: usize) -> bool {
     id.len() == len && id.iter().any(|&b| b != 0)
 }
 
-pub fn convert_spans(req: &ExportTraceServiceRequest, _ingest_ns: i64) -> Result<Converted, ConvertError> {
+pub fn convert_spans(
+    req: &ExportTraceServiceRequest,
+    _ingest_ns: i64,
+) -> Result<Converted, ConvertError> {
     let mut rej = Rejections::default();
     let mut trace_id = StringBuilder::new();
     let mut span_id = StringBuilder::new();
@@ -321,7 +363,8 @@ pub fn convert_spans(req: &ExportTraceServiceRequest, _ingest_ns: i64) -> Result
                     rej.reject(|| "span has invalid parent_span_id length".into());
                     continue;
                 }
-                let (Some(st), Some(et)) = (ts(sp.start_time_unix_nano), ts(sp.end_time_unix_nano)) else {
+                let (Some(st), Some(et)) = (ts(sp.start_time_unix_nano), ts(sp.end_time_unix_nano))
+                else {
                     rej.reject(|| "span timestamp out of range".into());
                     continue;
                 };
@@ -355,7 +398,11 @@ pub fn convert_spans(req: &ExportTraceServiceRequest, _ingest_ns: i64) -> Result
                 start.append_value(st);
                 end.append_value(et);
                 duration.append_value(et.saturating_sub(st));
-                let (code, msg) = sp.status.as_ref().map(|s| (s.code, s.message.as_str())).unwrap_or((0, ""));
+                let (code, msg) = sp
+                    .status
+                    .as_ref()
+                    .map(|s| (s.code, s.message.as_str()))
+                    .unwrap_or((0, ""));
                 status_code.append_value(code);
                 status_msg.append_option(non_empty(msg));
                 service.append_option(svc);
@@ -435,7 +482,11 @@ pub fn convert_spans(req: &ExportTraceServiceRequest, _ingest_ns: i64) -> Result
         Arc::new(dropped_events.finish()),
         Arc::new(dropped_links.finish()),
     ];
-    Ok(Converted { batch: RecordBatch::try_new(spans_schema(), cols)?, rejected: rej.count, first_error: rej.first })
+    Ok(Converted {
+        batch: RecordBatch::try_new(spans_schema(), cols)?,
+        rejected: rej.count,
+        first_error: rej.first,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -605,22 +656,26 @@ impl MetricsBuilder {
 
     fn push(&mut self, m: &MetricCtx<'_>, p: Point<'_>) -> Result<(), ArrowError> {
         let (Some(start), Some(time)) = (ts(p.start_ns), ts(p.time_ns)) else {
-            self.rej.reject(|| format!("metric {}: data point timestamp out of range", m.name));
+            self.rej
+                .reject(|| format!("metric {}: data point timestamp out of range", m.name));
             return Ok(());
         };
         if time == 0 {
-            self.rej.reject(|| format!("metric {}: data point has no timestamp", m.name));
+            self.rej
+                .reject(|| format!("metric {}: data point has no timestamp", m.name));
             return Ok(());
         }
         let mut ex_times = Vec::with_capacity(p.exemplars.len());
         for e in p.exemplars {
             let ok = ts(e.time_unix_nano).filter(|_| {
-                (e.trace_id.is_empty() || e.trace_id.len() == 16) && (e.span_id.is_empty() || e.span_id.len() == 8)
+                (e.trace_id.is_empty() || e.trace_id.len() == 16)
+                    && (e.span_id.is_empty() || e.span_id.len() == 8)
             });
             match ok {
                 Some(t) => ex_times.push(t),
                 None => {
-                    self.rej.reject(|| format!("metric {}: invalid exemplar", m.name));
+                    self.rej
+                        .reject(|| format!("metric {}: invalid exemplar", m.name));
                     return Ok(());
                 }
             }
@@ -637,7 +692,8 @@ impl MetricsBuilder {
         self.temporality.append_value(m.temporality);
         self.is_monotonic.append_option(m.is_monotonic);
         self.service.append_option(m.service);
-        self.start.append_option(if start == 0 { None } else { Some(start) });
+        self.start
+            .append_option(if start == 0 { None } else { Some(start) });
         self.time.append_value(time);
         self.value_double.append_option(p.value_double);
         self.value_int.append_option(p.value_int);
@@ -708,8 +764,16 @@ impl MetricsBuilder {
                     self.ex_int.append_null();
                 }
             }
-            self.ex_trace.append_option(if e.trace_id.is_empty() { None } else { Some(hex_lower(&e.trace_id)) });
-            self.ex_span.append_option(if e.span_id.is_empty() { None } else { Some(hex_lower(&e.span_id)) });
+            self.ex_trace.append_option(if e.trace_id.is_empty() {
+                None
+            } else {
+                Some(hex_lower(&e.trace_id))
+            });
+            self.ex_span.append_option(if e.span_id.is_empty() {
+                None
+            } else {
+                Some(hex_lower(&e.span_id))
+            });
             self.ex_attrs.append(&e.filtered_attributes)?;
         }
         self.ex_off.push(self.ex_time.len() as i32);
@@ -726,7 +790,10 @@ impl MetricsBuilder {
             let fields = quantile_struct_fields();
             let values = StructArray::try_new(
                 fields.clone(),
-                vec![Arc::new(self.q_quantile.finish()), Arc::new(self.q_value.finish())],
+                vec![
+                    Arc::new(self.q_quantile.finish()),
+                    Arc::new(self.q_value.finish()),
+                ],
                 None,
             )?;
             let item = Arc::new(Field::new("item", DataType::Struct(fields), true));
@@ -791,7 +858,10 @@ impl MetricsBuilder {
     }
 }
 
-pub fn convert_metrics(req: &ExportMetricsServiceRequest, _ingest_ns: i64) -> Result<Converted, ConvertError> {
+pub fn convert_metrics(
+    req: &ExportMetricsServiceRequest,
+    _ingest_ns: i64,
+) -> Result<Converted, ConvertError> {
     let mut b = MetricsBuilder::new();
     let mut scratch = String::new();
     for rm in &req.resource_metrics {
@@ -814,7 +884,9 @@ pub fn convert_metrics(req: &ExportMetricsServiceRequest, _ingest_ns: i64) -> Re
                     Data::Gauge(_) => ("gauge", 0, None),
                     Data::Sum(s) => ("sum", s.aggregation_temporality, Some(s.is_monotonic)),
                     Data::Histogram(h) => ("histogram", h.aggregation_temporality, None),
-                    Data::ExponentialHistogram(h) => ("exponential_histogram", h.aggregation_temporality, None),
+                    Data::ExponentialHistogram(h) => {
+                        ("exponential_histogram", h.aggregation_temporality, None)
+                    }
                     Data::Summary(_) => ("summary", 0, None),
                 };
                 let mut base_hash = scope_hash.clone();
@@ -851,10 +923,14 @@ pub fn convert_metrics(req: &ExportMetricsServiceRequest, _ingest_ns: i64) -> Re
                     Data::Sum(s) => push_number_points(&mut b, &ctx, &s.data_points)?,
                     Data::Histogram(h) => {
                         for dp in &h.data_points {
-                            if !dp.bucket_counts.is_empty() && dp.bucket_counts.len() != dp.explicit_bounds.len() + 1
+                            if !dp.bucket_counts.is_empty()
+                                && dp.bucket_counts.len() != dp.explicit_bounds.len() + 1
                             {
                                 b.rej.reject(|| {
-                                    format!("histogram {}: bucket_counts length must be bounds + 1", metric.name)
+                                    format!(
+                                        "histogram {}: bucket_counts length must be bounds + 1",
+                                        metric.name
+                                    )
                                 });
                                 continue;
                             }
@@ -941,7 +1017,8 @@ fn push_number_points(
             Some(number_data_point::Value::AsDouble(d)) => (Some(d), None),
             Some(number_data_point::Value::AsInt(i)) => (None, Some(i)),
             None => {
-                b.rej.reject(|| format!("metric {}: number data point has no value", ctx.name));
+                b.rej
+                    .reject(|| format!("metric {}: number data point has no value", ctx.name));
                 continue;
             }
         };

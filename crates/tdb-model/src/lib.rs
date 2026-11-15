@@ -6,7 +6,9 @@ pub mod convert;
 pub mod schema;
 pub mod synth;
 
-pub use convert::{ConvertError, Converted, convert_logs, convert_metrics, convert_spans, hex_lower};
+pub use convert::{
+    ConvertError, Converted, convert_logs, convert_metrics, convert_spans, hex_lower,
+};
 
 use arrow::datatypes::SchemaRef;
 
@@ -72,7 +74,11 @@ impl Signal {
         match self {
             Signal::Logs => &[schema::col::SERVICE_NAME, schema::col::TIMESTAMP],
             Signal::Traces => &[schema::col::TRACE_ID, schema::col::START_TIME],
-            Signal::Metrics => &[schema::col::METRIC_NAME, schema::col::SERIES_ID, schema::col::TIMESTAMP],
+            Signal::Metrics => &[
+                schema::col::METRIC_NAME,
+                schema::col::SERIES_ID,
+                schema::col::TIMESTAMP,
+            ],
         }
     }
 }

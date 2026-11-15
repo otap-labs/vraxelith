@@ -36,7 +36,11 @@ fn collect(wal: &Wal, from: u64) -> Vec<(u64, Bytes)> {
 }
 
 fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn write_n(mut c: WalConfig, n: u64, sync: SyncPolicy) {
@@ -56,7 +60,11 @@ fn append_reopen_replay_with_rotation() {
     let d = tempfile::tempdir().unwrap();
     write_n(cfg(d.path()), 300, SyncPolicy::Always);
     let (wal, rep) = Wal::open(cfg(d.path())).unwrap();
-    assert!(rep.segments > 3, "expected rotation, got {} segments", rep.segments);
+    assert!(
+        rep.segments > 3,
+        "expected rotation, got {} segments",
+        rep.segments
+    );
     assert_eq!(rep.records, 300);
     assert_eq!(rep.last_seq, Some(300));
     assert_eq!(rep.next_seq, 301);
@@ -101,7 +109,9 @@ fn min_next_seq_survives_empty_wal() {
     c.min_next_seq = 11;
     let (wal, rep) = Wal::open(c).unwrap();
     assert_eq!(rep.next_seq, 11);
-    let seq = rt().block_on(wal.append(1, Bytes::from_static(b"a"))).unwrap();
+    let seq = rt()
+        .block_on(wal.append(1, Bytes::from_static(b"a")))
+        .unwrap();
     assert_eq!(seq, 11);
 }
 
@@ -172,10 +182,16 @@ fn corruption_in_sealed_segment_is_an_error() {
 fn missing_middle_segment_is_an_error() {
     let d = tempfile::tempdir().unwrap();
     write_n(cfg(d.path()), 300, SyncPolicy::Always);
-    let mut segs: Vec<_> = fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut segs: Vec<_> = fs::read_dir(d.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     segs.sort();
     fs::remove_file(&segs[2]).unwrap();
-    assert!(matches!(Wal::open(cfg(d.path())), Err(WalError::Corruption { .. })));
+    assert!(matches!(
+        Wal::open(cfg(d.path())),
+        Err(WalError::Corruption { .. })
+    ));
 }
 
 #[test]
@@ -194,7 +210,12 @@ fn concurrent_appends_are_contiguous_and_complete() {
                 let mut v = Vec::new();
                 for i in 0..200u64 {
                     let id = t * 1000 + i;
-                    v.push((wal.append(2, Bytes::from(id.to_le_bytes().to_vec())).await.unwrap(), id));
+                    v.push((
+                        wal.append(2, Bytes::from(id.to_le_bytes().to_vec()))
+                            .await
+                            .unwrap(),
+                        id,
+                    ));
                 }
                 v
             }));

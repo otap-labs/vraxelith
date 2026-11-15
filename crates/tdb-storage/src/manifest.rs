@@ -39,7 +39,10 @@ pub struct StreamKey {
 
 impl StreamKey {
     pub fn new(tenant: impl Into<String>, signal: Signal) -> Self {
-        Self { tenant: tenant.into(), signal: SignalTag(signal) }
+        Self {
+            tenant: tenant.into(),
+            signal: SignalTag(signal),
+        }
     }
     pub fn signal(&self) -> Signal {
         self.signal.0
@@ -65,7 +68,9 @@ impl Serialize for SignalTag {
 impl<'de> Deserialize<'de> for SignalTag {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        Signal::from_table_name(&s).map(SignalTag).ok_or_else(|| serde::de::Error::custom(format!("unknown signal {s}")))
+        Signal::from_table_name(&s)
+            .map(SignalTag)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown signal {s}")))
     }
 }
 
@@ -133,7 +138,11 @@ struct Envelope {
 
 impl Manifest {
     pub fn new() -> Self {
-        Manifest { format_version: MANIFEST_FORMAT_VERSION, next_segment_id: 1, ..Default::default() }
+        Manifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            next_segment_id: 1,
+            ..Default::default()
+        }
     }
 
     pub fn stream_mut(&mut self, key: &StreamKey) -> &mut StreamEntry {
@@ -163,8 +172,8 @@ impl Manifest {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io(&path, e)),
         };
-        let env: Envelope =
-            serde_json::from_str(&text).map_err(|e| Error::Corruption(format!("manifest envelope: {e}")))?;
+        let env: Envelope = serde_json::from_str(&text)
+            .map_err(|e| Error::Corruption(format!("manifest envelope: {e}")))?;
         if env.magic != ENVELOPE_MAGIC {
             return Err(Error::Corruption("manifest magic mismatch".into()));
         }
@@ -177,21 +186,23 @@ impl Manifest {
         if crc32c::crc32c(env.body.as_bytes()) != env.crc32c {
             return Err(Error::Corruption("manifest checksum mismatch".into()));
         }
-        let m: Manifest =
-            serde_json::from_str(&env.body).map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
+        let m: Manifest = serde_json::from_str(&env.body)
+            .map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
         Ok(Some(m))
     }
 
     /// Atomically replace the manifest in `dir`.
     pub fn store(&self, dir: &Path) -> Result<()> {
-        let body = serde_json::to_string(self).map_err(|e| Error::Corruption(format!("serialize manifest: {e}")))?;
+        let body = serde_json::to_string(self)
+            .map_err(|e| Error::Corruption(format!("serialize manifest: {e}")))?;
         let env = Envelope {
             magic: ENVELOPE_MAGIC.into(),
             format_version: MANIFEST_FORMAT_VERSION,
             crc32c: crc32c::crc32c(body.as_bytes()),
             body,
         };
-        let text = serde_json::to_string(&env).map_err(|e| Error::Corruption(format!("serialize envelope: {e}")))?;
+        let text = serde_json::to_string(&env)
+            .map_err(|e| Error::Corruption(format!("serialize envelope: {e}")))?;
         let tmp = dir.join(MANIFEST_TMP);
         {
             let mut f = OpenOptions::new()
@@ -200,7 +211,8 @@ impl Manifest {
                 .write(true)
                 .open(&tmp)
                 .map_err(|e| Error::io(&tmp, e))?;
-            f.write_all(text.as_bytes()).map_err(|e| Error::io(&tmp, e))?;
+            f.write_all(text.as_bytes())
+                .map_err(|e| Error::io(&tmp, e))?;
             crate::failpoint!("manifest-before-sync");
             f.sync_all().map_err(|e| Error::io(&tmp, e))?;
         }
@@ -268,8 +280,13 @@ mod tests {
         assert_eq!(l, m);
         assert_eq!(l.flushed_seq(&k), 7);
         let p = d.path().join(MANIFEST_FILE);
-        let s = fs::read_to_string(&p).unwrap().replace("\\\"flushed_seq\\\":7", "\\\"flushed_seq\\\":8");
+        let s = fs::read_to_string(&p)
+            .unwrap()
+            .replace("\\\"flushed_seq\\\":7", "\\\"flushed_seq\\\":8");
         fs::write(&p, s).unwrap();
-        assert!(matches!(Manifest::load(d.path()), Err(Error::Corruption(_))));
+        assert!(matches!(
+            Manifest::load(d.path()),
+            Err(Error::Corruption(_))
+        ));
     }
 }

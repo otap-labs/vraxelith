@@ -61,10 +61,17 @@ impl IngestPayload {
         if p.len() < 5 + tlen + 8 {
             return Err(bad("truncated tenant/timestamp"));
         }
-        let tenant = std::str::from_utf8(&p[5..5 + tlen]).map_err(|_| bad("tenant not UTF-8"))?.to_string();
+        let tenant = std::str::from_utf8(&p[5..5 + tlen])
+            .map_err(|_| bad("tenant not UTF-8"))?
+            .to_string();
         let ingest_ns = i64::from_le_bytes(p[5 + tlen..13 + tlen].try_into().expect("8 bytes"));
         let request = p.split_off(13 + tlen);
-        Ok(Self { signal, tenant, ingest_ns, request })
+        Ok(Self {
+            signal,
+            tenant,
+            ingest_ns,
+            request,
+        })
     }
 }
 
@@ -80,7 +87,10 @@ mod tests {
             ingest_ns: -5,
             request: Bytes::from_static(b"\x01\x02proto"),
         };
-        assert_eq!(IngestPayload::decode(Signal::Traces.as_u8(), p.encode()).unwrap(), p);
+        assert_eq!(
+            IngestPayload::decode(Signal::Traces.as_u8(), p.encode()).unwrap(),
+            p
+        );
         assert!(IngestPayload::decode(9, p.encode()).is_err());
         assert!(IngestPayload::decode(2, p.encode().slice(..6)).is_err());
     }

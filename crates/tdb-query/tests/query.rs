@@ -11,7 +11,11 @@ const BASE: u64 = 1_700_000_000_000_000_000;
 const MIN: u64 = 60_000_000_000;
 
 fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn count(batches: &[RecordBatch]) -> i64 {
@@ -33,14 +37,32 @@ async fn setup(dir: &std::path::Path) -> (Arc<Engine>, QueryEngine, Vec<[u8; 16]
         let (r, t) = synth::traces_request(m, 100, 3, BASE + m * MIN, MIN / 2);
         ids.extend(t);
         engine.ingest("acme", OtlpRequest::Traces(r)).await.unwrap();
-        engine.ingest("acme", OtlpRequest::Logs(synth::logs_request(m, 2, 50, BASE + m * MIN, MIN / 2))).await.unwrap();
+        engine
+            .ingest(
+                "acme",
+                OtlpRequest::Logs(synth::logs_request(m, 2, 50, BASE + m * MIN, MIN / 2)),
+            )
+            .await
+            .unwrap();
         engine.flush(true).await.unwrap();
     }
     let (r, t) = synth::traces_request(99, 10, 3, BASE + 4 * MIN, MIN / 2);
     ids.extend(t);
     engine.ingest("acme", OtlpRequest::Traces(r)).await.unwrap();
-    engine.ingest("acme", OtlpRequest::Metrics(synth::metrics_request(1, 3, 4, BASE, 10_000_000_000))).await.unwrap();
-    engine.ingest("other", OtlpRequest::Traces(synth::traces_request(5, 7, 1, BASE, 1).0)).await.unwrap();
+    engine
+        .ingest(
+            "acme",
+            OtlpRequest::Metrics(synth::metrics_request(1, 3, 4, BASE, 10_000_000_000)),
+        )
+        .await
+        .unwrap();
+    engine
+        .ingest(
+            "other",
+            OtlpRequest::Traces(synth::traces_request(5, 7, 1, BASE, 1).0),
+        )
+        .await
+        .unwrap();
     let q = QueryEngine::new(engine.clone(), QueryConfig::default());
     (engine, q, ids)
 }
@@ -107,11 +129,33 @@ fn trace_lookup_finds_spans_in_segments_and_memtable() {
             assert_eq!(tid.value(0), hex);
         }
         // Uppercase input is normalized.
-        assert_eq!(rows(&q.trace("acme", &hex_lower(&ids[1]).to_uppercase()).await.unwrap()), 3);
+        assert_eq!(
+            rows(
+                &q.trace("acme", &hex_lower(&ids[1]).to_uppercase())
+                    .await
+                    .unwrap()
+            ),
+            3
+        );
         assert_eq!(rows(&q.trace("acme", &"0".repeat(32)).await.unwrap()), 0);
-        assert!(matches!(q.trace("acme", "xyz").await, Err(QueryError::Invalid(_))));
-        let plan = q.explain("acme", &format!("SELECT * FROM spans WHERE trace_id = '{}'", hex_lower(&ids[0]))).await.unwrap();
-        assert!(plan.matches(".parquet").count() <= 2, "trace filter should prune segments:\n{plan}");
+        assert!(matches!(
+            q.trace("acme", "xyz").await,
+            Err(QueryError::Invalid(_))
+        ));
+        let plan = q
+            .explain(
+                "acme",
+                &format!(
+                    "SELECT * FROM spans WHERE trace_id = '{}'",
+                    hex_lower(&ids[0])
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            plan.matches(".parquet").count() <= 2,
+            "trace filter should prune segments:\n{plan}"
+        );
     });
 }
 
@@ -120,12 +164,30 @@ fn tenants_cannot_see_each_other() {
     let d = tempfile::tempdir().unwrap();
     rt().block_on(async {
         let (_e, q, ids) = setup(d.path()).await;
-        assert_eq!(count(&q.sql("other", "SELECT count(*) FROM spans").await.unwrap()), 7);
-        assert_eq!(count(&q.sql("other", "SELECT count(*) FROM logs").await.unwrap()), 0);
-        assert_eq!(rows(&q.trace("other", &hex_lower(&ids[0])).await.unwrap()), 0);
-        assert_eq!(count(&q.sql("nobody", "SELECT count(*) FROM spans").await.unwrap()), 0);
+        assert_eq!(
+            count(&q.sql("other", "SELECT count(*) FROM spans").await.unwrap()),
+            7
+        );
+        assert_eq!(
+            count(&q.sql("other", "SELECT count(*) FROM logs").await.unwrap()),
+            0
+        );
+        assert_eq!(
+            rows(&q.trace("other", &hex_lower(&ids[0])).await.unwrap()),
+            0
+        );
+        assert_eq!(
+            count(&q.sql("nobody", "SELECT count(*) FROM spans").await.unwrap()),
+            0
+        );
         // No catalog trick exposes other tenants' tables.
-        let t = q.sql("other", "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").await.unwrap();
+        let t = q
+            .sql(
+                "other",
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+            )
+            .await
+            .unwrap();
         assert_eq!(rows(&t), 3);
         assert!(q.sql("../acme", "SELECT 1").await.is_err());
     });
@@ -159,18 +221,49 @@ fn result_size_memory_and_timeout_limits() {
         let (e, _, _) = setup(d.path()).await;
         let q = QueryEngine::new(
             e.clone(),
-            QueryConfig { max_result_rows: 100, memory_limit_bytes: 64 << 10, ..Default::default() },
+            QueryConfig {
+                max_result_rows: 100,
+                memory_limit_bytes: 64 << 10,
+                ..Default::default()
+            },
         );
-        assert!(matches!(q.sql("acme", "SELECT * FROM spans").await, Err(QueryError::TooManyRows(100))));
-        assert_eq!(rows(&q.sql("acme", "SELECT * FROM spans LIMIT 50").await.unwrap()), 50);
+        assert!(matches!(
+            q.sql("acme", "SELECT * FROM spans").await,
+            Err(QueryError::TooManyRows(100))
+        ));
+        assert_eq!(
+            rows(&q.sql("acme", "SELECT * FROM spans LIMIT 50").await.unwrap()),
+            50
+        );
         // A large sort cannot exceed the memory limit (it spills or fails cleanly).
-        let r = q.sql("acme", "SELECT name, attributes FROM spans ORDER BY name, start_time LIMIT 5").await;
+        let r = q
+            .sql(
+                "acme",
+                "SELECT name, attributes FROM spans ORDER BY name, start_time LIMIT 5",
+            )
+            .await;
         match r {
             Ok(b) => assert_eq!(rows(&b), 5),
-            Err(err) => assert!(err.to_string().to_lowercase().contains("resources exhausted"), "{err}"),
+            Err(err) => assert!(
+                err.to_string()
+                    .to_lowercase()
+                    .contains("resources exhausted"),
+                "{err}"
+            ),
         }
-        let q = QueryEngine::new(e, QueryConfig { timeout: Duration::from_millis(1), ..Default::default() });
-        let r = q.sql("acme", "SELECT count(*) FROM spans a, spans b WHERE a.name <> b.name").await;
+        let q = QueryEngine::new(
+            e,
+            QueryConfig {
+                timeout: Duration::from_millis(1),
+                ..Default::default()
+            },
+        );
+        let r = q
+            .sql(
+                "acme",
+                "SELECT count(*) FROM spans a, spans b WHERE a.name <> b.name",
+            )
+            .await;
         assert!(matches!(r, Err(QueryError::Timeout(_))), "{r:?}");
     });
 }
@@ -217,7 +310,10 @@ fn queries_see_consistent_data_during_compaction_and_retention() {
         }
         reader.await.unwrap();
         let _ = e.stats().segments;
-        let arr = q.sql("acme", "SELECT trace_id FROM spans LIMIT 1").await.unwrap();
+        let arr = q
+            .sql("acme", "SELECT trace_id FROM spans LIMIT 1")
+            .await
+            .unwrap();
         assert!(!arr[0].column(0).is_null(0));
     });
 }

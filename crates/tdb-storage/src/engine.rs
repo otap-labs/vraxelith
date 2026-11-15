@@ -35,7 +35,11 @@ pub struct CompactionOptions {
 
 impl Default for CompactionOptions {
     fn default() -> Self {
-        Self { enabled: true, min_segments: 4, max_input_bytes: 512 << 20 }
+        Self {
+            enabled: true,
+            min_segments: 4,
+            max_input_bytes: 512 << 20,
+        }
     }
 }
 
@@ -76,10 +80,16 @@ impl EngineConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.memtable_flush_bytes == 0 || self.memtable_hard_limit_bytes < self.memtable_flush_bytes {
-            return Err(Error::Config("memtable_hard_limit_bytes must be >= memtable_flush_bytes > 0".into()));
+        if self.memtable_flush_bytes == 0
+            || self.memtable_hard_limit_bytes < self.memtable_flush_bytes
+        {
+            return Err(Error::Config(
+                "memtable_hard_limit_bytes must be >= memtable_flush_bytes > 0".into(),
+            ));
         }
-        if self.partition_duration.as_nanos() == 0 || self.partition_duration.as_nanos() > i64::MAX as u128 {
+        if self.partition_duration.as_nanos() == 0
+            || self.partition_duration.as_nanos() > i64::MAX as u128
+        {
             return Err(Error::Config("partition_duration out of range".into()));
         }
         if self.compaction.min_segments < 2 {
@@ -132,7 +142,9 @@ impl OtlpRequest {
         Ok(match signal {
             Signal::Logs => OtlpRequest::Logs(ExportLogsServiceRequest::decode(b).map_err(e)?),
             Signal::Traces => OtlpRequest::Traces(ExportTraceServiceRequest::decode(b).map_err(e)?),
-            Signal::Metrics => OtlpRequest::Metrics(ExportMetricsServiceRequest::decode(b).map_err(e)?),
+            Signal::Metrics => {
+                OtlpRequest::Metrics(ExportMetricsServiceRequest::decode(b).map_err(e)?)
+            }
         })
     }
 }
@@ -150,13 +162,21 @@ pub struct IngestOutcome {
 pub fn validate_tenant(t: &str) -> Result<()> {
     let ok = !t.is_empty()
         && t.len() <= 64
-        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         && !t.starts_with('-');
-    if ok { Ok(()) } else { Err(Error::InvalidArgument(format!("invalid tenant id {t:?}"))) }
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!("invalid tenant id {t:?}")))
+    }
 }
 
 pub fn now_ns() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 fn now_ms() -> u64 {
@@ -359,6 +379,8 @@ pub struct Engine {
     closing: AtomicBool,
     flush_needed: Notify,
     counters: Counters,
+    /// Exclusive lock on the data directory, held for the engine's lifetime.
+    _lock: fs::File,
 }
 
 impl Engine {
@@ -368,6 +390,7 @@ impl Engine {
         let started = Instant::now();
         let dir = cfg.data_dir.clone();
         create_dir_durable(&dir)?;
+        let lock = acquire_lock(&dir)?;
         create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         Manifest::remove_temp(&dir)?;
         let manifest = match Manifest::load(&dir)? {
@@ -378,19 +401,27 @@ impl Engine {
                 m
             }
         };
-        let mut info = RecoveryInfo { manifest_version: manifest.version, ..Default::default() };
+        let mut info = RecoveryInfo {
+            manifest_version: manifest.version,
+            ..Default::default()
+        };
 
         // Remove files not referenced by the manifest.
         let live: HashSet<PathBuf> = manifest
             .all_segments()
-            .flat_map(|s| std::iter::once(dir.join(&s.path)).chain(s.trace_filter_path.as_ref().map(|p| dir.join(p))))
+            .flat_map(|s| {
+                std::iter::once(dir.join(&s.path))
+                    .chain(s.trace_filter_path.as_ref().map(|p| dir.join(p)))
+            })
             .collect();
         info.orphan_files_removed = remove_orphans(&dir.join(SEGMENTS_DIR), &live)?;
 
         // Every referenced file must exist with the recorded size.
         let mut segments: HashMap<StreamKey, Vec<Arc<SegmentHandle>>> = HashMap::new();
         for entry in manifest.streams.values() {
-            let Some(key) = entry.key.clone() else { continue };
+            let Some(key) = entry.key.clone() else {
+                continue;
+            };
             for m in &entry.segments {
                 let p = dir.join(&m.path);
                 let len = fs::metadata(&p).map_err(|e| Error::io(&p, e))?.len();
@@ -401,7 +432,10 @@ impl Engine {
                         m.file_bytes
                     )));
                 }
-                segments.entry(key.clone()).or_default().push(SegmentHandle::new(&dir, m.clone()));
+                segments
+                    .entry(key.clone())
+                    .or_default()
+                    .push(SegmentHandle::new(&dir, m.clone()));
                 info.segments += 1;
             }
         }
@@ -419,37 +453,51 @@ impl Engine {
             manifest_version: AtomicU64::new(manifest.version),
             cfg,
             wal,
-            state: RwLock::new(State { mem: HashMap::new(), segments, mem_bytes: 0 }),
+            state: RwLock::new(State {
+                mem: HashMap::new(),
+                segments,
+                mem_bytes: 0,
+            }),
             manifest: tokio::sync::Mutex::new(manifest),
             ingest_order: tokio::sync::Mutex::new(()),
             fatal: Mutex::new(None),
             closing: AtomicBool::new(false),
             flush_needed: Notify::new(),
             counters: Counters::default(),
+            _lock: lock,
         });
 
         // Replay records not yet contained in segments.
         let flushed: HashMap<StreamKey, u64> = {
             let m = engine.manifest.lock().await;
-            m.streams.values().filter_map(|e| e.key.clone().map(|k| (k, e.state.flushed_seq))).collect()
+            m.streams
+                .values()
+                .filter_map(|e| e.key.clone().map(|k| (k, e.state.flushed_seq)))
+                .collect()
         };
         let mut pending: Vec<(u64, IngestPayload)> = Vec::new();
         let mut replay_err = None;
-        engine.wal.replay(1, |rec| {
-            match IngestPayload::decode(rec.kind, rec.payload) {
-                Ok(p) => {
-                    let key = StreamKey::new(p.tenant.clone(), p.signal);
-                    if rec.seq <= flushed.get(&key).copied().unwrap_or(0) {
-                        info.wal_records_skipped += 1;
-                    } else {
-                        pending.push((rec.seq, p));
+        engine
+            .wal
+            .replay(1, |rec| {
+                match IngestPayload::decode(rec.kind, rec.payload) {
+                    Ok(p) => {
+                        let key = StreamKey::new(p.tenant.clone(), p.signal);
+                        if rec.seq <= flushed.get(&key).copied().unwrap_or(0) {
+                            info.wal_records_skipped += 1;
+                        } else {
+                            pending.push((rec.seq, p));
+                        }
                     }
+                    Err(e) => replay_err = Some(e),
                 }
-                Err(e) => replay_err = Some(e),
-            }
-            if replay_err.is_some() { Err(tdb_wal::WalError::Closed) } else { Ok(()) }
-        })
-        .map_err(|e| replay_err.take().unwrap_or(Error::Wal(e)))?;
+                if replay_err.is_some() {
+                    Err(tdb_wal::WalError::Closed)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|e| replay_err.take().unwrap_or(Error::Wal(e)))?;
         if let Some(e) = replay_err {
             return Err(e);
         }
@@ -514,20 +562,38 @@ impl Engine {
         let signal = req.signal();
         let ingest_ns = now_ns();
         let conv = req.convert(ingest_ns)?;
-        self.counters.ingest_requests.fetch_add(1, Ordering::Relaxed);
-        self.counters.rejected_rows.fetch_add(conv.rejected, Ordering::Relaxed);
-        let mut outcome =
-            IngestOutcome { accepted: conv.accepted(), rejected: conv.rejected, first_error: conv.first_error, seq: None };
+        self.counters
+            .ingest_requests
+            .fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .rejected_rows
+            .fetch_add(conv.rejected, Ordering::Relaxed);
+        let mut outcome = IngestOutcome {
+            accepted: conv.accepted(),
+            rejected: conv.rejected,
+            first_error: conv.first_error,
+            seq: None,
+        };
         if conv.batch.num_rows() == 0 {
             return Ok(outcome);
         }
         let batch_bytes = segment::batch_bytes(&conv.batch);
         if self.state.read().mem_bytes + batch_bytes > self.cfg.memtable_hard_limit_bytes {
-            self.counters.backpressure_rejections.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .backpressure_rejections
+                .fetch_add(1, Ordering::Relaxed);
             self.flush_needed.notify_one();
-            return Err(Error::ResourceExhausted("memtable memory budget exceeded; retry later".into()));
+            return Err(Error::ResourceExhausted(
+                "memtable memory budget exceeded; retry later".into(),
+            ));
         }
-        let payload = IngestPayload { signal, tenant: tenant.to_string(), ingest_ns, request: req.encode() }.encode();
+        let payload = IngestPayload {
+            signal,
+            tenant: tenant.to_string(),
+            ingest_ns,
+            request: req.encode(),
+        }
+        .encode();
         if payload.len() > self.cfg.max_record_bytes {
             return Err(Error::InvalidArgument(format!(
                 "encoded request of {} bytes exceeds the {} byte limit",
@@ -541,7 +607,9 @@ impl Engine {
             self.check_writable()?;
             let pending = match self.wal.submit(signal.as_u8(), payload).await {
                 Ok(p) => p,
-                Err(e @ tdb_wal::WalError::RecordTooLarge { .. }) => return Err(Error::InvalidArgument(e.to_string())),
+                Err(e @ tdb_wal::WalError::RecordTooLarge { .. }) => {
+                    return Err(Error::InvalidArgument(e.to_string()));
+                }
                 Err(e) => return Err(self.set_fatal(format!("WAL submit failed: {e}"))),
             };
             if self.insert_mem(StreamKey::new(tenant, signal), pending.seq(), conv.batch) {
@@ -549,9 +617,16 @@ impl Engine {
             }
             pending
         };
-        let seq = pending.wait().await.map_err(|e| self.set_fatal(format!("WAL commit failed: {e}")))?;
-        self.counters.ingested_rows.fetch_add(outcome.accepted, Ordering::Relaxed);
-        self.counters.ingest_bytes.fetch_add(payload_len, Ordering::Relaxed);
+        let seq = pending
+            .wait()
+            .await
+            .map_err(|e| self.set_fatal(format!("WAL commit failed: {e}")))?;
+        self.counters
+            .ingested_rows
+            .fetch_add(outcome.accepted, Ordering::Relaxed);
+        self.counters
+            .ingest_bytes
+            .fetch_add(payload_len, Ordering::Relaxed);
         outcome.seq = Some(seq);
         Ok(outcome)
     }
@@ -559,8 +634,13 @@ impl Engine {
     /// Streams known to the engine for a tenant.
     pub fn streams(&self, tenant: &str) -> Vec<StreamKey> {
         let st = self.state.read();
-        let mut v: Vec<StreamKey> =
-            st.mem.keys().chain(st.segments.keys()).filter(|k| k.tenant == tenant).cloned().collect();
+        let mut v: Vec<StreamKey> = st
+            .mem
+            .keys()
+            .chain(st.segments.keys())
+            .filter(|k| k.tenant == tenant)
+            .cloned()
+            .collect();
         v.sort();
         v.dedup();
         v
@@ -572,12 +652,26 @@ impl Engine {
         let st = self.state.read();
         let mut mem = Vec::new();
         if let Some(sm) = st.mem.get(key) {
-            for m in sm.frozen.iter().map(|a| a.as_ref()).chain(std::iter::once(&sm.active)) {
-                mem.extend(m.entries.iter().filter(|(s, _)| *s <= committed).map(|(_, b)| b.clone()));
+            for m in sm
+                .frozen
+                .iter()
+                .map(|a| a.as_ref())
+                .chain(std::iter::once(&sm.active))
+            {
+                mem.extend(
+                    m.entries
+                        .iter()
+                        .filter(|(s, _)| *s <= committed)
+                        .map(|(_, b)| b.clone()),
+                );
             }
         }
         let segments = st.segments.get(key).cloned().unwrap_or_default();
-        StreamSnapshot { key: key.clone(), mem, segments }
+        StreamSnapshot {
+            key: key.clone(),
+            mem,
+            segments,
+        }
     }
 
     /// Freeze memtables that are due (or all, if `force`), then flush every
@@ -596,7 +690,10 @@ impl Engine {
             let mut work = Vec::new();
             for (k, sm) in st.mem.iter_mut() {
                 let due = force
-                    || sm.active.created.is_some_and(|c| c.elapsed() >= self.cfg.memtable_max_age)
+                    || sm
+                        .active
+                        .created
+                        .is_some_and(|c| c.elapsed() >= self.cfg.memtable_max_age)
                     || sm.active.bytes >= self.cfg.memtable_flush_bytes;
                 if due {
                     sm.freeze();
@@ -613,10 +710,20 @@ impl Engine {
         Ok(written)
     }
 
-    async fn flush_memtable(&self, manifest: &mut Manifest, key: &StreamKey, mt: Arc<Memtable>) -> Result<usize> {
-        let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else { return Ok(0) };
+    async fn flush_memtable(
+        &self,
+        manifest: &mut Manifest,
+        key: &StreamKey,
+        mt: Arc<Memtable>,
+    ) -> Result<usize> {
+        let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else {
+            return Ok(0);
+        };
         // Never persist rows whose WAL record is not durable.
-        self.wal.wait_committed(max_seq).await.map_err(|e| self.set_fatal(format!("WAL failed before flush: {e}")))?;
+        self.wal
+            .wait_committed(max_seq)
+            .await
+            .map_err(|e| self.set_fatal(format!("WAL failed before flush: {e}")))?;
         let signal = key.signal();
         let partition_ns = self.cfg.partition_duration.as_nanos() as i64;
         let dir = self.cfg.data_dir.clone();
@@ -629,10 +736,20 @@ impl Engine {
             let batches: Vec<RecordBatch> = mt2.entries.iter().map(|(_, b)| b.clone()).collect();
             let all = segment::concat(signal, &batches)?;
             let mut out = Vec::new();
-            let mut id = first_id;
-            for (partition_start, part) in segment::split_by_partition(signal, &all, partition_ns)? {
-                out.push(write_segment(&dir, &rel_dir, id, signal, partition_start, &part, &opts, 0, min_seq, max_seq)?);
-                id += 1;
+            let parts = segment::split_by_partition(signal, &all, partition_ns)?;
+            for (id, (partition_start, part)) in (first_id..).zip(parts) {
+                out.push(write_segment(
+                    &dir,
+                    &rel_dir,
+                    id,
+                    signal,
+                    partition_start,
+                    &part,
+                    &opts,
+                    0,
+                    min_seq,
+                    max_seq,
+                )?);
             }
             Ok(out)
         })
@@ -655,17 +772,27 @@ impl Engine {
         let bytes: u64 = metas.iter().map(|m| m.file_bytes).sum();
         {
             let mut st = self.state.write();
-            let handles: Vec<_> = metas.into_iter().map(|m| SegmentHandle::new(&self.cfg.data_dir, m)).collect();
+            let handles: Vec<_> = metas
+                .into_iter()
+                .map(|m| SegmentHandle::new(&self.cfg.data_dir, m))
+                .collect();
             st.segments.entry(key.clone()).or_default().extend(handles);
             if let Some(sm) = st.mem.get_mut(key) {
                 let front = sm.frozen.pop_front();
-                debug_assert!(front.as_ref().is_some_and(|f| Arc::ptr_eq(f, &mt)), "frozen memtables flush in order");
+                debug_assert!(
+                    front.as_ref().is_some_and(|f| Arc::ptr_eq(f, &mt)),
+                    "frozen memtables flush in order"
+                );
             }
             st.mem_bytes -= mt.bytes;
         }
         self.counters.flushes.fetch_add(1, Ordering::Relaxed);
-        self.counters.flushed_rows.fetch_add(rows, Ordering::Relaxed);
-        self.counters.flushed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.counters
+            .flushed_rows
+            .fetch_add(rows, Ordering::Relaxed);
+        self.counters
+            .flushed_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
         tracing::debug!(stream = %key, rows, bytes, max_seq, "flushed memtable");
         Ok(1)
     }
@@ -692,7 +819,12 @@ impl Engine {
             let floor = st
                 .mem
                 .values()
-                .flat_map(|sm| sm.frozen.iter().filter_map(|m| m.min_seq()).chain(sm.active.min_seq()))
+                .flat_map(|sm| {
+                    sm.frozen
+                        .iter()
+                        .filter_map(|m| m.min_seq())
+                        .chain(sm.active.min_seq())
+                })
                 .min();
             match floor {
                 Some(f) => f - 1,
@@ -711,7 +843,9 @@ impl Engine {
         let mut manifest = self.manifest.lock().await;
         let mut merges = 0;
         loop {
-            let Some((key, inputs)) = self.pick_compaction() else { break };
+            let Some((key, inputs)) = self.pick_compaction() else {
+                break;
+            };
             self.merge(&mut manifest, &key, inputs).await?;
             merges += 1;
         }
@@ -726,7 +860,10 @@ impl Engine {
         for key in keys {
             let mut groups: BTreeMap<(i64, u32), Vec<Arc<SegmentHandle>>> = BTreeMap::new();
             for s in &st.segments[key] {
-                groups.entry((s.meta.partition_start, s.meta.level)).or_default().push(s.clone());
+                groups
+                    .entry((s.meta.partition_start, s.meta.level))
+                    .or_default()
+                    .push(s.clone());
             }
             for (_, mut g) in groups {
                 if g.len() < opts.min_segments {
@@ -750,7 +887,12 @@ impl Engine {
         None
     }
 
-    async fn merge(&self, manifest: &mut Manifest, key: &StreamKey, inputs: Vec<Arc<SegmentHandle>>) -> Result<()> {
+    async fn merge(
+        &self,
+        manifest: &mut Manifest,
+        key: &StreamKey,
+        inputs: Vec<Arc<SegmentHandle>>,
+    ) -> Result<()> {
         let signal = key.signal();
         let dir = self.cfg.data_dir.clone();
         let opts = self.cfg.segment.clone();
@@ -769,7 +911,18 @@ impl Engine {
             }
             let all = segment::concat(signal, &batches)?;
             crate::failpoint!("compaction-before-write");
-            write_segment(&dir, &rel_dir, id, signal, partition_start, &all, &opts, level, min_seq, max_seq)
+            write_segment(
+                &dir,
+                &rel_dir,
+                id,
+                signal,
+                partition_start,
+                &all,
+                &opts,
+                level,
+                min_seq,
+                max_seq,
+            )
         })
         .await
         .map_err(|e| Error::Fatal(format!("compaction task panicked: {e}")))??;
@@ -795,8 +948,12 @@ impl Engine {
             s.obsolete.store(true, Ordering::SeqCst);
         }
         self.counters.compactions.fetch_add(1, Ordering::Relaxed);
-        self.counters.compaction_bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
-        self.counters.compaction_bytes_out.fetch_add(bytes_out, Ordering::Relaxed);
+        self.counters
+            .compaction_bytes_in
+            .fetch_add(bytes_in, Ordering::Relaxed);
+        self.counters
+            .compaction_bytes_out
+            .fetch_add(bytes_out, Ordering::Relaxed);
         tracing::debug!(stream = %key, inputs = inputs.len(), bytes_in, bytes_out, level, "compacted segments");
         Ok(())
     }
@@ -809,7 +966,11 @@ impl Engine {
             st.segments
                 .iter()
                 .flat_map(|(k, segs)| {
-                    let cutoff = self.cfg.retention.get(&k.signal()).map(|d| now_ns - d.as_nanos() as i64);
+                    let cutoff = self
+                        .cfg
+                        .retention
+                        .get(&k.signal())
+                        .map(|d| now_ns - d.as_nanos() as i64);
                     segs.iter()
                         .filter(move |s| cutoff.is_some_and(|c| s.meta.max_time < c))
                         .map(move |s| (k.clone(), s.clone()))
@@ -836,15 +997,30 @@ impl Engine {
         for (_, s) in &expired {
             s.obsolete.store(true, Ordering::SeqCst);
         }
-        self.counters.retention_segments_deleted.fetch_add(expired.len() as u64, Ordering::Relaxed);
-        self.counters.retention_bytes_deleted.fetch_add(bytes, Ordering::Relaxed);
-        tracing::info!(segments = expired.len(), bytes, "retention removed segments");
+        self.counters
+            .retention_segments_deleted
+            .fetch_add(expired.len() as u64, Ordering::Relaxed);
+        self.counters
+            .retention_bytes_deleted
+            .fetch_add(bytes, Ordering::Relaxed);
+        tracing::info!(
+            segments = expired.len(),
+            bytes,
+            "retention removed segments"
+        );
         Ok(expired.len())
     }
 
     /// Verify checksums and readability of every live segment.
     pub async fn verify(&self) -> Result<IntegrityReport> {
-        let segs: Vec<Arc<SegmentHandle>> = self.state.read().segments.values().flatten().cloned().collect();
+        let segs: Vec<Arc<SegmentHandle>> = self
+            .state
+            .read()
+            .segments
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         tokio::task::spawn_blocking(move || {
             let mut r = IntegrityReport::default();
             for s in segs {
@@ -861,7 +1037,11 @@ impl Engine {
                         let rows: u64 = b.iter().map(|b| b.num_rows() as u64).sum();
                         r.rows_checked += rows;
                         if rows != s.meta.rows {
-                            r.errors.push(format!("{}: {rows} rows, manifest says {}", s.path.display(), s.meta.rows));
+                            r.errors.push(format!(
+                                "{}: {rows} rows, manifest says {}",
+                                s.path.display(),
+                                s.meta.rows
+                            ));
                         }
                     }
                     Err(e) => r.errors.push(format!("{}: {e}", s.path.display())),
@@ -884,12 +1064,22 @@ impl Engine {
     /// data directory.
     pub async fn backup(&self, dest: &Path) -> Result<Manifest> {
         if dest.exists() {
-            return Err(Error::InvalidArgument(format!("backup destination {} already exists", dest.display())));
+            return Err(Error::InvalidArgument(format!(
+                "backup destination {} already exists",
+                dest.display()
+            )));
         }
         let mut manifest = self.manifest.lock().await;
         self.flush_locked(&mut manifest, true).await?;
         // Pin segments so concurrent deletion cannot race the copy.
-        let pinned: Vec<Arc<SegmentHandle>> = self.state.read().segments.values().flatten().cloned().collect();
+        let pinned: Vec<Arc<SegmentHandle>> = self
+            .state
+            .read()
+            .segments
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         let snapshot = manifest.clone();
         let src = self.cfg.data_dir.clone();
         let dest = dest.to_path_buf();
@@ -902,7 +1092,9 @@ impl Engine {
                     create_dir_durable(to.parent().expect("segment path has parent"))?;
                     if fs::hard_link(src.join(rel), &to).is_err() {
                         fs::copy(src.join(rel), &to).map_err(|e| Error::io(&to, e))?;
-                        fs::File::open(&to).and_then(|f| f.sync_all()).map_err(|e| Error::io(&to, e))?;
+                        fs::File::open(&to)
+                            .and_then(|f| f.sync_all())
+                            .map_err(|e| Error::io(&to, e))?;
                     }
                 }
             }
@@ -983,7 +1175,11 @@ impl Engine {
         self.flush_needed.notify_one();
         // Wait for in-flight ingests to finish sequencing.
         drop(self.ingest_order.lock().await);
-        let flush_result = if self.fatal.lock().is_none() { self.flush(true).await.map(|_| ()) } else { Ok(()) };
+        let flush_result = if self.fatal.lock().is_none() {
+            self.flush(true).await.map(|_| ())
+        } else {
+            Ok(())
+        };
         let wal = &self.wal;
         tokio::task::block_in_place(|| wal.close())?;
         flush_result
@@ -1032,6 +1228,26 @@ fn write_segment(
         min_seq,
         max_seq,
     })
+}
+
+const LOCK_FILE: &str = "LOCK";
+
+fn acquire_lock(dir: &Path) -> Result<fs::File> {
+    let p = dir.join(LOCK_FILE);
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&p)
+        .map_err(|e| Error::io(&p, e))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::Config(format!(
+            "data directory {} is in use by another process",
+            dir.display()
+        ))),
+        Err(fs::TryLockError::Error(e)) => Err(Error::io(&p, e)),
+    }
 }
 
 fn remove_orphans(root: &Path, live: &HashSet<PathBuf>) -> Result<u64> {

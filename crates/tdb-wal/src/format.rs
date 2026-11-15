@@ -67,11 +67,19 @@ impl SegmentHeader {
 }
 
 /// Append one framed record to `buf`.
-pub fn encode_record(buf: &mut Vec<u8>, seq: u64, kind: u8, payload: &[u8]) -> Result<(), WalError> {
+pub fn encode_record(
+    buf: &mut Vec<u8>,
+    seq: u64,
+    kind: u8,
+    payload: &[u8],
+) -> Result<(), WalError> {
     let len: u32 = payload
         .len()
         .try_into()
-        .map_err(|_| WalError::RecordTooLarge { len: payload.len(), max: u32::MAX as usize })?;
+        .map_err(|_| WalError::RecordTooLarge {
+            len: payload.len(),
+            max: u32::MAX as usize,
+        })?;
     let start = buf.len();
     buf.extend_from_slice(&[0u8; 4]); // crc placeholder
     buf.extend_from_slice(&len.to_le_bytes());
@@ -122,7 +130,10 @@ mod tests {
 
     #[test]
     fn header_roundtrip() {
-        let h = SegmentHeader { base_seq: 42, created_ms: 7 };
+        let h = SegmentHeader {
+            base_seq: 42,
+            created_ms: 7,
+        };
         assert_eq!(SegmentHeader::decode(&h.encode()).unwrap(), h);
         let mut bad = h.encode();
         bad[13] ^= 1;

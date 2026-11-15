@@ -90,7 +90,10 @@ pub fn scan_segment(
             break ScanEnd::Clean;
         }
         if n < RECORD_HEADER_LEN {
-            break ScanEnd::Invalid { offset, reason: format!("truncated record header ({n} bytes)") };
+            break ScanEnd::Invalid {
+                offset,
+                reason: format!("truncated record header ({n} bytes)"),
+            };
         }
         let h = match RecordHeader::parse(&rh) {
             Ok(h) => h,
@@ -104,28 +107,52 @@ pub fn scan_segment(
             };
         }
         if offset + (RECORD_HEADER_LEN + len) as u64 > file_len {
-            break ScanEnd::Invalid { offset, reason: "truncated record payload".into() };
+            break ScanEnd::Invalid {
+                offset,
+                reason: "truncated record payload".into(),
+            };
         }
         payload_buf.resize(len, 0);
         let n = read_full(&mut r, &mut payload_buf).map_err(|e| WalError::io(path, e))?;
         if n < len {
-            break ScanEnd::Invalid { offset, reason: "truncated record payload".into() };
+            break ScanEnd::Invalid {
+                offset,
+                reason: "truncated record payload".into(),
+            };
         }
         if !h.verify(&rh, &payload_buf) {
-            break ScanEnd::Invalid { offset, reason: "record checksum mismatch".into() };
+            break ScanEnd::Invalid {
+                offset,
+                reason: "record checksum mismatch".into(),
+            };
         }
         if h.seq != expected_seq {
             break ScanEnd::Invalid {
                 offset,
-                reason: format!("sequence discontinuity: expected {expected_seq}, found {}", h.seq),
+                reason: format!(
+                    "sequence discontinuity: expected {expected_seq}, found {}",
+                    h.seq
+                ),
             };
         }
-        on_record(Record { seq: h.seq, kind: h.kind, payload: Bytes::copy_from_slice(&payload_buf) })?;
+        on_record(Record {
+            seq: h.seq,
+            kind: h.kind,
+            payload: Bytes::copy_from_slice(&payload_buf),
+        })?;
         last_seq = Some(h.seq);
         expected_seq += 1;
         records += 1;
         offset += (RECORD_HEADER_LEN + len) as u64;
     };
 
-    Ok(SegmentScan { path: path.to_owned(), header, last_seq, valid_len: offset, file_len, records, end })
+    Ok(SegmentScan {
+        path: path.to_owned(),
+        header,
+        last_seq,
+        valid_len: offset,
+        file_len,
+        records,
+        end,
+    })
 }

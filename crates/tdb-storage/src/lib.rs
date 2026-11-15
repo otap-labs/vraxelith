@@ -20,8 +20,8 @@ pub mod payload;
 pub mod segment;
 
 pub use engine::{
-    CompactionOptions, Engine, EngineConfig, EngineStats, IngestOutcome, IntegrityReport, OtlpRequest,
-    RecoveryInfo, SegmentHandle, StreamSnapshot, validate_tenant,
+    CompactionOptions, Engine, EngineConfig, EngineStats, IngestOutcome, IntegrityReport,
+    OtlpRequest, RecoveryInfo, SegmentHandle, StreamSnapshot, validate_tenant,
 };
 pub use error::{Error, Result};
 pub use manifest::{Manifest, SegmentMeta, StreamKey};

@@ -25,26 +25,57 @@ pub fn config(dir: &Path) -> EngineConfig {
 /// reference model, which also detects duplicated rows.
 pub fn row_keys(signal: Signal, b: &RecordBatch) -> Vec<String> {
     let s = |name: &str| b.column_by_name(name).unwrap().as_string::<i32>().clone();
-    let ts = |name: &str| b.column_by_name(name).unwrap().as_primitive::<TimestampNanosecondType>().clone();
-    let opt = |a: &arrow::array::StringArray, i: usize| if a.is_null(i) { "-".to_string() } else { a.value(i).to_string() };
+    let ts = |name: &str| {
+        b.column_by_name(name)
+            .unwrap()
+            .as_primitive::<TimestampNanosecondType>()
+            .clone()
+    };
+    let opt = |a: &arrow::array::StringArray, i: usize| {
+        if a.is_null(i) {
+            "-".to_string()
+        } else {
+            a.value(i).to_string()
+        }
+    };
     let mut out = Vec::with_capacity(b.num_rows());
     match signal {
         Signal::Logs => {
-            let (t, body, svc, tid) = (ts("timestamp"), s("body"), s("service_name"), s("trace_id"));
+            let (t, body, svc, tid) =
+                (ts("timestamp"), s("body"), s("service_name"), s("trace_id"));
             for i in 0..b.num_rows() {
-                out.push(format!("{}|{}|{}|{}", t.value(i), opt(&svc, i), opt(&body, i), opt(&tid, i)));
+                out.push(format!(
+                    "{}|{}|{}|{}",
+                    t.value(i),
+                    opt(&svc, i),
+                    opt(&body, i),
+                    opt(&tid, i)
+                ));
             }
         }
         Signal::Traces => {
             let (tid, sid, name, st) = (s("trace_id"), s("span_id"), s("name"), ts("start_time"));
-            let kind = b.column_by_name("kind").unwrap().as_primitive::<Int32Type>();
+            let kind = b
+                .column_by_name("kind")
+                .unwrap()
+                .as_primitive::<Int32Type>();
             for i in 0..b.num_rows() {
-                out.push(format!("{}|{}|{}|{}|{}", tid.value(i), sid.value(i), name.value(i), st.value(i), kind.value(i)));
+                out.push(format!(
+                    "{}|{}|{}|{}|{}",
+                    tid.value(i),
+                    sid.value(i),
+                    name.value(i),
+                    st.value(i),
+                    kind.value(i)
+                ));
             }
         }
         Signal::Metrics => {
             let (name, t) = (s("metric_name"), ts("timestamp"));
-            let sid = b.column_by_name("series_id").unwrap().as_primitive::<UInt64Type>();
+            let sid = b
+                .column_by_name("series_id")
+                .unwrap()
+                .as_primitive::<UInt64Type>();
             for i in 0..b.num_rows() {
                 out.push(format!("{}|{}|{}", name.value(i), sid.value(i), t.value(i)));
             }

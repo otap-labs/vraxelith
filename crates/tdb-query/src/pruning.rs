@@ -51,7 +51,11 @@ fn is_col(e: &Expr, name: &str) -> bool {
 
 fn visit_time(e: &Expr, col: &str, r: &mut TimeRange) {
     match e {
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => {
             visit_time(left, col, r);
             visit_time(right, col, r);
         }
@@ -66,7 +70,9 @@ fn visit_time(e: &Expr, col: &str, r: &mut TimeRange) {
             } else {
                 return;
             };
-            let Some(v) = v.and_then(ts_nanos) else { return };
+            let Some(v) = v.and_then(ts_nanos) else {
+                return;
+            };
             match op {
                 Operator::Eq => {
                     r.lower(v);
@@ -77,7 +83,12 @@ fn visit_time(e: &Expr, col: &str, r: &mut TimeRange) {
                 _ => {}
             }
         }
-        Expr::Between(Between { expr, negated: false, low, high }) if is_col(expr, col) => {
+        Expr::Between(Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        }) if is_col(expr, col) => {
             if let Some(lo) = literal(low).and_then(ts_nanos) {
                 r.lower(lo);
             }
@@ -100,14 +111,20 @@ pub fn extract_time_range(filters: &[Expr], time_col: &str) -> TimeRange {
 
 fn str_lit(e: &Expr) -> Option<String> {
     match literal(e)? {
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
         _ => None,
     }
 }
 
 fn visit_trace(e: &Expr) -> Option<Vec<String>> {
     match e {
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => {
             if is_col(left, "trace_id") {
                 str_lit(right).map(|s| vec![s])
             } else if is_col(right, "trace_id") {
@@ -116,10 +133,16 @@ fn visit_trace(e: &Expr) -> Option<Vec<String>> {
                 None
             }
         }
-        Expr::InList(InList { expr, list, negated: false }) if is_col(expr, "trace_id") => {
-            list.iter().map(str_lit).collect()
-        }
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => match (visit_trace(left), visit_trace(right)) {
+        Expr::InList(InList {
+            expr,
+            list,
+            negated: false,
+        }) if is_col(expr, "trace_id") => list.iter().map(str_lit).collect(),
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => match (visit_trace(left), visit_trace(right)) {
             (Some(a), Some(b)) => Some(a.into_iter().filter(|x| b.contains(x)).collect()),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -149,33 +172,71 @@ mod tests {
     use datafusion::prelude::{col, lit};
 
     fn ts(v: i64) -> Expr {
-        lit(ScalarValue::TimestampNanosecond(Some(v), Some("UTC".into())))
+        lit(ScalarValue::TimestampNanosecond(
+            Some(v),
+            Some("UTC".into()),
+        ))
     }
 
     #[test]
     fn time_ranges() {
-        let f = vec![col("timestamp").gt_eq(ts(10)), col("timestamp").lt(ts(20)).and(col("x").eq(lit(1)))];
-        assert_eq!(extract_time_range(&f, "timestamp"), TimeRange { lo: Some(10), hi: Some(20) });
+        let f = vec![
+            col("timestamp").gt_eq(ts(10)),
+            col("timestamp").lt(ts(20)).and(col("x").eq(lit(1))),
+        ];
+        assert_eq!(
+            extract_time_range(&f, "timestamp"),
+            TimeRange {
+                lo: Some(10),
+                hi: Some(20)
+            }
+        );
         let f = vec![ts(15).lt(col("timestamp"))];
-        assert_eq!(extract_time_range(&f, "timestamp"), TimeRange { lo: Some(15), hi: None });
+        assert_eq!(
+            extract_time_range(&f, "timestamp"),
+            TimeRange {
+                lo: Some(15),
+                hi: None
+            }
+        );
         let f = vec![col("timestamp").between(ts(1), ts(2))];
-        assert_eq!(extract_time_range(&f, "timestamp"), TimeRange { lo: Some(1), hi: Some(2) });
+        assert_eq!(
+            extract_time_range(&f, "timestamp"),
+            TimeRange {
+                lo: Some(1),
+                hi: Some(2)
+            }
+        );
         // OR cannot be used for pruning.
         let f = vec![col("timestamp").gt(ts(5)).or(col("timestamp").lt(ts(1)))];
         assert_eq!(extract_time_range(&f, "timestamp"), TimeRange::default());
-        let r = TimeRange { lo: Some(10), hi: Some(20) };
-        assert!(r.overlaps(0, 10) && r.overlaps(20, 30) && !r.overlaps(21, 30) && !r.overlaps(0, 9));
+        let r = TimeRange {
+            lo: Some(10),
+            hi: Some(20),
+        };
+        assert!(
+            r.overlaps(0, 10) && r.overlaps(20, 30) && !r.overlaps(21, 30) && !r.overlaps(0, 9)
+        );
     }
 
     #[test]
     fn trace_ids() {
-        assert_eq!(extract_trace_ids(&[col("trace_id").eq(lit("ab"))]), Some(vec!["ab".into()]));
+        assert_eq!(
+            extract_trace_ids(&[col("trace_id").eq(lit("ab"))]),
+            Some(vec!["ab".into()])
+        );
         assert_eq!(
             extract_trace_ids(&[col("trace_id").in_list(vec![lit("a"), lit("b")], false)]),
             Some(vec!["a".into(), "b".into()])
         );
-        assert_eq!(extract_trace_ids(&[col("trace_id").in_list(vec![lit("a")], true)]), None);
-        assert_eq!(extract_trace_ids(&[col("trace_id").eq(lit("a")).or(col("x").eq(lit(1)))]), None);
+        assert_eq!(
+            extract_trace_ids(&[col("trace_id").in_list(vec![lit("a")], true)]),
+            None
+        );
+        assert_eq!(
+            extract_trace_ids(&[col("trace_id").eq(lit("a")).or(col("x").eq(lit(1)))]),
+            None
+        );
         assert_eq!(extract_trace_ids(&[col("span_id").eq(lit("a"))]), None);
     }
 }

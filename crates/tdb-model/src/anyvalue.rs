@@ -21,7 +21,9 @@ pub fn render_any_value(v: &AnyValue, out: &mut String) {
             let _ = write!(out, "{i}");
         }
         Some(Value::DoubleValue(d)) => render_f64(*d, out),
-        Some(Value::BytesValue(b)) => out.push_str(&base64::engine::general_purpose::STANDARD.encode(b)),
+        Some(Value::BytesValue(b)) => {
+            out.push_str(&base64::engine::general_purpose::STANDARD.encode(b))
+        }
         Some(Value::ArrayValue(_)) | Some(Value::KvlistValue(_)) => {
             out.push_str(&to_json(v).to_string());
         }
@@ -55,12 +57,16 @@ pub fn to_json(v: &AnyValue) -> serde_json::Value {
         Some(Value::StringValue(s)) => J::String(s.clone()),
         Some(Value::BoolValue(b)) => J::Bool(*b),
         Some(Value::IntValue(i)) => J::from(*i),
-        Some(Value::DoubleValue(d)) => serde_json::Number::from_f64(*d).map(J::Number).unwrap_or_else(|| {
-            let mut s = String::new();
-            render_f64(*d, &mut s);
-            J::String(s)
-        }),
-        Some(Value::BytesValue(b)) => J::String(base64::engine::general_purpose::STANDARD.encode(b)),
+        Some(Value::DoubleValue(d)) => serde_json::Number::from_f64(*d)
+            .map(J::Number)
+            .unwrap_or_else(|| {
+                let mut s = String::new();
+                render_f64(*d, &mut s);
+                J::String(s)
+            }),
+        Some(Value::BytesValue(b)) => {
+            J::String(base64::engine::general_purpose::STANDARD.encode(b))
+        }
         Some(Value::ArrayValue(a)) => J::Array(a.values.iter().map(to_json).collect()),
         Some(Value::KvlistValue(kv)) => J::Object(kvs_to_json(&kv.values)),
     }
@@ -68,7 +74,15 @@ pub fn to_json(v: &AnyValue) -> serde_json::Value {
 
 fn kvs_to_json(kvs: &[KeyValue]) -> serde_json::Map<String, serde_json::Value> {
     kvs.iter()
-        .map(|kv| (kv.key.clone(), kv.value.as_ref().map(to_json).unwrap_or(serde_json::Value::Null)))
+        .map(|kv| {
+            (
+                kv.key.clone(),
+                kv.value
+                    .as_ref()
+                    .map(to_json)
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        })
         .collect()
 }
 
@@ -83,12 +97,21 @@ mod tests {
 
     #[test]
     fn scalars() {
-        assert_eq!(any_value_to_string(&av(Value::StringValue("x y".into()))), "x y");
+        assert_eq!(
+            any_value_to_string(&av(Value::StringValue("x y".into()))),
+            "x y"
+        );
         assert_eq!(any_value_to_string(&av(Value::IntValue(-5))), "-5");
         assert_eq!(any_value_to_string(&av(Value::BoolValue(true))), "true");
         assert_eq!(any_value_to_string(&av(Value::DoubleValue(1.5))), "1.5");
-        assert_eq!(any_value_to_string(&av(Value::DoubleValue(f64::NAN))), "NaN");
-        assert_eq!(any_value_to_string(&av(Value::BytesValue(vec![1, 2, 3]))), "AQID");
+        assert_eq!(
+            any_value_to_string(&av(Value::DoubleValue(f64::NAN))),
+            "NaN"
+        );
+        assert_eq!(
+            any_value_to_string(&av(Value::BytesValue(vec![1, 2, 3]))),
+            "AQID"
+        );
     }
 
     #[test]

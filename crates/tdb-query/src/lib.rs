@@ -100,7 +100,9 @@ impl Default for QueryConfig {
             max_concurrent_queries: 16,
             timeout: Duration::from_secs(60),
             max_result_rows: 100_000,
-            target_partitions: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+            target_partitions: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
             batch_size: 8192,
         }
     }
@@ -134,7 +136,10 @@ impl QueryEngine {
             .with_information_schema(true);
         let ctx = SessionContext::new_with_config_rt(config, runtime);
         for signal in Signal::ALL {
-            let table = TelemetryTable { engine: self.engine.clone(), key: StreamKey::new(tenant, signal) };
+            let table = TelemetryTable {
+                engine: self.engine.clone(),
+                key: StreamKey::new(tenant, signal),
+            };
             ctx.register_table(signal.table_name(), Arc::new(table))?;
         }
         Ok(ctx)
@@ -144,7 +149,11 @@ impl QueryEngine {
     /// limit, timeout, memory limit, and result-size limit. Dropping the
     /// returned future cancels the query.
     pub async fn sql(&self, tenant: &str, sql: &str) -> Result<Vec<RecordBatch>, QueryError> {
-        let _slot = self.slots.clone().try_acquire_owned().map_err(|_| QueryError::Overloaded)?;
+        let _slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| QueryError::Overloaded)?;
         let ctx = self.session(tenant)?;
         let max_rows = self.cfg.max_result_rows;
         let run = async {
@@ -152,7 +161,9 @@ impl QueryEngine {
             let plan = df.create_physical_plan().await?;
             collect_bounded(plan, ctx.task_ctx(), max_rows).await
         };
-        tokio::time::timeout(self.cfg.timeout, run).await.map_err(|_| QueryError::Timeout(self.cfg.timeout))?
+        tokio::time::timeout(self.cfg.timeout, run)
+            .await
+            .map_err(|_| QueryError::Timeout(self.cfg.timeout))?
     }
 
     /// The physical plan of a query, for EXPLAIN-style introspection.
@@ -160,16 +171,28 @@ impl QueryEngine {
         let ctx = self.session(tenant)?;
         let df = ctx.sql_with_options(sql, read_only_options()).await?;
         let plan = df.create_physical_plan().await?;
-        Ok(datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())
+        Ok(datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string())
     }
 
     /// All spans of a trace, ordered by start time.
-    pub async fn trace(&self, tenant: &str, trace_id_hex: &str) -> Result<Vec<RecordBatch>, QueryError> {
+    pub async fn trace(
+        &self,
+        tenant: &str,
+        trace_id_hex: &str,
+    ) -> Result<Vec<RecordBatch>, QueryError> {
         let id = trace_id_hex.to_ascii_lowercase();
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(QueryError::Invalid("trace id must be 32 hex characters".into()));
+            return Err(QueryError::Invalid(
+                "trace id must be 32 hex characters".into(),
+            ));
         }
-        self.sql(tenant, &format!("SELECT * FROM spans WHERE trace_id = '{id}' ORDER BY start_time")).await
+        self.sql(
+            tenant,
+            &format!("SELECT * FROM spans WHERE trace_id = '{id}' ORDER BY start_time"),
+        )
+        .await
     }
 }
 
@@ -207,7 +230,9 @@ pub struct TelemetryTable {
 
 impl std::fmt::Debug for TelemetryTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TelemetryTable").field("key", &self.key).finish()
+        f.debug_struct("TelemetryTable")
+            .field("key", &self.key)
+            .finish()
     }
 }
 
@@ -221,7 +246,10 @@ impl TableProvider for TelemetryTable {
         TableType::Base
     }
 
-    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DfResult<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
     }
 
@@ -245,7 +273,11 @@ impl TableProvider for TelemetryTable {
             .segments
             .iter()
             .filter(|s| range.overlaps(s.meta.min_time, s.meta.max_time))
-            .filter(|s| trace_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| s.may_contain_trace(id))))
+            .filter(|s| {
+                trace_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| s.may_contain_trace(id)))
+            })
             .collect();
         tracing::debug!(
             stream = %self.key, total = snap.segments.len(), selected = segments.len(),
@@ -254,7 +286,11 @@ impl TableProvider for TelemetryTable {
 
         let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
         if !snap.mem.is_empty() {
-            inputs.push(MemorySourceConfig::try_new_exec(&[snap.mem.clone()], schema.clone(), projection.cloned())?);
+            inputs.push(MemorySourceConfig::try_new_exec(
+                std::slice::from_ref(&snap.mem),
+                schema.clone(),
+                projection.cloned(),
+            )?);
         }
         if !segments.is_empty() {
             let mut source = ParquetSource::new(schema.clone())
@@ -273,11 +309,12 @@ impl TableProvider for TelemetryTable {
                 let path = s.path.to_string_lossy().into_owned();
                 groups[i % n_groups].push(PartitionedFile::new(path, s.meta.file_bytes));
             }
-            let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
-                .with_projection_indices(projection.cloned())?
-                .with_limit(limit)
-                .build();
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+                    .with_projection_indices(projection.cloned())?
+                    .with_limit(limit)
+                    .build();
             inputs.push(DataSourceExec::from_data_source(config));
         }
         if inputs.is_empty() {

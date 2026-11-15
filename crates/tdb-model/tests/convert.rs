@@ -10,7 +10,9 @@ fn map_get(m: &MapArray, row: usize, key: &str) -> Option<String> {
     let entry = m.value(row);
     let keys = entry.column(0).as_string::<i32>();
     let vals = entry.column(1).as_string::<i32>();
-    (0..keys.len()).find(|&i| keys.value(i) == key).map(|i| vals.value(i).to_string())
+    (0..keys.len())
+        .find(|&i| keys.value(i) == key)
+        .map(|i| vals.value(i).to_string())
 }
 
 #[test]
@@ -26,10 +28,20 @@ fn logs_convert_with_schema_and_attributes() {
     let attrs = b.column_by_name("attributes").unwrap().as_map();
     assert!(map_get(attrs, 0, "http.route").unwrap().starts_with('/'));
     let res = b.column_by_name("resource_attributes").unwrap().as_map();
-    assert_eq!(map_get(res, 0, "deployment.environment").as_deref(), Some("prod"));
+    assert_eq!(
+        map_get(res, 0, "deployment.environment").as_deref(),
+        Some("prod")
+    );
     let tid = b.column_by_name("trace_id").unwrap().as_string::<i32>();
-    assert!(tid.iter().flatten().all(|t| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit())));
-    assert!(tid.null_count() > 0, "uncorrelated logs must have null trace_id");
+    assert!(
+        tid.iter()
+            .flatten()
+            .all(|t| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit()))
+    );
+    assert!(
+        tid.null_count() > 0,
+        "uncorrelated logs must have null trace_id"
+    );
 }
 
 #[test]
@@ -48,8 +60,8 @@ fn log_timestamp_fallbacks_and_rejections() {
                     rec(10, 20, vec![]),
                     rec(0, 20, vec![]),
                     rec(0, 0, vec![]),
-                    rec(1, 1, vec![1; 7]),       // bad trace id length
-                    rec(u64::MAX, 1, vec![]),    // out of range
+                    rec(1, 1, vec![1; 7]),    // bad trace id length
+                    rec(u64::MAX, 1, vec![]), // out of range
                 ],
                 ..Default::default()
             }],
@@ -73,16 +85,36 @@ fn spans_convert_with_events_and_links() {
     let c = convert_spans(&req, 0).unwrap();
     assert_eq!(c.accepted(), 80);
     assert_eq!(c.batch.schema(), Signal::Traces.schema());
-    let tid = c.batch.column_by_name("trace_id").unwrap().as_string::<i32>();
+    let tid = c
+        .batch
+        .column_by_name("trace_id")
+        .unwrap()
+        .as_string::<i32>();
     let want = tdb_model::hex_lower(&ids[0]);
     assert_eq!(tid.iter().filter(|t| *t == Some(want.as_str())).count(), 4);
-    let events = c.batch.column_by_name("events").unwrap().as_any().downcast_ref::<ListArray>().unwrap();
+    let events = c
+        .batch
+        .column_by_name("events")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
     let total_events: usize = (0..events.len()).map(|i| events.value(i).len()).sum();
     assert_eq!(total_events, 20);
-    let links = c.batch.column_by_name("links").unwrap().as_any().downcast_ref::<ListArray>().unwrap();
+    let links = c
+        .batch
+        .column_by_name("links")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
     let total_links: usize = (0..links.len()).map(|i| links.value(i).len()).sum();
     assert_eq!(total_links, 20);
-    let parent = c.batch.column_by_name("parent_span_id").unwrap().as_string::<i32>();
+    let parent = c
+        .batch
+        .column_by_name("parent_span_id")
+        .unwrap()
+        .as_string::<i32>();
     assert_eq!(parent.null_count(), 20, "one root span per trace");
 }
 
@@ -104,7 +136,10 @@ fn metrics_all_types_and_temporality() {
     assert_eq!(c.batch.schema(), Signal::Metrics.schema());
     let b = &c.batch;
     let types = b.column_by_name("metric_type").unwrap().as_string::<i32>();
-    let temp = b.column_by_name("temporality").unwrap().as_primitive::<Int32Type>();
+    let temp = b
+        .column_by_name("temporality")
+        .unwrap()
+        .as_primitive::<Int32Type>();
     for i in 0..b.num_rows() {
         let expected = match types.value(i) {
             "gauge" | "summary" => 0,
@@ -114,10 +149,20 @@ fn metrics_all_types_and_temporality() {
         assert_eq!(temp.value(i), expected, "row {i} {}", types.value(i));
     }
     // 4 distinct series per metric type => 20 distinct series ids.
-    let sid = b.column_by_name("series_id").unwrap().as_any().downcast_ref::<UInt64Array>().unwrap();
+    let sid = b
+        .column_by_name("series_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
     let distinct: std::collections::HashSet<u64> = sid.values().iter().copied().collect();
     assert_eq!(distinct.len(), 20);
-    let q = b.column_by_name("quantiles").unwrap().as_any().downcast_ref::<ListArray>().unwrap();
+    let q = b
+        .column_by_name("quantiles")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
     assert_eq!(q.len() - q.null_count(), 20);
 }
 
@@ -134,7 +179,10 @@ fn series_id_ignores_attribute_order() {
     }
     let sa = convert_metrics(&a, 0).unwrap().batch;
     let sb = convert_metrics(&b, 0).unwrap().batch;
-    assert_eq!(sa.column_by_name("series_id"), sb.column_by_name("series_id"));
+    assert_eq!(
+        sa.column_by_name("series_id"),
+        sb.column_by_name("series_id")
+    );
 }
 
 #[test]

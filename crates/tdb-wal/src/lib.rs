@@ -97,7 +97,9 @@ impl WalConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.max_record_bytes == 0 || self.max_record_bytes > u32::MAX as usize - RECORD_HEADER_LEN {
+        if self.max_record_bytes == 0
+            || self.max_record_bytes > u32::MAX as usize - RECORD_HEADER_LEN
+        {
             return Err(WalError::Config("max_record_bytes out of range".into()));
         }
         if self.max_inflight_bytes < self.max_record_bytes + RECORD_HEADER_LEN
@@ -108,7 +110,9 @@ impl WalConfig {
             ));
         }
         if self.segment_bytes < 4096 {
-            return Err(WalError::Config("segment_bytes must be at least 4096".into()));
+            return Err(WalError::Config(
+                "segment_bytes must be at least 4096".into(),
+            ));
         }
         if self.min_next_seq == 0 {
             return Err(WalError::Config("sequence numbers start at 1".into()));
@@ -164,7 +168,9 @@ impl Shared {
 
     fn poison_error(&self) -> Option<WalError> {
         if self.poisoned.load(Ordering::SeqCst) {
-            Some(WalError::Poisoned(self.poison_reason.lock().clone().unwrap_or_default()))
+            Some(WalError::Poisoned(
+                self.poison_reason.lock().clone().unwrap_or_default(),
+            ))
         } else {
             None
         }
@@ -221,7 +227,10 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Create a new segment atomically: write header to a temp file, sync, rename, sync dir.
@@ -235,13 +244,20 @@ fn create_segment(dir: &Path, base_seq: u64) -> Result<File> {
             .write(true)
             .open(&tmp_path)
             .map_err(|e| WalError::io(&tmp_path, e))?;
-        let header = SegmentHeader { base_seq, created_ms: now_ms() };
-        f.write_all(&header.encode()).map_err(|e| WalError::io(&tmp_path, e))?;
+        let header = SegmentHeader {
+            base_seq,
+            created_ms: now_ms(),
+        };
+        f.write_all(&header.encode())
+            .map_err(|e| WalError::io(&tmp_path, e))?;
         f.sync_all().map_err(|e| WalError::io(&tmp_path, e))?;
     }
     fs::rename(&tmp_path, &final_path).map_err(|e| WalError::io(&final_path, e))?;
     fsync_dir(dir)?;
-    OpenOptions::new().append(true).open(&final_path).map_err(|e| WalError::io(&final_path, e))
+    OpenOptions::new()
+        .append(true)
+        .open(&final_path)
+        .map_err(|e| WalError::io(&final_path, e))
 }
 
 fn list_segments(dir: &Path) -> Result<Vec<u64>> {
@@ -278,7 +294,10 @@ impl Wal {
         }
 
         let mut bases = list_segments(&dir)?;
-        let mut report = RecoveryReport { segments: bases.len(), ..Default::default() };
+        let mut report = RecoveryReport {
+            segments: bases.len(),
+            ..Default::default()
+        };
         let mut prev_end: Option<u64> = None; // next expected base
         let mut last_record_seq: Option<u64> = None;
         let n = bases.len();
@@ -290,7 +309,10 @@ impl Wal {
                 return Err(WalError::Corruption {
                     path,
                     offset: 0,
-                    reason: format!("header base_seq {} does not match file name", scan.header.base_seq),
+                    reason: format!(
+                        "header base_seq {} does not match file name",
+                        scan.header.base_seq
+                    ),
                 });
             }
             if let Some(expected) = prev_end
@@ -304,14 +326,21 @@ impl Wal {
             }
             if let ScanEnd::Invalid { offset, reason } = &scan.end {
                 if i + 1 < n {
-                    return Err(WalError::Corruption { path, offset: *offset, reason: reason.clone() });
+                    return Err(WalError::Corruption {
+                        path,
+                        offset: *offset,
+                        reason: reason.clone(),
+                    });
                 }
                 tracing::warn!(
                     path = %path.display(), offset, reason = %reason,
                     discarded = scan.file_len - offset,
                     "truncating torn tail of last WAL segment"
                 );
-                let f = OpenOptions::new().write(true).open(&path).map_err(|e| WalError::io(&path, e))?;
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| WalError::io(&path, e))?;
                 f.set_len(*offset).map_err(|e| WalError::io(&path, e))?;
                 f.sync_all().map_err(|e| WalError::io(&path, e))?;
                 report.truncated_bytes = scan.file_len - offset;
@@ -338,7 +367,10 @@ impl Wal {
         // within every file.
         let active = if last_segment_empty && bases.last() == Some(&next_seq) {
             let path = dir.join(segment_file_name(next_seq));
-            OpenOptions::new().append(true).open(&path).map_err(|e| WalError::io(&path, e))?
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|e| WalError::io(&path, e))?
         } else {
             if last_segment_empty && let Some(&b) = bases.last() {
                 let path = dir.join(segment_file_name(b));
@@ -383,7 +415,10 @@ impl Wal {
         let wal = Wal {
             inflight: Arc::new(Semaphore::new(config.max_inflight_bytes)),
             config,
-            submit: Mutex::new(SubmitState { tx: Some(tx), next_seq }),
+            submit: Mutex::new(SubmitState {
+                tx: Some(tx),
+                next_seq,
+            }),
             shared,
             writer: Mutex::new(Some(handle)),
         };
@@ -398,18 +433,33 @@ impl Wal {
     /// `max_inflight_bytes` are queued. Records are written in sequence order.
     pub async fn submit(&self, kind: u8, payload: Bytes) -> Result<PendingAppend> {
         if payload.len() > self.config.max_record_bytes {
-            return Err(WalError::RecordTooLarge { len: payload.len(), max: self.config.max_record_bytes });
+            return Err(WalError::RecordTooLarge {
+                len: payload.len(),
+                max: self.config.max_record_bytes,
+            });
         }
         if let Some(e) = self.shared.poison_error() {
             return Err(e);
         }
         let cost = (payload.len() + RECORD_HEADER_LEN) as u32;
-        let permit = self.inflight.clone().acquire_many_owned(cost).await.map_err(|_| WalError::Closed)?;
+        let permit = self
+            .inflight
+            .clone()
+            .acquire_many_owned(cost)
+            .await
+            .map_err(|_| WalError::Closed)?;
         let (done, rx) = oneshot::channel();
         let mut st = self.submit.lock();
         let seq = st.next_seq;
         let tx = st.tx.as_ref().ok_or(WalError::Closed)?;
-        tx.send(Cmd::Append { seq, kind, payload, done, _permit: permit }).map_err(|_| WalError::Closed)?;
+        tx.send(Cmd::Append {
+            seq,
+            kind,
+            payload,
+            done,
+            _permit: permit,
+        })
+        .map_err(|_| WalError::Closed)?;
         st.next_seq += 1;
         Ok(PendingAppend { seq, rx })
     }
@@ -552,7 +602,9 @@ struct Writer {
 macro_rules! failpoint {
     ($name:expr) => {
         fail::fail_point!($name, |msg: Option<String>| {
-            Err(std::io::Error::other(msg.unwrap_or_else(|| $name.to_string())))
+            Err(std::io::Error::other(
+                msg.unwrap_or_else(|| $name.to_string()),
+            ))
         })
     };
 }
@@ -672,7 +724,9 @@ impl Writer {
         let mut last = self.written_seq;
         for c in batch.iter() {
             match c {
-                Cmd::Append { seq, kind, payload, .. } => {
+                Cmd::Append {
+                    seq, kind, payload, ..
+                } => {
                     debug_assert_eq!(*seq, last + 1, "records must arrive in sequence order");
                     // Length was validated in submit(); encoding cannot fail.
                     let _ = encode_record(&mut self.buf, *seq, *kind, payload);
@@ -726,7 +780,8 @@ impl Writer {
     /// Sync the active segment and start a new one at `written_seq + 1`.
     fn rotate(&mut self) -> Result<()> {
         if self.written_seq > self.synced_seq {
-            self.do_sync().map_err(|e| WalError::io(self.active_path(), e))?;
+            self.do_sync()
+                .map_err(|e| WalError::io(self.active_path(), e))?;
             self.synced_seq = self.written_seq;
             self.publish_committed(self.synced_seq);
         }

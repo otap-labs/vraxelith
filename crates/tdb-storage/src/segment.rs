@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{AsArray, RecordBatch, UInt32Array};
-use arrow::compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch};
+use arrow::compute::{
+    SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch,
+};
 use arrow::datatypes::TimestampNanosecondType;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -45,7 +47,12 @@ pub struct SegmentOptions {
 
 impl Default for SegmentOptions {
     fn default() -> Self {
-        Self { zstd_level: 3, max_row_group_rows: 64 * 1024, data_page_rows: 8 * 1024, parquet_bloom_filters: true }
+        Self {
+            zstd_level: 3,
+            max_row_group_rows: 64 * 1024,
+            data_page_rows: 8 * 1024,
+            parquet_bloom_filters: true,
+        }
     }
 }
 
@@ -66,7 +73,13 @@ pub fn sort_batch(signal: Signal, batch: &RecordBatch) -> Result<RecordBatch> {
                 .column_by_name(name)
                 .ok_or_else(|| Error::InvalidArgument(format!("missing sort column {name}")))?
                 .clone();
-            Ok(SortColumn { values, options: Some(SortOptions { descending: false, nulls_first: true }) })
+            Ok(SortColumn {
+                values,
+                options: Some(SortOptions {
+                    descending: false,
+                    nulls_first: true,
+                }),
+            })
         })
         .collect::<Result<_>>()?;
     let idx = lexsort_to_indices(&cols, None)?;
@@ -74,14 +87,21 @@ pub fn sort_batch(signal: Signal, batch: &RecordBatch) -> Result<RecordBatch> {
 }
 
 /// Split a batch into time partitions of `partition_ns` nanoseconds.
-pub fn split_by_partition(signal: Signal, batch: &RecordBatch, partition_ns: i64) -> Result<BTreeMap<i64, RecordBatch>> {
+pub fn split_by_partition(
+    signal: Signal,
+    batch: &RecordBatch,
+    partition_ns: i64,
+) -> Result<BTreeMap<i64, RecordBatch>> {
     let ts = batch
         .column_by_name(signal.time_column())
         .ok_or_else(|| Error::InvalidArgument("missing time column".into()))?
         .as_primitive::<TimestampNanosecondType>();
     let mut groups: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
     for (i, t) in ts.values().iter().enumerate() {
-        groups.entry(t.div_euclid(partition_ns) * partition_ns).or_default().push(i as u32);
+        groups
+            .entry(t.div_euclid(partition_ns) * partition_ns)
+            .or_default()
+            .push(i as u32);
     }
     if groups.len() == 1 {
         let (k, _) = groups.pop_first().expect("one group");
@@ -94,13 +114,19 @@ pub fn split_by_partition(signal: Signal, batch: &RecordBatch, partition_ns: i64
 }
 
 pub fn time_bounds(signal: Signal, batch: &RecordBatch) -> Option<(i64, i64)> {
-    let ts = batch.column_by_name(signal.time_column())?.as_primitive::<TimestampNanosecondType>();
+    let ts = batch
+        .column_by_name(signal.time_column())?
+        .as_primitive::<TimestampNanosecondType>();
     let min = arrow::compute::min(ts)?;
     let max = arrow::compute::max(ts)?;
     Some((min, max))
 }
 
-fn writer_props(signal: Signal, opts: &SegmentOptions, schema: &arrow::datatypes::Schema) -> Result<WriterProperties> {
+fn writer_props(
+    signal: Signal,
+    opts: &SegmentOptions,
+    schema: &arrow::datatypes::Schema,
+) -> Result<WriterProperties> {
     let sorting: Vec<SortingColumn> = signal
         .sort_columns()
         .iter()
@@ -158,14 +184,29 @@ fn tmp_path(path: &Path) -> PathBuf {
 }
 
 /// Write `data` produced by `f` to `path` atomically and durably.
-fn write_atomic(path: &Path, f: impl FnOnce(&mut CrcWriter<BufWriter<File>>) -> Result<()>) -> Result<WrittenFile> {
+fn write_atomic(
+    path: &Path,
+    f: impl FnOnce(&mut CrcWriter<BufWriter<File>>) -> Result<()>,
+) -> Result<WrittenFile> {
     let tmp = tmp_path(path);
-    let file = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp).map_err(|e| Error::io(&tmp, e))?;
-    let mut w = CrcWriter { inner: BufWriter::with_capacity(1 << 20, file), crc: 0, len: 0 };
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| Error::io(&tmp, e))?;
+    let mut w = CrcWriter {
+        inner: BufWriter::with_capacity(1 << 20, file),
+        crc: 0,
+        len: 0,
+    };
     f(&mut w)?;
     w.flush().map_err(|e| Error::io(&tmp, e))?;
     let (crc, len) = (w.crc, w.len);
-    let file = w.inner.into_inner().map_err(|e| Error::io(&tmp, e.into_error()))?;
+    let file = w
+        .inner
+        .into_inner()
+        .map_err(|e| Error::io(&tmp, e.into_error()))?;
     crate::failpoint!("segment-before-sync");
     file.sync_all().map_err(|e| Error::io(&tmp, e))?;
     drop(file);
@@ -173,11 +214,19 @@ fn write_atomic(path: &Path, f: impl FnOnce(&mut CrcWriter<BufWriter<File>>) -> 
     if let Some(dir) = path.parent() {
         sync_dir(dir)?;
     }
-    Ok(WrittenFile { bytes: len, crc32c: crc })
+    Ok(WrittenFile {
+        bytes: len,
+        crc32c: crc,
+    })
 }
 
 /// Write a sorted batch as a Parquet segment at `path`.
-pub fn write_parquet(signal: Signal, batch: &RecordBatch, path: &Path, opts: &SegmentOptions) -> Result<WrittenFile> {
+pub fn write_parquet(
+    signal: Signal,
+    batch: &RecordBatch,
+    path: &Path,
+    opts: &SegmentOptions,
+) -> Result<WrittenFile> {
     let props = writer_props(signal, opts, batch.schema_ref())?;
     write_atomic(path, |w| {
         let mut aw = ArrowWriter::try_new(w, batch.schema(), Some(props))?;
@@ -191,7 +240,9 @@ const FILTER_MAGIC: &[u8; 8] = b"TDBTFLT1";
 
 /// Build the trace-id filter for a batch, if it has any non-null trace ids.
 pub fn build_trace_filter(batch: &RecordBatch) -> Result<Option<Vec<u8>>> {
-    let Some(col) = batch.column_by_name(col::TRACE_ID) else { return Ok(None) };
+    let Some(col) = batch.column_by_name(col::TRACE_ID) else {
+        return Ok(None);
+    };
     let ids = col.as_string::<i32>();
     let mut hashes: Vec<u64> = ids.iter().flatten().map(trace_id_hash).collect();
     hashes.sort_unstable();
@@ -228,7 +279,10 @@ impl TraceFilter {
         if let Some(crc) = expected_crc
             && crc32c::crc32c(&bytes) != crc
         {
-            return Err(Error::Corruption(format!("trace filter checksum mismatch: {}", path.display())));
+            return Err(Error::Corruption(format!(
+                "trace filter checksum mismatch: {}",
+                path.display()
+            )));
         }
         Self::from_bytes(bytes).map_err(|m| Error::Corruption(format!("{}: {m}", path.display())))
     }
@@ -245,7 +299,10 @@ impl TraceFilter {
     }
 
     pub fn may_contain(&self, hex_trace_id: &str) -> bool {
-        let f = BinaryFuse8Ref::from_dma(&self.bytes[12..12 + self.desc_len], &self.bytes[12 + self.desc_len..]);
+        let f = BinaryFuse8Ref::from_dma(
+            &self.bytes[12..12 + self.desc_len],
+            &self.bytes[12 + self.desc_len..],
+        );
         f.contains(&trace_id_hash(hex_trace_id))
     }
 
@@ -257,8 +314,12 @@ impl TraceFilter {
 /// Read a whole segment into memory (used by compaction and integrity checks).
 pub fn read_parquet(path: &Path) -> Result<Vec<RecordBatch>> {
     let file = File::open(path).map_err(|e| Error::io(path, e))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(64 * 1024).build()?;
-    reader.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
+        .with_batch_size(64 * 1024)
+        .build()?;
+    reader
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 /// Verify a file's CRC32C against the manifest.
@@ -277,7 +338,10 @@ pub fn verify_crc(path: &Path, expected: u32) -> Result<u64> {
         len += n as u64;
     }
     if crc != expected {
-        return Err(Error::Corruption(format!("checksum mismatch in {}", path.display())));
+        return Err(Error::Corruption(format!(
+            "checksum mismatch in {}",
+            path.display()
+        )));
     }
     Ok(len)
 }
@@ -307,7 +371,9 @@ mod tests {
         for id in &ids {
             assert!(f.may_contain(&tdb_model::hex_lower(id)));
         }
-        let fp = (0..10_000).filter(|i| f.may_contain(&format!("{i:032x}"))).count();
+        let fp = (0..10_000)
+            .filter(|i| f.may_contain(&format!("{i:032x}")))
+            .count();
         assert!(fp < 100, "false positive count {fp}");
     }
 
@@ -317,7 +383,10 @@ mod tests {
         let b = convert_spans(&req, 0).unwrap().batch;
         let parts = split_by_partition(Signal::Traces, &b, 2_500).unwrap();
         assert!(parts.len() > 1);
-        assert_eq!(parts.values().map(|p| p.num_rows()).sum::<usize>(), b.num_rows());
+        assert_eq!(
+            parts.values().map(|p| p.num_rows()).sum::<usize>(),
+            b.num_rows()
+        );
         for (start, p) in &parts {
             let (lo, hi) = time_bounds(Signal::Traces, p).unwrap();
             assert!(lo >= *start && hi < start + 2_500);

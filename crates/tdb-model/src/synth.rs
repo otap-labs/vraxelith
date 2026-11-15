@@ -4,12 +4,15 @@
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value::Value};
+use opentelemetry_proto::tonic::common::v1::{
+    AnyValue, InstrumentationScope, KeyValue, any_value::Value,
+};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
-    HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary, SummaryDataPoint,
-    exponential_histogram_data_point::Buckets, metric::Data, number_data_point, summary_data_point::ValueAtQuantile,
+    HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary,
+    SummaryDataPoint, exponential_histogram_data_point::Buckets, metric::Data, number_data_point,
+    summary_data_point::ValueAtQuantile,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status, span};
@@ -46,17 +49,44 @@ impl Rng {
 }
 
 pub fn kv_str(k: &str, v: impl Into<String>) -> KeyValue {
-    KeyValue { key: k.into(), value: Some(AnyValue { value: Some(Value::StringValue(v.into())) }), ..Default::default() }
+    KeyValue {
+        key: k.into(),
+        value: Some(AnyValue {
+            value: Some(Value::StringValue(v.into())),
+        }),
+        ..Default::default()
+    }
 }
 
 pub fn kv_int(k: &str, v: i64) -> KeyValue {
-    KeyValue { key: k.into(), value: Some(AnyValue { value: Some(Value::IntValue(v)) }), ..Default::default() }
+    KeyValue {
+        key: k.into(),
+        value: Some(AnyValue {
+            value: Some(Value::IntValue(v)),
+        }),
+        ..Default::default()
+    }
 }
 
-pub const SERVICES: [&str; 8] =
-    ["checkout", "cart", "payment", "frontend", "inventory", "shipping", "auth", "recommendation"];
+pub const SERVICES: [&str; 8] = [
+    "checkout",
+    "cart",
+    "payment",
+    "frontend",
+    "inventory",
+    "shipping",
+    "auth",
+    "recommendation",
+];
 const LEVELS: [(i32, &str); 4] = [(5, "DEBUG"), (9, "INFO"), (13, "WARN"), (17, "ERROR")];
-const ROUTES: [&str; 6] = ["/api/cart", "/api/checkout", "/api/items", "/health", "/login", "/api/pay"];
+const ROUTES: [&str; 6] = [
+    "/api/cart",
+    "/api/checkout",
+    "/api/items",
+    "/health",
+    "/login",
+    "/api/pay",
+];
 
 fn resource(service: &str, instance: u64) -> Resource {
     Resource {
@@ -71,12 +101,22 @@ fn resource(service: &str, instance: u64) -> Resource {
 }
 
 fn scope() -> Option<InstrumentationScope> {
-    Some(InstrumentationScope { name: "synth".into(), version: "1.0.0".into(), ..Default::default() })
+    Some(InstrumentationScope {
+        name: "synth".into(),
+        version: "1.0.0".into(),
+        ..Default::default()
+    })
 }
 
 /// `resources` resources, each with `per_resource` log records spread across
 /// `[base_ns, base_ns + span_ns)`.
-pub fn logs_request(seed: u64, resources: usize, per_resource: usize, base_ns: u64, span_ns: u64) -> ExportLogsServiceRequest {
+pub fn logs_request(
+    seed: u64,
+    resources: usize,
+    per_resource: usize,
+    base_ns: u64,
+    span_ns: u64,
+) -> ExportLogsServiceRequest {
     let mut rng = Rng::new(seed);
     let mut out = ExportLogsServiceRequest::default();
     for r in 0..resources {
@@ -100,17 +140,32 @@ pub fn logs_request(seed: u64, resources: usize, per_resource: usize, base_ns: u
                 }),
                 attributes: vec![
                     kv_str("http.route", route),
-                    kv_int("http.status_code", [200, 200, 200, 404, 500][rng.below(5) as usize]),
+                    kv_int(
+                        "http.status_code",
+                        [200, 200, 200, 404, 500][rng.below(5) as usize],
+                    ),
                     kv_str("user.id", format!("u{user}")),
                 ],
-                trace_id: if correlated { rng.bytes::<16>().to_vec() } else { vec![] },
-                span_id: if correlated { rng.bytes::<8>().to_vec() } else { vec![] },
+                trace_id: if correlated {
+                    rng.bytes::<16>().to_vec()
+                } else {
+                    vec![]
+                },
+                span_id: if correlated {
+                    rng.bytes::<8>().to_vec()
+                } else {
+                    vec![]
+                },
                 ..Default::default()
             });
         }
         out.resource_logs.push(ResourceLogs {
             resource: Some(resource(svc, r as u64)),
-            scope_logs: vec![ScopeLogs { scope: scope(), log_records: records, ..Default::default() }],
+            scope_logs: vec![ScopeLogs {
+                scope: scope(),
+                log_records: records,
+                ..Default::default()
+            }],
             ..Default::default()
         });
     }
@@ -142,11 +197,18 @@ pub fn traces_request(
                 trace_id: trace_id.to_vec(),
                 span_id: span_id.to_vec(),
                 parent_span_id: parent.clone(),
-                name: format!("{} {}", ["GET", "POST"][rng.below(2) as usize], ROUTES[rng.below(6) as usize]),
+                name: format!(
+                    "{} {}",
+                    ["GET", "POST"][rng.below(2) as usize],
+                    ROUTES[rng.below(6) as usize]
+                ),
                 kind: 1 + rng.below(5) as i32,
                 start_time_unix_nano: st,
                 end_time_unix_nano: st + 1_000 + rng.below(5_000_000),
-                attributes: vec![kv_str("http.method", "GET"), kv_int("http.status_code", if error { 500 } else { 200 })],
+                attributes: vec![
+                    kv_str("http.method", "GET"),
+                    kv_int("http.status_code", if error { 500 } else { 200 }),
+                ],
                 events: if s == 0 {
                     vec![span::Event {
                         time_unix_nano: st + 10,
@@ -166,7 +228,10 @@ pub fn traces_request(
                 } else {
                     vec![]
                 },
-                status: Some(Status { code: if error { 2 } else { 1 }, message: if error { "boom".into() } else { String::new() } }),
+                status: Some(Status {
+                    code: if error { 2 } else { 1 },
+                    message: if error { "boom".into() } else { String::new() },
+                }),
                 ..Default::default()
             });
             parent = span_id.to_vec();
@@ -179,7 +244,11 @@ pub fn traces_request(
         }
         req.resource_spans.push(ResourceSpans {
             resource: Some(resource(SERVICES[i], i as u64)),
-            scope_spans: vec![ScopeSpans { scope: scope(), spans, ..Default::default() }],
+            scope_spans: vec![ScopeSpans {
+                scope: scope(),
+                spans,
+                ..Default::default()
+            }],
             ..Default::default()
         });
     }
@@ -187,9 +256,20 @@ pub fn traces_request(
 }
 
 /// One request with `series` series for each metric type, `points` points per series.
-pub fn metrics_request(seed: u64, series: usize, points: usize, base_ns: u64, step_ns: u64) -> ExportMetricsServiceRequest {
+pub fn metrics_request(
+    seed: u64,
+    series: usize,
+    points: usize,
+    base_ns: u64,
+    step_ns: u64,
+) -> ExportMetricsServiceRequest {
     let mut rng = Rng::new(seed);
-    let attrs = |i: usize| vec![kv_str("http.route", ROUTES[i % ROUTES.len()]), kv_int("shard", i as i64)];
+    let attrs = |i: usize| {
+        vec![
+            kv_str("http.route", ROUTES[i % ROUTES.len()]),
+            kv_int("shard", i as i64),
+        ]
+    };
     let mut gauge = Vec::new();
     let mut sum = Vec::new();
     let mut hist = Vec::new();
@@ -201,7 +281,9 @@ pub fn metrics_request(seed: u64, series: usize, points: usize, base_ns: u64, st
             gauge.push(NumberDataPoint {
                 attributes: attrs(s),
                 time_unix_nano: t,
-                value: Some(number_data_point::Value::AsDouble((rng.below(10_000) as f64) / 100.0)),
+                value: Some(number_data_point::Value::AsDouble(
+                    (rng.below(10_000) as f64) / 100.0,
+                )),
                 ..Default::default()
             });
             sum.push(NumberDataPoint {
@@ -232,7 +314,10 @@ pub fn metrics_request(seed: u64, series: usize, points: usize, base_ns: u64, st
                 sum: Some(3.0),
                 scale: 2,
                 zero_count: 1,
-                positive: Some(Buckets { offset: -1, bucket_counts: vec![2, 3] }),
+                positive: Some(Buckets {
+                    offset: -1,
+                    bucket_counts: vec![2, 3],
+                }),
                 negative: None,
                 ..Default::default()
             });
@@ -242,8 +327,14 @@ pub fn metrics_request(seed: u64, series: usize, points: usize, base_ns: u64, st
                 count: 10,
                 sum: 55.0,
                 quantile_values: vec![
-                    ValueAtQuantile { quantile: 0.5, value: 5.0 },
-                    ValueAtQuantile { quantile: 0.99, value: 9.9 },
+                    ValueAtQuantile {
+                        quantile: 0.5,
+                        value: 5.0,
+                    },
+                    ValueAtQuantile {
+                        quantile: 0.99,
+                        value: 9.9,
+                    },
                 ],
                 ..Default::default()
             });
@@ -263,16 +354,27 @@ pub fn metrics_request(seed: u64, series: usize, points: usize, base_ns: u64, st
             scope_metrics: vec![ScopeMetrics {
                 scope: scope(),
                 metrics: vec![
-                    metric("system.cpu.utilization", "1", Data::Gauge(Gauge { data_points: gauge })),
+                    metric(
+                        "system.cpu.utilization",
+                        "1",
+                        Data::Gauge(Gauge { data_points: gauge }),
+                    ),
                     metric(
                         "http.server.requests",
                         "{request}",
-                        Data::Sum(Sum { data_points: sum, aggregation_temporality: cumulative, is_monotonic: true }),
+                        Data::Sum(Sum {
+                            data_points: sum,
+                            aggregation_temporality: cumulative,
+                            is_monotonic: true,
+                        }),
                     ),
                     metric(
                         "http.server.duration",
                         "ms",
-                        Data::Histogram(Histogram { data_points: hist, aggregation_temporality: delta }),
+                        Data::Histogram(Histogram {
+                            data_points: hist,
+                            aggregation_temporality: delta,
+                        }),
                     ),
                     metric(
                         "rpc.latency",
@@ -282,7 +384,11 @@ pub fn metrics_request(seed: u64, series: usize, points: usize, base_ns: u64, st
                             aggregation_temporality: cumulative,
                         }),
                     ),
-                    metric("legacy.latency", "ms", Data::Summary(Summary { data_points: summ })),
+                    metric(
+                        "legacy.latency",
+                        "ms",
+                        Data::Summary(Summary { data_points: summ }),
+                    ),
                 ],
                 ..Default::default()
             }],

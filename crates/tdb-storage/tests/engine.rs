@@ -10,7 +10,11 @@ use tdb_storage::{Engine, Error, OtlpRequest, StreamKey};
 const BASE: u64 = 1_700_000_000_000_000_000;
 
 fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 /// Build a random request; return it and the rows the converter accepts.
@@ -19,17 +23,35 @@ fn random_request(seed: u64) -> (OtlpRequest, arrow::array::RecordBatch) {
     let base = BASE + rng.below(10) * 60_000_000_000;
     match rng.below(3) {
         0 => {
-            let r = synth::logs_request(seed, 1 + rng.below(3) as usize, 1 + rng.below(80) as usize, base, 120_000_000_000);
+            let r = synth::logs_request(
+                seed,
+                1 + rng.below(3) as usize,
+                1 + rng.below(80) as usize,
+                base,
+                120_000_000_000,
+            );
             let b = convert_logs(&r, 0).unwrap().batch;
             (OtlpRequest::Logs(r), b)
         }
         1 => {
-            let (r, _) = synth::traces_request(seed, 1 + rng.below(30) as usize, 1 + rng.below(5) as usize, base, 90_000_000_000);
+            let (r, _) = synth::traces_request(
+                seed,
+                1 + rng.below(30) as usize,
+                1 + rng.below(5) as usize,
+                base,
+                90_000_000_000,
+            );
             let b = convert_spans(&r, 0).unwrap().batch;
             (OtlpRequest::Traces(r), b)
         }
         _ => {
-            let r = synth::metrics_request(seed, 1 + rng.below(4) as usize, 1 + rng.below(6) as usize, base, 15_000_000_000);
+            let r = synth::metrics_request(
+                seed,
+                1 + rng.below(4) as usize,
+                1 + rng.below(6) as usize,
+                base,
+                15_000_000_000,
+            );
             let b = convert_metrics(&r, 0).unwrap().batch;
             (OtlpRequest::Metrics(r), b)
         }
@@ -79,7 +101,11 @@ fn reference_model_across_flush_compaction_and_restarts() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert!(report.segments_checked > 0);
     let stats = engine.stats();
-    assert!(stats.wal_segments < 20, "WAL must be truncated after flushes: {}", stats.wal_segments);
+    assert!(
+        stats.wal_segments < 20,
+        "WAL must be truncated after flushes: {}",
+        stats.wal_segments
+    );
 }
 
 #[test]
@@ -96,7 +122,11 @@ fn concurrent_ingest_and_snapshots_are_consistent() {
                 let mut n = 0;
                 for i in 0..40u64 {
                     let (r, _) = synth::traces_request(w * 1000 + i, 5, 2, BASE, 60_000_000_000);
-                    n += e.ingest("t", OtlpRequest::Traces(r)).await.unwrap().accepted;
+                    n += e
+                        .ingest("t", OtlpRequest::Traces(r))
+                        .await
+                        .unwrap()
+                        .accepted;
                 }
                 n
             }));
@@ -123,7 +153,10 @@ fn concurrent_ingest_and_snapshots_are_consistent() {
         assert_eq!(total, 8 * 40 * 10);
         engine.flush(true).await.unwrap();
         while engine.compact().await.unwrap() > 0 {}
-        assert_eq!(tokio::task::block_in_place(|| stream_rows(&engine, &key).len()), 3200);
+        assert_eq!(
+            tokio::task::block_in_place(|| stream_rows(&engine, &key).len()),
+            3200
+        );
     });
 }
 
@@ -147,10 +180,18 @@ fn trace_filter_prunes_segments() {
     assert_eq!(snap.segments.len(), 5);
     for (i, ids) in all_ids.iter().enumerate() {
         let hex = tdb_model::hex_lower(&ids[0]);
-        let hits: Vec<usize> =
-            snap.segments.iter().enumerate().filter(|(_, s)| s.may_contain_trace(&hex)).map(|(j, _)| j).collect();
+        let hits: Vec<usize> = snap
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.may_contain_trace(&hex))
+            .map(|(j, _)| j)
+            .collect();
         assert!(hits.contains(&i), "no false negatives");
-        assert!(hits.len() <= 2, "filter should prune most segments, got {hits:?}");
+        assert!(
+            hits.len() <= 2,
+            "filter should prune most segments, got {hits:?}"
+        );
     }
 }
 
@@ -159,25 +200,55 @@ fn retention_drops_expired_segments_and_files() {
     let d = tempfile::tempdir().unwrap();
     let rt = rt();
     let mut cfg = config(d.path());
-    cfg.retention.insert(Signal::Logs, Duration::from_secs(3600));
+    cfg.retention
+        .insert(Signal::Logs, Duration::from_secs(3600));
     let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
     let key = StreamKey::new("t", Signal::Logs);
     rt.block_on(async {
-        engine.ingest("t", OtlpRequest::Logs(synth::logs_request(1, 1, 50, BASE, 1_000))).await.unwrap();
-        engine.ingest("t", OtlpRequest::Logs(synth::logs_request(2, 1, 50, BASE + 7_200_000_000_000, 1_000))).await.unwrap();
+        engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(1, 1, 50, BASE, 1_000)),
+            )
+            .await
+            .unwrap();
+        engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(
+                    2,
+                    1,
+                    50,
+                    BASE + 7_200_000_000_000,
+                    1_000,
+                )),
+            )
+            .await
+            .unwrap();
         engine.flush(true).await.unwrap();
     });
     let before = engine.snapshot(&key).segments;
     assert_eq!(before.len(), 2);
-    let old_path = before.iter().find(|s| s.meta.max_time < (BASE + 3_600_000_000_000) as i64).unwrap().path.clone();
+    let old_path = before
+        .iter()
+        .find(|s| s.meta.max_time < (BASE + 3_600_000_000_000) as i64)
+        .unwrap()
+        .path
+        .clone();
     // A query holding a snapshot keeps the file alive.
     let held = engine.snapshot(&key);
     drop(before);
     let now = (BASE + 7_200_000_000_000 + 1_000) as i64;
     assert_eq!(rt.block_on(engine.apply_retention(now)).unwrap(), 1);
-    assert!(old_path.exists(), "file referenced by a live snapshot must not be deleted");
+    assert!(
+        old_path.exists(),
+        "file referenced by a live snapshot must not be deleted"
+    );
     drop(held);
-    assert!(!old_path.exists(), "file must be deleted after the last reference");
+    assert!(
+        !old_path.exists(),
+        "file must be deleted after the last reference"
+    );
     assert_eq!(stream_rows(&engine, &key).len(), 50);
     drop(engine);
     let (engine, _) = rt.block_on(Engine::open(cfg)).unwrap();
@@ -194,7 +265,13 @@ fn backpressure_rejects_when_memory_budget_exceeded() {
     let (engine, _) = rt.block_on(Engine::open(cfg)).unwrap();
     let err = rt.block_on(async {
         for i in 0..1000 {
-            if let Err(e) = engine.ingest("t", OtlpRequest::Logs(synth::logs_request(i, 2, 200, BASE, 1_000))).await {
+            if let Err(e) = engine
+                .ingest(
+                    "t",
+                    OtlpRequest::Logs(synth::logs_request(i, 2, 200, BASE, 1_000)),
+                )
+                .await
+            {
                 return e;
             }
         }
@@ -203,7 +280,11 @@ fn backpressure_rejects_when_memory_budget_exceeded() {
     assert!(matches!(err, Error::ResourceExhausted(_)) && err.is_retryable());
     // After a flush, ingestion is accepted again.
     rt.block_on(engine.flush(true)).unwrap();
-    rt.block_on(engine.ingest("t", OtlpRequest::Logs(synth::logs_request(9, 1, 10, BASE, 1_000)))).unwrap();
+    rt.block_on(engine.ingest(
+        "t",
+        OtlpRequest::Logs(synth::logs_request(9, 1, 10, BASE, 1_000)),
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -222,7 +303,8 @@ fn backup_is_a_consistent_openable_copy() {
     rt.block_on(engine.backup(&dest)).unwrap();
     // Writes after the backup are not in it.
     let (r, _) = synth::traces_request(99, 10, 2, BASE, 1_000);
-    rt.block_on(engine.ingest("t", OtlpRequest::Traces(r))).unwrap();
+    rt.block_on(engine.ingest("t", OtlpRequest::Traces(r)))
+        .unwrap();
     let want = 200;
     assert_eq!(stream_rows(&engine, &key).len(), want + 20);
     let (restored, _) = rt.block_on(Engine::open(config(&dest))).unwrap();
@@ -236,10 +318,18 @@ fn corrupt_segment_is_detected_by_verify() {
     let rt = rt();
     let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
     rt.block_on(async {
-        engine.ingest("t", OtlpRequest::Logs(synth::logs_request(1, 1, 100, BASE, 1_000))).await.unwrap();
+        engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(1, 1, 100, BASE, 1_000)),
+            )
+            .await
+            .unwrap();
         engine.flush(true).await.unwrap();
     });
-    let seg = engine.snapshot(&StreamKey::new("t", Signal::Logs)).segments[0].path.clone();
+    let seg = engine.snapshot(&StreamKey::new("t", Signal::Logs)).segments[0]
+        .path
+        .clone();
     let mut bytes = std::fs::read(&seg).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0xFF;
@@ -254,15 +344,38 @@ fn tenants_are_isolated_and_validated() {
     let rt = rt();
     let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
     rt.block_on(async {
-        engine.ingest("a", OtlpRequest::Logs(synth::logs_request(1, 1, 10, BASE, 1_000))).await.unwrap();
-        engine.ingest("b", OtlpRequest::Logs(synth::logs_request(2, 1, 20, BASE, 1_000))).await.unwrap();
+        engine
+            .ingest(
+                "a",
+                OtlpRequest::Logs(synth::logs_request(1, 1, 10, BASE, 1_000)),
+            )
+            .await
+            .unwrap();
+        engine
+            .ingest(
+                "b",
+                OtlpRequest::Logs(synth::logs_request(2, 1, 20, BASE, 1_000)),
+            )
+            .await
+            .unwrap();
         for bad in ["", "../x", "a/b", "-x", &"x".repeat(65)] {
-            let r = engine.ingest(bad, OtlpRequest::Logs(synth::logs_request(3, 1, 1, BASE, 1))).await;
+            let r = engine
+                .ingest(
+                    bad,
+                    OtlpRequest::Logs(synth::logs_request(3, 1, 1, BASE, 1)),
+                )
+                .await;
             assert!(matches!(r, Err(Error::InvalidArgument(_))), "{bad:?}");
         }
     });
-    assert_eq!(stream_rows(&engine, &StreamKey::new("a", Signal::Logs)).len(), 10);
-    assert_eq!(stream_rows(&engine, &StreamKey::new("b", Signal::Logs)).len(), 20);
+    assert_eq!(
+        stream_rows(&engine, &StreamKey::new("a", Signal::Logs)).len(),
+        10
+    );
+    assert_eq!(
+        stream_rows(&engine, &StreamKey::new("b", Signal::Logs)).len(),
+        20
+    );
     assert_eq!(engine.streams("a"), vec![StreamKey::new("a", Signal::Logs)]);
 }
 
@@ -272,16 +385,46 @@ fn graceful_shutdown_flushes_everything() {
     let rt = rt();
     let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
     rt.block_on(async {
-        engine.ingest("t", OtlpRequest::Logs(synth::logs_request(1, 1, 10, BASE, 1_000))).await.unwrap();
+        engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(1, 1, 10, BASE, 1_000)),
+            )
+            .await
+            .unwrap();
         engine.shutdown().await.unwrap();
         assert!(matches!(
-            engine.ingest("t", OtlpRequest::Logs(synth::logs_request(1, 1, 10, BASE, 1_000))).await,
+            engine
+                .ingest(
+                    "t",
+                    OtlpRequest::Logs(synth::logs_request(1, 1, 10, BASE, 1_000))
+                )
+                .await,
             Err(Error::ShuttingDown)
         ));
     });
     drop(engine);
     let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
-    assert_eq!(info.wal_records_replayed, 0, "shutdown must leave nothing to replay");
-    assert_eq!(stream_rows(&engine, &StreamKey::new("t", Signal::Logs)).len(), 10);
+    assert_eq!(
+        info.wal_records_replayed, 0,
+        "shutdown must leave nothing to replay"
+    );
+    assert_eq!(
+        stream_rows(&engine, &StreamKey::new("t", Signal::Logs)).len(),
+        10
+    );
     let _ = Arc::strong_count(&engine);
+}
+
+#[test]
+fn data_directory_is_exclusively_locked() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert!(matches!(
+        rt.block_on(Engine::open(config(d.path()))),
+        Err(Error::Config(_))
+    ));
+    drop(engine);
+    rt.block_on(Engine::open(config(d.path()))).unwrap();
 }
