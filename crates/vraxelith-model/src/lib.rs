@@ -12,6 +12,19 @@ pub use convert::{
 
 use arrow::datatypes::SchemaRef;
 
+/// Version of the table schemas and the `series_id` definition.
+///
+/// Bump whenever a stored column is added, removed, retyped, or changes
+/// meaning. Version history:
+///
+/// * 1: initial schema.
+/// * 2: typed attributes (`*_types` columns, OTLP/JSON for nested values),
+///   `body_type`, complete resource/scope columns (schema URLs, dropped
+///   counts, scope attributes on every table), metric `metadata`, and
+///   `series_id` v2 (typed; includes scope attributes, schema URLs,
+///   temporality, and monotonicity).
+pub const SCHEMA_VERSION: u32 = 2;
+
 /// The three OpenTelemetry signals stored by the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Signal {

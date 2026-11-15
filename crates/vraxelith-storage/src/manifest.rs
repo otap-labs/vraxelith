@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vraxelith_model::Signal;
+use vraxelith_model::{SCHEMA_VERSION, Signal};
 
 use crate::error::{Error, Result};
 
@@ -99,6 +99,14 @@ pub struct SegmentMeta {
     /// carry the union of their inputs' ranges).
     pub min_seq: u64,
     pub max_seq: u64,
+    /// Table schema version the file was written with
+    /// (`vraxelith_model::SCHEMA_VERSION`); absent in version-1 manifests.
+    #[serde(default = "schema_v1")]
+    pub schema_version: u32,
+}
+
+fn schema_v1() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -118,6 +126,11 @@ pub struct Manifest {
     /// WAL continues at least from `max_seq + 1`, even if all WAL files were
     /// removed after a checkpoint.
     pub max_seq: u64,
+    /// Table schema version of every live segment. The engine only opens a
+    /// data directory whose version equals `vraxelith_model::SCHEMA_VERSION`
+    /// (or that has no segments yet); absent in version-1 manifests.
+    #[serde(default = "schema_v1")]
+    pub table_schema_version: u32,
     pub streams: BTreeMap<String, StreamEntry>,
 }
 
@@ -141,6 +154,7 @@ impl Manifest {
         Manifest {
             format_version: MANIFEST_FORMAT_VERSION,
             next_segment_id: 1,
+            table_schema_version: SCHEMA_VERSION,
             ..Default::default()
         }
     }

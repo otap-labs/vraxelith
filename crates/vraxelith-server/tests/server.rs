@@ -406,3 +406,152 @@ async fn tls_serves_grpc_and_http() {
     );
     server.shutdown().await.unwrap();
 }
+
+/// Client-side mirror of `google.rpc.Status` (fields 1 and 2).
+#[derive(Clone, PartialEq, Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn otlp_http_errors_are_google_rpc_status() {
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = config(d.path(), "");
+    cfg.server.max_request_bytes = 4096;
+    // Every batch exceeds a 1-byte memtable budget: ingest is overloaded.
+    cfg.storage.memtable_flush_bytes = 1;
+    cfg.storage.memtable_hard_limit_bytes = 1;
+    let s = vraxelith_server::start(cfg).await.unwrap();
+    let base = format!("http://{}", s.http_addr);
+    let http = reqwest::Client::new();
+    let small = synth::logs_request(1, 1, 2, BASE, 1).encode_to_vec();
+    let gzip = |b: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b).unwrap();
+        gz.finish().unwrap()
+    };
+    let bomb = gzip(&vec![0u8; 64 << 10]);
+    assert!(bomb.len() < 4096);
+
+    struct Case {
+        what: &'static str,
+        key: Option<&'static str>,
+        content_type: &'static str,
+        encoding: Option<&'static str>,
+        body: Vec<u8>,
+        status: u16,
+        code: i32,
+    }
+    let cases = [
+        Case {
+            what: "missing key",
+            key: None,
+            content_type: "application/x-protobuf",
+            encoding: None,
+            body: small.clone(),
+            status: 401,
+            code: 16,
+        },
+        Case {
+            what: "wrong role",
+            key: Some(ACME_QUERY),
+            content_type: "application/x-protobuf",
+            encoding: None,
+            body: small.clone(),
+            status: 403,
+            code: 7,
+        },
+        Case {
+            what: "json body",
+            key: Some(GLOBEX_ALL),
+            content_type: "application/json",
+            encoding: None,
+            body: b"{}".to_vec(),
+            status: 415,
+            code: 3,
+        },
+        Case {
+            what: "bad protobuf",
+            key: Some(GLOBEX_ALL),
+            content_type: "application/x-protobuf",
+            encoding: None,
+            body: vec![0xff; 3],
+            status: 400,
+            code: 3,
+        },
+        Case {
+            what: "bad gzip",
+            key: Some(GLOBEX_ALL),
+            content_type: "application/x-protobuf",
+            encoding: Some("gzip"),
+            body: vec![1, 2, 3],
+            status: 400,
+            code: 3,
+        },
+        Case {
+            what: "body over limit",
+            key: Some(GLOBEX_ALL),
+            content_type: "application/x-protobuf",
+            encoding: None,
+            body: vec![0; 8192],
+            status: 413,
+            code: 8,
+        },
+        Case {
+            what: "decompressed over limit",
+            key: Some(GLOBEX_ALL),
+            content_type: "application/x-protobuf",
+            encoding: Some("gzip"),
+            body: bomb,
+            status: 413,
+            code: 8,
+        },
+        Case {
+            what: "overloaded",
+            key: Some(GLOBEX_ALL),
+            content_type: "application/x-protobuf",
+            encoding: None,
+            body: small.clone(),
+            status: 503,
+            code: 14,
+        },
+    ];
+    for c in cases {
+        let mut r = http
+            .post(format!("{base}/v1/logs"))
+            .header("content-type", c.content_type)
+            .body(c.body);
+        if let Some(k) = c.key {
+            r = r.bearer_auth(k);
+        }
+        if let Some(e) = c.encoding {
+            r = r.header("content-encoding", e);
+        }
+        let r = r.send().await.unwrap();
+        assert_eq!(r.status().as_u16(), c.status, "{}", c.what);
+        assert_eq!(
+            r.headers().get("content-type").unwrap(),
+            "application/x-protobuf",
+            "{}",
+            c.what
+        );
+        if c.status == 503 {
+            assert!(r.headers().get("retry-after").is_some(), "{}", c.what);
+        }
+        let st = RpcStatus::decode(r.bytes().await.unwrap()).unwrap();
+        assert_eq!(st.code, c.code, "{}: {}", c.what, st.message);
+        assert!(!st.message.is_empty(), "{}", c.what);
+    }
+
+    // Errors from routing, outside any handler, are converted too.
+    let r = http.get(format!("{base}/v1/traces")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 405);
+    assert_eq!(
+        RpcStatus::decode(r.bytes().await.unwrap()).unwrap().code,
+        12
+    );
+    s.shutdown().await.unwrap();
+}

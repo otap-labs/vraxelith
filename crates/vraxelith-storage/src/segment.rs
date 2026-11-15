@@ -122,6 +122,10 @@ pub fn time_bounds(signal: Signal, batch: &RecordBatch) -> Option<(i64, i64)> {
     Some((min, max))
 }
 
+/// Parquet key-value metadata key holding the table schema version
+/// (`vraxelith_model::SCHEMA_VERSION`), for external readers and `verify`.
+pub const SCHEMA_VERSION_KEY: &str = "vraxelith.schema_version";
+
 fn writer_props(
     signal: Signal,
     opts: &SegmentOptions,
@@ -142,7 +146,11 @@ fn writer_props(
         .set_data_page_row_count_limit(opts.data_page_rows)
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_sorting_columns(Some(sorting))
-        .set_created_by(format!("vraxelith {}", env!("CARGO_PKG_VERSION")));
+        .set_created_by(format!("vraxelith {}", env!("CARGO_PKG_VERSION")))
+        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+            SCHEMA_VERSION_KEY.to_string(),
+            vraxelith_model::SCHEMA_VERSION.to_string(),
+        )]));
     if opts.parquet_bloom_filters {
         for c in [col::TRACE_ID, col::SPAN_ID] {
             if schema.index_of(c).is_ok() {

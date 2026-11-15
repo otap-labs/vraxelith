@@ -29,6 +29,10 @@ pub enum Error {
     ShuttingDown,
     #[error("invalid configuration: {0}")]
     Config(String),
+    /// The data directory was written with a table schema this build cannot
+    /// read (see `vraxelith_model::SCHEMA_VERSION`).
+    #[error("incompatible data directory: {0}")]
+    IncompatibleSchema(String),
 }
 
 impl Error {

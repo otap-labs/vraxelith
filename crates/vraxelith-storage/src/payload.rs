@@ -14,6 +14,16 @@
 //! records which conversion rules produced the acknowledged rows; replay refuses
 //! payloads written by an unknown converter version instead of silently
 //! producing different rows.
+//!
+//! Converter versions:
+//!
+//! * 1: table schema version 1.
+//! * 2: table schema version 2 (typed attributes, complete resource/scope
+//!   columns, `series_id` v2, no-recorded-value points). Version-1 payloads
+//!   are replayed with the version-2 converter: their rows can only be stored
+//!   in the version-2 schema, and version 2 keeps every field version 1 kept
+//!   (it only adds information). This happens only when an engine upgrades a
+//!   data directory without segments (see `check_schema_version`).
 
 use bytes::{BufMut, Bytes, BytesMut};
 use vraxelith_model::Signal;
@@ -21,7 +31,9 @@ use vraxelith_model::Signal;
 use crate::error::{Error, Result};
 
 pub const PAYLOAD_VERSION: u8 = 1;
-pub const CONVERTER_VERSION: u16 = 1;
+pub const CONVERTER_VERSION: u16 = 2;
+/// Converter versions whose payloads replay with the current converter.
+const REPLAYABLE_CONVERTER_VERSIONS: [u16; 2] = [1, 2];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestPayload {
@@ -54,7 +66,7 @@ impl IngestPayload {
             return Err(bad(&format!("unsupported payload version {version}")));
         }
         let conv = u16::from_le_bytes([p[1], p[2]]);
-        if conv != CONVERTER_VERSION {
+        if !REPLAYABLE_CONVERTER_VERSIONS.contains(&conv) {
             return Err(bad(&format!("unsupported converter version {conv}")));
         }
         let tlen = u16::from_le_bytes([p[3], p[4]]) as usize;
@@ -93,5 +105,30 @@ mod tests {
         );
         assert!(IngestPayload::decode(9, p.encode()).is_err());
         assert!(IngestPayload::decode(2, p.encode().slice(..6)).is_err());
+    }
+
+    #[test]
+    fn converter_versions_on_replay() {
+        let p = IngestPayload {
+            signal: Signal::Logs,
+            tenant: "t".into(),
+            ingest_ns: 1,
+            request: Bytes::new(),
+        };
+        let with_conv = |v: u16| {
+            let mut b = BytesMut::from(&p.encode()[..]);
+            b[1..3].copy_from_slice(&v.to_le_bytes());
+            IngestPayload::decode(Signal::Logs.as_u8(), b.freeze())
+        };
+        assert_eq!(
+            with_conv(1).unwrap(),
+            p,
+            "version-1 payloads upgrade on replay"
+        );
+        assert_eq!(with_conv(2).unwrap(), p);
+        assert!(
+            with_conv(3).is_err(),
+            "unknown converter version must be refused"
+        );
     }
 }

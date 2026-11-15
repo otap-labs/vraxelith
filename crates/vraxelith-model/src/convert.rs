@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use arrow::array::{
     ArrayBuilder, ArrayRef, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListArray,
-    ListBuilder, MapArray, MapBuilder, PrimitiveArray, RecordBatch, StringBuilder, StructArray,
-    TimestampNanosecondBuilder, UInt32Builder, UInt64Builder,
+    ListBuilder, MapBuilder, PrimitiveArray, RecordBatch, StringBuilder, StructArray,
+    TimestampNanosecondBuilder, UInt8Builder, UInt32Builder, UInt64Builder,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, TimestampNanosecondType};
@@ -25,7 +25,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::anyvalue::render_any_value;
+use crate::anyvalue::{TYPE_EMPTY, TYPE_STRING, hash_attr_set, render_any_value, value_type};
 use crate::schema::{
     TS_TZ, event_struct_fields, exemplar_struct_fields, link_struct_fields, logs_schema,
     metrics_schema, quantile_struct_fields, spans_schema,
@@ -101,38 +101,138 @@ fn non_empty(s: &str) -> Option<&str> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// Builder for `Map<Utf8, Utf8>` attribute columns.
+/// Builder for an attribute column and its type-code column
+/// (`Map<Utf8, Utf8>` + `Map<Utf8, UInt8>`, see `crate::anyvalue`).
 struct AttrMap {
-    b: MapBuilder<StringBuilder, StringBuilder>,
+    vals: MapBuilder<StringBuilder, StringBuilder>,
+    types: MapBuilder<StringBuilder, UInt8Builder>,
     scratch: String,
 }
 
 impl AttrMap {
     fn new() -> Self {
         Self {
-            b: MapBuilder::new(None, StringBuilder::new(), StringBuilder::new()),
+            vals: MapBuilder::new(None, StringBuilder::new(), StringBuilder::new()),
+            types: MapBuilder::new(None, StringBuilder::new(), UInt8Builder::new()),
             scratch: String::new(),
         }
     }
 
     fn append(&mut self, kvs: &[KeyValue]) -> Result<(), ArrowError> {
         for kv in kvs {
-            self.b.keys().append_value(&kv.key);
+            self.vals.keys().append_value(&kv.key);
+            let t = value_type(kv.value.as_ref());
             match &kv.value {
-                Some(v) if v.value.is_some() => {
+                Some(v) if t != TYPE_EMPTY => {
                     self.scratch.clear();
                     render_any_value(v, &mut self.scratch);
-                    self.b.values().append_value(&self.scratch);
+                    self.vals.values().append_value(&self.scratch);
                 }
-                _ => self.b.values().append_null(),
+                _ => self.vals.values().append_null(),
+            }
+            if t != TYPE_EMPTY && t != TYPE_STRING {
+                self.types.keys().append_value(&kv.key);
+                self.types.values().append_value(t);
             }
         }
-        self.b.append(true)
+        self.vals.append(true)?;
+        self.types.append(true)
     }
 
-    fn finish(&mut self) -> MapArray {
-        self.b.finish()
+    /// The attribute column followed by its type-code column.
+    fn finish(&mut self) -> [ArrayRef; 2] {
+        [Arc::new(self.vals.finish()), Arc::new(self.types.finish())]
     }
+}
+
+/// Resource and scope of the records being converted.
+struct ResScope<'a> {
+    attributes: &'a [KeyValue],
+    dropped_attributes_count: u32,
+    schema_url: Option<&'a str>,
+    scope: ScopeInfo<'a>,
+    scope_schema_url: Option<&'a str>,
+}
+
+impl<'a> ResScope<'a> {
+    fn new(
+        resource: Option<&'a Resource>,
+        resource_schema_url: &'a str,
+        scope: Option<&'a InstrumentationScope>,
+        scope_schema_url: &'a str,
+    ) -> Self {
+        Self {
+            attributes: resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]),
+            dropped_attributes_count: resource.map_or(0, |r| r.dropped_attributes_count),
+            schema_url: non_empty(resource_schema_url),
+            scope: scope_info(scope),
+            scope_schema_url: non_empty(scope_schema_url),
+        }
+    }
+}
+
+/// Builders for `schema::resource_scope_fields`.
+struct ResScopeCols {
+    res_attrs: AttrMap,
+    res_dropped: UInt32Builder,
+    res_schema_url: StringBuilder,
+    scope_name: StringBuilder,
+    scope_version: StringBuilder,
+    scope_attrs: AttrMap,
+    scope_dropped: UInt32Builder,
+    scope_schema_url: StringBuilder,
+}
+
+impl ResScopeCols {
+    fn new() -> Self {
+        Self {
+            res_attrs: AttrMap::new(),
+            res_dropped: UInt32Builder::new(),
+            res_schema_url: StringBuilder::new(),
+            scope_name: StringBuilder::new(),
+            scope_version: StringBuilder::new(),
+            scope_attrs: AttrMap::new(),
+            scope_dropped: UInt32Builder::new(),
+            scope_schema_url: StringBuilder::new(),
+        }
+    }
+
+    fn append(&mut self, rs: &ResScope<'_>) -> Result<(), ArrowError> {
+        self.res_attrs.append(rs.attributes)?;
+        self.res_dropped.append_value(rs.dropped_attributes_count);
+        self.res_schema_url.append_option(rs.schema_url);
+        self.scope_name.append_option(rs.scope.name);
+        self.scope_version.append_option(rs.scope.version);
+        self.scope_attrs.append(rs.scope.attributes)?;
+        self.scope_dropped
+            .append_value(rs.scope.dropped_attributes_count);
+        self.scope_schema_url.append_option(rs.scope_schema_url);
+        Ok(())
+    }
+
+    fn finish_into(mut self, cols: &mut Vec<ArrayRef>) {
+        cols.extend(self.res_attrs.finish());
+        cols.push(Arc::new(self.res_dropped.finish()));
+        cols.push(Arc::new(self.res_schema_url.finish()));
+        cols.push(Arc::new(self.scope_name.finish()));
+        cols.push(Arc::new(self.scope_version.finish()));
+        cols.extend(self.scope_attrs.finish());
+        cols.push(Arc::new(self.scope_dropped.finish()));
+        cols.push(Arc::new(self.scope_schema_url.finish()));
+    }
+}
+
+/// Build the output batch with buffers shrunk to their used size. Builders
+/// pre-allocate for ~1024 values, so without this a small request would pin
+/// tens of times its real size in the memtable (and in its accounting).
+fn batch(
+    schema: arrow::datatypes::SchemaRef,
+    mut cols: Vec<ArrayRef>,
+) -> Result<RecordBatch, ArrowError> {
+    for c in &mut cols {
+        <ArrayRef as arrow::array::Array>::shrink_to_fit(c);
+    }
+    RecordBatch::try_new(schema, cols)
 }
 
 fn ts_builder() -> TimestampNanosecondBuilder {
@@ -162,6 +262,7 @@ struct ScopeInfo<'a> {
     name: Option<&'a str>,
     version: Option<&'a str>,
     attributes: &'a [KeyValue],
+    dropped_attributes_count: u32,
 }
 
 fn scope_info(s: Option<&InstrumentationScope>) -> ScopeInfo<'_> {
@@ -170,11 +271,13 @@ fn scope_info(s: Option<&InstrumentationScope>) -> ScopeInfo<'_> {
             name: non_empty(&s.name),
             version: non_empty(&s.version),
             attributes: &s.attributes,
+            dropped_attributes_count: s.dropped_attributes_count,
         },
         None => ScopeInfo {
             name: None,
             version: None,
             attributes: &[],
+            dropped_attributes_count: 0,
         },
     }
 }
@@ -194,24 +297,21 @@ pub fn convert_logs(
     let mut sev_num = Int32Builder::new();
     let mut sev_text = StringBuilder::new();
     let mut body = StringBuilder::new();
+    let mut body_type = UInt8Builder::new();
     let mut trace_id = StringBuilder::new();
     let mut span_id = StringBuilder::new();
     let mut flags = UInt32Builder::new();
     let mut event_name = StringBuilder::new();
     let mut attrs = AttrMap::new();
-    let mut res_attrs = AttrMap::new();
-    let mut scope_name = StringBuilder::new();
-    let mut scope_version = StringBuilder::new();
-    let mut scope_attrs = AttrMap::new();
     let mut dropped = UInt32Builder::new();
+    let mut rs_cols = ResScopeCols::new();
     let mut scratch = String::new();
 
     for rl in &req.resource_logs {
         let resource = rl.resource.as_ref();
         let svc = service_name(resource);
-        let rattrs: &[KeyValue] = resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]);
         for sl in &rl.scope_logs {
-            let scope = scope_info(sl.scope.as_ref());
+            let rs = ResScope::new(resource, &rl.schema_url, sl.scope.as_ref(), &sl.schema_url);
             for lr in &sl.log_records {
                 if !(lr.trace_id.is_empty() || lr.trace_id.len() == 16) {
                     rej.reject(|| {
@@ -240,14 +340,16 @@ pub fn convert_logs(
                 service.append_option(svc);
                 sev_num.append_value(lr.severity_number);
                 sev_text.append_option(non_empty(&lr.severity_text));
+                let bt = value_type(lr.body.as_ref());
                 match &lr.body {
-                    Some(b) if b.value.is_some() => {
+                    Some(b) if bt != TYPE_EMPTY => {
                         scratch.clear();
                         render_any_value(b, &mut scratch);
                         body.append_value(&scratch);
                     }
                     _ => body.append_null(),
                 }
+                body_type.append_value(bt);
                 if lr.trace_id.is_empty() || lr.trace_id.iter().all(|&b| b == 0) {
                     trace_id.append_null();
                 } else {
@@ -261,35 +363,30 @@ pub fn convert_logs(
                 flags.append_value(lr.flags);
                 event_name.append_option(non_empty(&lr.event_name));
                 attrs.append(&lr.attributes)?;
-                res_attrs.append(rattrs)?;
-                scope_name.append_option(scope.name);
-                scope_version.append_option(scope.version);
-                scope_attrs.append(scope.attributes)?;
                 dropped.append_value(lr.dropped_attributes_count);
+                rs_cols.append(&rs)?;
             }
         }
     }
 
-    let cols: Vec<ArrayRef> = vec![
+    let mut cols: Vec<ArrayRef> = vec![
         Arc::new(timestamp.finish()),
         Arc::new(observed.finish()),
         Arc::new(service.finish()),
         Arc::new(sev_num.finish()),
         Arc::new(sev_text.finish()),
         Arc::new(body.finish()),
+        Arc::new(body_type.finish()),
         Arc::new(trace_id.finish()),
         Arc::new(span_id.finish()),
         Arc::new(flags.finish()),
         Arc::new(event_name.finish()),
-        Arc::new(attrs.finish()),
-        Arc::new(res_attrs.finish()),
-        Arc::new(scope_name.finish()),
-        Arc::new(scope_version.finish()),
-        Arc::new(scope_attrs.finish()),
-        Arc::new(dropped.finish()),
     ];
+    cols.extend(attrs.finish());
+    cols.push(Arc::new(dropped.finish()));
+    rs_cols.finish_into(&mut cols);
     Ok(Converted {
-        batch: RecordBatch::try_new(logs_schema(), cols)?,
+        batch: batch(logs_schema(), cols)?,
         rejected: rej.count,
         first_error: rej.first,
     })
@@ -322,9 +419,7 @@ pub fn convert_spans(
     let mut service = StringBuilder::new();
     let mut flags = UInt32Builder::new();
     let mut attrs = AttrMap::new();
-    let mut res_attrs = AttrMap::new();
-    let mut scope_name = StringBuilder::new();
-    let mut scope_version = StringBuilder::new();
+    let mut rs_cols = ResScopeCols::new();
     let mut dropped_attrs = UInt32Builder::new();
     let mut dropped_events = UInt32Builder::new();
     let mut dropped_links = UInt32Builder::new();
@@ -344,12 +439,11 @@ pub fn convert_spans(
     let mut ln_dropped = UInt32Builder::new();
     let mut ln_flags = UInt32Builder::new();
 
-    for rs in &req.resource_spans {
-        let resource = rs.resource.as_ref();
+    for rsp in &req.resource_spans {
+        let resource = rsp.resource.as_ref();
         let svc = service_name(resource);
-        let rattrs: &[KeyValue] = resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]);
-        for ss in &rs.scope_spans {
-            let scope = scope_info(ss.scope.as_ref());
+        for ss in &rsp.scope_spans {
+            let rs = ResScope::new(resource, &rsp.schema_url, ss.scope.as_ref(), &ss.schema_url);
             'span: for sp in &ss.spans {
                 if !valid_id(&sp.trace_id, 16) {
                     rej.reject(|| "span has invalid trace_id (must be 16 non-zero bytes)".into());
@@ -408,9 +502,7 @@ pub fn convert_spans(
                 service.append_option(svc);
                 flags.append_value(sp.flags);
                 attrs.append(&sp.attributes)?;
-                res_attrs.append(rattrs)?;
-                scope_name.append_option(scope.name);
-                scope_version.append_option(scope.version);
+                rs_cols.append(&rs)?;
                 dropped_attrs.append_value(sp.dropped_attributes_count);
                 dropped_events.append_value(sp.dropped_events_count);
                 dropped_links.append_value(sp.dropped_links_count);
@@ -435,30 +527,21 @@ pub fn convert_spans(
         }
     }
 
-    let events = list_of_struct(
-        event_struct_fields(),
-        vec![
-            Arc::new(ts_array(ev_time)),
-            Arc::new(ev_name.finish()),
-            Arc::new(ev_attrs.finish()),
-            Arc::new(ev_dropped.finish()),
-        ],
-        ev_off,
-    )?;
-    let links = list_of_struct(
-        link_struct_fields(),
-        vec![
-            Arc::new(ln_trace.finish()),
-            Arc::new(ln_span.finish()),
-            Arc::new(ln_state.finish()),
-            Arc::new(ln_attrs.finish()),
-            Arc::new(ln_dropped.finish()),
-            Arc::new(ln_flags.finish()),
-        ],
-        ln_off,
-    )?;
+    let mut ev_cols: Vec<ArrayRef> = vec![Arc::new(ts_array(ev_time)), Arc::new(ev_name.finish())];
+    ev_cols.extend(ev_attrs.finish());
+    ev_cols.push(Arc::new(ev_dropped.finish()));
+    let events = list_of_struct(event_struct_fields(), ev_cols, ev_off)?;
+    let mut ln_cols: Vec<ArrayRef> = vec![
+        Arc::new(ln_trace.finish()),
+        Arc::new(ln_span.finish()),
+        Arc::new(ln_state.finish()),
+    ];
+    ln_cols.extend(ln_attrs.finish());
+    ln_cols.push(Arc::new(ln_dropped.finish()));
+    ln_cols.push(Arc::new(ln_flags.finish()));
+    let links = list_of_struct(link_struct_fields(), ln_cols, ln_off)?;
 
-    let cols: Vec<ArrayRef> = vec![
+    let mut cols: Vec<ArrayRef> = vec![
         Arc::new(trace_id.finish()),
         Arc::new(span_id.finish()),
         Arc::new(parent.finish()),
@@ -472,18 +555,18 @@ pub fn convert_spans(
         Arc::new(status_msg.finish()),
         Arc::new(service.finish()),
         Arc::new(flags.finish()),
-        Arc::new(attrs.finish()),
-        Arc::new(res_attrs.finish()),
-        Arc::new(scope_name.finish()),
-        Arc::new(scope_version.finish()),
-        Arc::new(events),
+    ];
+    cols.extend(attrs.finish());
+    cols.extend([
+        Arc::new(events) as ArrayRef,
         Arc::new(links),
         Arc::new(dropped_attrs.finish()),
         Arc::new(dropped_events.finish()),
         Arc::new(dropped_links.finish()),
-    ];
+    ]);
+    rs_cols.finish_into(&mut cols);
     Ok(Converted {
-        batch: RecordBatch::try_new(spans_schema(), cols)?,
+        batch: batch(spans_schema(), cols)?,
         rejected: rej.count,
         first_error: rej.first,
     })
@@ -493,27 +576,46 @@ pub fn convert_spans(
 // Metrics
 // ---------------------------------------------------------------------------
 
-/// Hash of the attributes in canonical (key-sorted) order.
-fn hash_attrs(h: &mut Xxh3, kvs: &[KeyValue], scratch: &mut String) {
-    let mut idx: Vec<usize> = (0..kvs.len()).collect();
-    idx.sort_by(|&a, &b| kvs[a].key.cmp(&kvs[b].key));
-    h.update(&(kvs.len() as u64).to_le_bytes());
-    for i in idx {
-        let kv = &kvs[i];
-        h.update(&(kv.key.len() as u64).to_le_bytes());
-        h.update(kv.key.as_bytes());
-        scratch.clear();
-        if let Some(v) = &kv.value {
-            render_any_value(v, scratch);
-        }
-        h.update(&(scratch.len() as u64).to_le_bytes());
-        h.update(scratch.as_bytes());
-    }
-}
-
 fn hash_str(h: &mut Xxh3, s: &str) {
     h.update(&(s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
+}
+
+/// `DataPointFlags.DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`.
+const FLAG_NO_RECORDED_VALUE: u32 = 1;
+
+/// Identity of a metric stream without its point attributes (`series_id`
+/// v2, see `SCHEMA_VERSION`): resource (attributes, schema URL), scope (name,
+/// version, attributes, schema URL), metric name, point type, unit,
+/// temporality, and monotonicity. Attribute sets are hashed as typed,
+/// unordered sets. Every input is also stored in its own column, so
+/// colliding ids can be told apart by grouping on those columns.
+fn series_base_hash(
+    rs: &ResScope<'_>,
+    name: &str,
+    mtype: &str,
+    unit: &str,
+    temporality: i32,
+    is_monotonic: Option<bool>,
+) -> Xxh3 {
+    let mut h = Xxh3::new();
+    hash_str(&mut h, "vraxelith.series_id.v2");
+    hash_attr_set(&mut h, rs.attributes);
+    hash_str(&mut h, rs.schema_url.unwrap_or(""));
+    hash_str(&mut h, rs.scope.name.unwrap_or(""));
+    hash_str(&mut h, rs.scope.version.unwrap_or(""));
+    hash_attr_set(&mut h, rs.scope.attributes);
+    hash_str(&mut h, rs.scope_schema_url.unwrap_or(""));
+    hash_str(&mut h, name);
+    hash_str(&mut h, mtype);
+    hash_str(&mut h, unit);
+    h.update(&temporality.to_le_bytes());
+    h.update(&[match is_monotonic {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }]);
+    h
 }
 
 #[derive(Default)]
@@ -546,26 +648,46 @@ struct Point<'a> {
     exemplars: &'a [Exemplar],
 }
 
+impl<'a> Point<'a> {
+    /// A point flagged "no recorded value": identity and time only.
+    fn no_value(
+        start_ns: u64,
+        time_ns: u64,
+        attrs: &'a [KeyValue],
+        flags: u32,
+        exemplars: &'a [Exemplar],
+    ) -> Self {
+        Self {
+            start_ns,
+            time_ns,
+            attrs,
+            flags,
+            exemplars,
+            ..Default::default()
+        }
+    }
+}
+
 struct MetricCtx<'a> {
     name: &'a str,
     mtype: &'static str,
     description: Option<&'a str>,
     unit: Option<&'a str>,
+    metadata: &'a [KeyValue],
     temporality: i32,
     is_monotonic: Option<bool>,
     service: Option<&'a str>,
     base_hash: Xxh3,
-    rattrs: &'a [KeyValue],
-    scope: &'a ScopeInfo<'a>,
+    rs: &'a ResScope<'a>,
 }
 
 struct MetricsBuilder {
     rej: Rejections,
-    scratch: String,
     name: StringBuilder,
     mtype: StringBuilder,
     description: StringBuilder,
     unit: StringBuilder,
+    metadata: AttrMap,
     temporality: Int32Builder,
     is_monotonic: BooleanBuilder,
     service: StringBuilder,
@@ -600,20 +722,18 @@ struct MetricsBuilder {
     ex_attrs: AttrMap,
     flags: UInt32Builder,
     attrs: AttrMap,
-    res_attrs: AttrMap,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
+    rs_cols: ResScopeCols,
 }
 
 impl MetricsBuilder {
     fn new() -> Self {
         Self {
             rej: Rejections::default(),
-            scratch: String::new(),
             name: StringBuilder::new(),
             mtype: StringBuilder::new(),
             description: StringBuilder::new(),
             unit: StringBuilder::new(),
+            metadata: AttrMap::new(),
             temporality: Int32Builder::new(),
             is_monotonic: BooleanBuilder::new(),
             service: StringBuilder::new(),
@@ -648,9 +768,7 @@ impl MetricsBuilder {
             ex_attrs: AttrMap::new(),
             flags: UInt32Builder::new(),
             attrs: AttrMap::new(),
-            res_attrs: AttrMap::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
+            rs_cols: ResScopeCols::new(),
         }
     }
 
@@ -682,13 +800,14 @@ impl MetricsBuilder {
         }
 
         let mut h = m.base_hash.clone();
-        hash_attrs(&mut h, p.attrs, &mut self.scratch);
+        hash_attr_set(&mut h, p.attrs);
         self.series_id.append_value(h.digest());
 
         self.name.append_value(m.name);
         self.mtype.append_value(m.mtype);
         self.description.append_option(m.description);
         self.unit.append_option(m.unit);
+        self.metadata.append(m.metadata)?;
         self.temporality.append_value(m.temporality);
         self.is_monotonic.append_option(m.is_monotonic);
         self.service.append_option(m.service);
@@ -779,9 +898,7 @@ impl MetricsBuilder {
         self.ex_off.push(self.ex_time.len() as i32);
         self.flags.append_value(p.flags);
         self.attrs.append(p.attrs)?;
-        self.res_attrs.append(m.rattrs)?;
-        self.scope_name.append_option(m.scope.name);
-        self.scope_version.append_option(m.scope.version);
+        self.rs_cols.append(m.rs)?;
         Ok(())
     }
 
@@ -804,24 +921,24 @@ impl MetricsBuilder {
                 Some(NullBuffer::from(self.q_valid)),
             )?
         };
-        let exemplars = list_of_struct(
-            exemplar_struct_fields(),
-            vec![
-                Arc::new(ts_array(self.ex_time)),
-                Arc::new(self.ex_double.finish()),
-                Arc::new(self.ex_int.finish()),
-                Arc::new(self.ex_trace.finish()),
-                Arc::new(self.ex_span.finish()),
-                Arc::new(self.ex_attrs.finish()),
-            ],
-            self.ex_off,
-        )?;
-        let cols: Vec<ArrayRef> = vec![
+        let mut ex_cols: Vec<ArrayRef> = vec![
+            Arc::new(ts_array(self.ex_time)),
+            Arc::new(self.ex_double.finish()),
+            Arc::new(self.ex_int.finish()),
+            Arc::new(self.ex_trace.finish()),
+            Arc::new(self.ex_span.finish()),
+        ];
+        ex_cols.extend(self.ex_attrs.finish());
+        let exemplars = list_of_struct(exemplar_struct_fields(), ex_cols, self.ex_off)?;
+        let mut cols: Vec<ArrayRef> = vec![
             Arc::new(self.name.finish()),
             Arc::new(self.mtype.finish()),
             Arc::new(self.description.finish()),
             Arc::new(self.unit.finish()),
-            Arc::new(self.temporality.finish()),
+        ];
+        cols.extend(self.metadata.finish());
+        cols.extend([
+            Arc::new(self.temporality.finish()) as ArrayRef,
             Arc::new(self.is_monotonic.finish()),
             Arc::new(self.service.finish()),
             Arc::new(self.series_id.finish()),
@@ -845,13 +962,11 @@ impl MetricsBuilder {
             Arc::new(quantiles),
             Arc::new(exemplars),
             Arc::new(self.flags.finish()),
-            Arc::new(self.attrs.finish()),
-            Arc::new(self.res_attrs.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-        ];
+        ]);
+        cols.extend(self.attrs.finish());
+        self.rs_cols.finish_into(&mut cols);
         Ok(Converted {
-            batch: RecordBatch::try_new(metrics_schema(), cols)?,
+            batch: batch(metrics_schema(), cols)?,
             rejected: self.rej.count,
             first_error: self.rej.first,
         })
@@ -863,18 +978,11 @@ pub fn convert_metrics(
     _ingest_ns: i64,
 ) -> Result<Converted, ConvertError> {
     let mut b = MetricsBuilder::new();
-    let mut scratch = String::new();
     for rm in &req.resource_metrics {
         let resource = rm.resource.as_ref();
         let svc = service_name(resource);
-        let rattrs: &[KeyValue] = resource.map(|r| r.attributes.as_slice()).unwrap_or(&[]);
-        let mut res_hash = Xxh3::new();
-        hash_attrs(&mut res_hash, rattrs, &mut scratch);
         for sm in &rm.scope_metrics {
-            let scope = scope_info(sm.scope.as_ref());
-            let mut scope_hash = res_hash.clone();
-            hash_str(&mut scope_hash, scope.name.unwrap_or(""));
-            hash_str(&mut scope_hash, scope.version.unwrap_or(""));
+            let rs = ResScope::new(resource, &rm.schema_url, sm.scope.as_ref(), &sm.schema_url);
             for metric in &sm.metrics {
                 let Some(data) = &metric.data else {
                     // A metric without data carries no data points; nothing to store or reject.
@@ -889,21 +997,25 @@ pub fn convert_metrics(
                     }
                     Data::Summary(_) => ("summary", 0, None),
                 };
-                let mut base_hash = scope_hash.clone();
-                hash_str(&mut base_hash, &metric.name);
-                hash_str(&mut base_hash, mtype);
-                hash_str(&mut base_hash, &metric.unit);
+                let base_hash = series_base_hash(
+                    &rs,
+                    &metric.name,
+                    mtype,
+                    &metric.unit,
+                    temporality,
+                    is_monotonic,
+                );
                 let ctx = MetricCtx {
                     name: &metric.name,
                     mtype,
                     description: non_empty(&metric.description),
                     unit: non_empty(&metric.unit),
+                    metadata: &metric.metadata,
                     temporality,
                     is_monotonic,
                     service: svc,
                     base_hash,
-                    rattrs,
-                    scope: &scope,
+                    rs: &rs,
                 };
                 if metric.name.is_empty() {
                     let n = match data {
@@ -923,6 +1035,19 @@ pub fn convert_metrics(
                     Data::Sum(s) => push_number_points(&mut b, &ctx, &s.data_points)?,
                     Data::Histogram(h) => {
                         for dp in &h.data_points {
+                            if dp.flags & FLAG_NO_RECORDED_VALUE != 0 {
+                                b.push(
+                                    &ctx,
+                                    Point::no_value(
+                                        dp.start_time_unix_nano,
+                                        dp.time_unix_nano,
+                                        &dp.attributes,
+                                        dp.flags,
+                                        &dp.exemplars,
+                                    ),
+                                )?;
+                                continue;
+                            }
                             if !dp.bucket_counts.is_empty()
                                 && dp.bucket_counts.len() != dp.explicit_bounds.len() + 1
                             {
@@ -955,6 +1080,19 @@ pub fn convert_metrics(
                     }
                     Data::ExponentialHistogram(h) => {
                         for dp in &h.data_points {
+                            if dp.flags & FLAG_NO_RECORDED_VALUE != 0 {
+                                b.push(
+                                    &ctx,
+                                    Point::no_value(
+                                        dp.start_time_unix_nano,
+                                        dp.time_unix_nano,
+                                        &dp.attributes,
+                                        dp.flags,
+                                        &dp.exemplars,
+                                    ),
+                                )?;
+                                continue;
+                            }
                             let pos = dp.positive.as_ref();
                             let neg = dp.negative.as_ref();
                             b.push(
@@ -985,6 +1123,19 @@ pub fn convert_metrics(
                     }
                     Data::Summary(s) => {
                         for dp in &s.data_points {
+                            if dp.flags & FLAG_NO_RECORDED_VALUE != 0 {
+                                b.push(
+                                    &ctx,
+                                    Point::no_value(
+                                        dp.start_time_unix_nano,
+                                        dp.time_unix_nano,
+                                        &dp.attributes,
+                                        dp.flags,
+                                        &[],
+                                    ),
+                                )?;
+                                continue;
+                            }
                             b.push(
                                 &ctx,
                                 Point {
@@ -1013,6 +1164,21 @@ fn push_number_points(
     points: &[opentelemetry_proto::tonic::metrics::v1::NumberDataPoint],
 ) -> Result<(), ArrowError> {
     for dp in points {
+        if dp.flags & FLAG_NO_RECORDED_VALUE != 0 {
+            // A staleness marker: the series has no value at this time. Other
+            // value fields must be ignored (OTel data model, DataPointFlags).
+            b.push(
+                ctx,
+                Point::no_value(
+                    dp.start_time_unix_nano,
+                    dp.time_unix_nano,
+                    &dp.attributes,
+                    dp.flags,
+                    &dp.exemplars,
+                ),
+            )?;
+            continue;
+        }
         let (vd, vi) = match dp.value {
             Some(number_data_point::Value::AsDouble(d)) => (Some(d), None),
             Some(number_data_point::Value::AsInt(i)) => (None, Some(i)),

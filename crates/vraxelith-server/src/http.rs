@@ -78,10 +78,13 @@ fn authorize(state: &AppState, headers: &HeaderMap, role: Role) -> Result<Princi
 
 pub fn router(state: Arc<AppState>) -> Router {
     let limit = state.config.server.max_request_bytes;
-    Router::new()
+    let otlp = Router::new()
         .route("/v1/logs", post(otlp_logs))
         .route("/v1/traces", post(otlp_traces))
         .route("/v1/metrics", post(otlp_metrics))
+        .layer(axum::middleware::map_response(otlp_error_body));
+    Router::new()
+        .merge(otlp)
         .route("/api/v1/query", post(query))
         .route("/api/v1/traces/{trace_id}", get(trace))
         .route("/health/live", get(|| async { "ok" }))
@@ -145,6 +148,69 @@ fn decode_body(headers: &HeaderMap, body: &Bytes, limit: usize) -> Result<Vec<u8
         ));
     }
     Ok(out)
+}
+
+/// `google.rpc.Status`, the body the OTLP/HTTP specification requires for
+/// every 4xx/5xx response. `details` (field 3) is never populated.
+#[derive(Clone, PartialEq, Message)]
+pub struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+/// gRPC status code matching an HTTP status, for `RpcStatus::code`.
+fn grpc_code(status: StatusCode) -> i32 {
+    match status.as_u16() {
+        400 | 415 => 3, // INVALID_ARGUMENT
+        401 => 16,      // UNAUTHENTICATED
+        403 => 7,       // PERMISSION_DENIED
+        404 => 5,       // NOT_FOUND
+        405 => 12,      // UNIMPLEMENTED
+        408 => 4,       // DEADLINE_EXCEEDED
+        413 | 429 => 8, // RESOURCE_EXHAUSTED
+        500 => 13,      // INTERNAL
+        503 => 14,      // UNAVAILABLE
+        _ => 2,         // UNKNOWN
+    }
+}
+
+/// Rewrite every error response of the OTLP/HTTP routes - including those
+/// produced by extractors and layers (body limit, method not allowed) - into
+/// a protobuf `google.rpc.Status`, keeping status code and headers such as
+/// `Retry-After`.
+async fn otlp_error_body(resp: Response) -> Response {
+    let status = resp.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 << 10)
+        .await
+        .unwrap_or_default();
+    let message = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            if text.is_empty() {
+                status.canonical_reason().unwrap_or("error").to_string()
+            } else {
+                text
+            }
+        });
+    let encoded = RpcStatus {
+        code: grpc_code(status),
+        message,
+    }
+    .encode_to_vec();
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-protobuf"),
+    );
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(encoded))
 }
 
 fn protobuf_response(m: impl Message) -> Response {

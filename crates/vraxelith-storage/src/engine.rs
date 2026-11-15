@@ -397,7 +397,7 @@ impl Engine {
         create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         Manifest::remove_temp(&dir)?;
         let manifest = match Manifest::load(&dir)? {
-            Some(m) => m,
+            Some(m) => check_schema_version(m, &dir)?,
             None => {
                 let m = Manifest::new();
                 m.store(&dir)?;
@@ -1230,7 +1230,31 @@ fn write_segment(
         created_ms: now_ms(),
         min_seq,
         max_seq,
+        schema_version: vraxelith_model::SCHEMA_VERSION,
     })
+}
+
+/// Reader rule: a build opens only data directories whose segments use its
+/// own table schema version. A directory without segments is upgraded in
+/// place; its WAL holds raw OTLP requests, which are converted with the
+/// current schema on replay.
+fn check_schema_version(mut m: Manifest, dir: &Path) -> Result<Manifest> {
+    let want = vraxelith_model::SCHEMA_VERSION;
+    if m.table_schema_version == want {
+        return Ok(m);
+    }
+    if m.all_segments().next().is_none() {
+        m.table_schema_version = want;
+        m.store(dir)?;
+        return Ok(m);
+    }
+    Err(Error::IncompatibleSchema(format!(
+        "{} holds segments with table schema version {}, but this build reads only \
+         version {want}. No migration exists between these versions yet: use the \
+         build that wrote the data, or start from an empty data directory.",
+        dir.display(),
+        m.table_schema_version
+    )))
 }
 
 const LOCK_FILE: &str = "LOCK";
