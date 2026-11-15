@@ -93,16 +93,42 @@ Short form. Full description and mitigation for each risk are in
   - recovery reports an invalid record or missing bytes below the watermark
     as `WalError::Corruption` and truncates only above it;
   - a failed watermark write/sync poisons the WAL;
-  - a WAL without `SYNCED` (older build) falls back to tail truncation with
-    a warning.
+  - recovery is conservative: it fails whenever it cannot prove that
+    discarded data was never acknowledged (rules below).
+- **Second review:** the first version fell back silently to the older slot
+  when the newest `SYNCED` slot was invalid, and truncated an invalid tail.
+  It cannot tell an interrupted watermark update from damage to a committed
+  watermark, so acknowledged records could be truncated (reproduced: ack 2
+  records, damage newest slot + 2nd record -> startup succeeded, 1 record
+  kept, 30 bytes truncated). Fixed:
+  - each slot is empty (all zero), valid, or damaged; `watermark::read`
+    returns `Missing`, `NeverWritten`, `Exact(w)` or `Uncertain(w)` (one
+    valid, one damaged); no valid slot and a damaged one -> corruption;
+  - `Uncertain`: the valid slot is used only if the log after it is
+    entirely valid (an interrupted update always leaves a complete, valid
+    batch there); otherwise `WalError::Corruption`;
+  - WAL segment `FORMAT_VERSION` bumped 1 -> 2 ("written by a
+    watermark-aware build"; readers accept 1..=2). `SYNCED` missing or never
+    written while a format-2 segment holds data -> `WalError::Corruption`;
+    the file is never recreated before this check;
+  - only a WAL whose segments are all format 1 falls back to tail
+    truncation, with a warning; `SYNCED` is then created.
+  - Deleting `SYNCED` is no longer a workaround for a current WAL.
 - **Tests:**
   - `corrupt_last_acknowledged_record_in_active_segment_is_an_error` (the
     acceptance test);
   - property tests `truncation_is_recovered_above_the_watermark_and_reported_below`
     and `bit_flip_in_acknowledged_records_is_reported`;
-  - `watermark_pointing_at_a_missing_segment_is_an_error`,
-    `wal_without_watermark_file_falls_back_to_tail_truncation`;
-  - unit tests for slot alternation and torn-slot fallback;
+  - `watermark_pointing_at_a_missing_segment_is_an_error`;
+  - `damaged_newest_watermark_slot_and_damaged_tail_is_an_error` (the
+    reviewer's reproduction),
+    `damaged_watermark_slot_with_an_intact_log_keeps_every_record`;
+  - `lost_watermark_file_in_a_current_wal_is_an_error` (deleted and
+    all-zero cases), `legacy_wal_without_watermark_falls_back_to_tail_truncation`
+    (format-1 segment);
+  - unit tests `states_missing_never_written_and_exact`,
+    `slots_alternate_and_newest_wins`,
+    `damaged_slot_makes_the_watermark_uncertain`;
   - failpoint `wal-watermark-sync` in
     `io_failures_poison_the_wal_and_recovery_keeps_acked_records`.
 - **Residual:** one extra small `fdatasync` per group commit. (benchmark of
@@ -114,14 +140,28 @@ Short form. Full description and mitigation for each risk are in
 - **Risk:** WAL replay re-runs the OTLP->Arrow converter; any change to
   conversion rules changes replayed rows.
 - **Mitigation:** `converter_version` in payload; replay refuses unknown
-  versions. Converter changes must bump the version and keep old logic for
-  replay.
-- **Milestone 3B:** `CONVERTER_VERSION` is now 2. Version-1 payloads are
-  replayed with the version-2 converter on purpose: their rows can only be
-  stored in table schema version 2, and version 2 keeps every field version
-  1 kept. This only happens when an engine upgrades a data directory that
-  has no segments (`check_schema_version`); unknown versions are still
-  refused (test `converter_versions_on_replay`).
+  (newer) versions as corruption. Converter changes must bump
+  `CONVERTER_VERSION`; old logic is **not** kept for replay.
+- **Milestone 3B:** `CONVERTER_VERSION` is now 2.
+- **Second review:** replaying converter-v1 WAL requests with converter v2
+  could accept records v1 rejected (e.g. a no-recorded-value point),
+  changing the acknowledged dataset. Policy now:
+  - payloads with an older converter version (1) are refused with
+    `Error::IncompatibleSchema` ("Recover with the build that wrote it
+    (shutting it down cleanly flushes the WAL), or start from an empty data
+    directory.");
+  - the old build must drain its WAL before an upgrade (clean shutdown
+    flushes);
+  - the in-place schema upgrade of a data directory without segments is
+    persisted only after every WAL payload decoded with the current
+    converter version, so a failed open leaves `table_schema_version`
+    unchanged.
+- **Tests:** `converter_versions_on_replay` (unit),
+  `wal_written_by_an_older_converter_is_refused_not_reinterpreted` (v1
+  WAL-only directory with a mixed request incl. a staleness marker ->
+  `IncompatibleSchema`, manifest stays version 1),
+  `empty_data_directory_with_old_schema_version_is_upgraded` (a truly empty
+  v1 directory still upgrades).
 
 ### R-04
 

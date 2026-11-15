@@ -24,12 +24,12 @@
 
 ```mermaid
 flowchart LR
-  R["Request + API key"] --> K["Key gives tenant + roles"]
+  R["Request + API key"] --> K["Key gives tenant +<br/>roles"]
   K --> H{"Conflicting<br/>x-tenant-id?"}
   H -->|"yes"| X["Rejected"]
   H -->|"no"| T["Tenant from key"]
   T --> I["Ingest: stream key<br/>tenant, signal"]
-  T --> Q["Query: session with only<br/>this tenant's tables"]
+  T --> Q["Query: session with<br/>only<br/>this tenant's tables"]
 ```
 
 ## Not yet

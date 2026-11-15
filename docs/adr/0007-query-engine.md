@@ -22,7 +22,7 @@ flowchart LR
   SQL["SQL"] --> DF["DataFusion:<br/>parse, plan"]
   DF --> TP["TableProvider<br/>per tenant, signal"]
   TP --> PR["Our pruning:<br/>manifest time range,<br/>trace-id filters"]
-  PR --> PS["DataFusion ParquetSource:<br/>pushdown, page index,<br/>bloom filters, late materialization"]
+  PR --> PS["DataFusion<br/>ParquetSource:<br/>pushdown, page<br/>index,<br/>bloom filters, late<br/>materialization"]
   PS --> EX["Vectorized execution"]
 ```
 

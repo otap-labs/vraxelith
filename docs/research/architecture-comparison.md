@@ -413,11 +413,11 @@ Parts are stored in one of two formats, selected by `min_bytes_for_wide_part` /
 
 ```mermaid
 flowchart LR
-  ins["INSERT"] --> buf["Async insert buffer (optional)"]
-  ins --> sortb["Sort block by ORDER BY"]
+  ins["INSERT"] --> buf["Async insert buffer<br/>(optional)"]
+  ins --> sortb["Sort block by ORDER<br/>BY"]
   buf -->|"flush"| sortb
-  sortb --> part["New immutable part (Wide or Compact)"]
-  part --> merge["Background merge (same partition only)"]
+  sortb --> part["New immutable part<br/>(Wide or Compact)"]
+  part --> merge["Background merge<br/>(same partition<br/>only)"]
   merge --> big["Larger part"]
 ```
 
@@ -520,9 +520,9 @@ Other lifecycle rules:
 
 ```mermaid
 flowchart LR
-  pp["Partition pruning"] --> pk["Primary-index granule selection"]
-  pk --> skip["Skip-index granule elimination"]
-  skip --> scan["Parallel streaming of surviving granules"]
+  pp["Partition pruning"] --> pk["Primary-index<br/>granule selection"]
+  pk --> skip["Skip-index granule<br/>elimination"]
+  skip --> scan["Parallel streaming<br/>of surviving<br/>granules"]
 ```
 
 The pipeline above is from [S1][S2][S3]. Alternate access paths [S13]:
@@ -637,10 +637,10 @@ Classic write path [S20][S25]:
 ```mermaid
 flowchart LR
   cl["Client push"] --> dist["Distributor"]
-  dist -->|"hash stream via ring"| ing["Ingesters (RF 3 default)"]
+  dist -->|"hash stream via ring"| ing["Ingesters (RF 3<br/>default)"]
   ing -->|"quorum reached"| ack["2xx to client"]
   ing --> wal["Local WAL"]
-  ing --> chunk["In-memory per-stream chunks"]
+  ing --> chunk["In-memory per-stream<br/>chunks"]
   chunk -->|"flush chunks + TSDB index"| obj["Object store"]
 ```
 
@@ -700,11 +700,11 @@ Whether WAL appends are fsynced per write is not stated **[U]**.
 
 ```mermaid
 flowchart LR
-  fe["Query frontend (split/shard)"] --> sch["Scheduler"]
+  fe["Query frontend<br/>(split/shard)"] --> sch["Scheduler"]
   sch --> q["Queriers"]
-  q --> ing["Ingesters (recent in-memory data)"]
+  q --> ing["Ingesters (recent<br/>in-memory data)"]
   q --> st["Store"]
-  q --> mrg["Deduplicate replicated data + merge"]
+  q --> mrg["Deduplicate<br/>replicated data +<br/>merge"]
 ```
 
 Source: [S20].
@@ -820,12 +820,12 @@ replicated" [S32].
 
 ```mermaid
 flowchart TD
-  app["Append samples"] --> wal["WAL (128 MiB segments, 32 KiB pages)"]
+  app["Append samples"] --> wal["WAL (128 MiB<br/>segments, 32 KiB<br/>pages)"]
   app --> head["In-memory head"]
   head -->|"cut at 120 samples or 2 h chunk range"| full["Full head chunk"]
-  full -->|"since v2.19"| mm["chunks_head/ (memory-mapped)"]
-  mm -->|"head spans 1.5x range (3 h)"| blk["Oldest 2 h -> persistent block"]
-  blk --> ckpt["WAL truncated + checkpoint written"]
+  full -->|"since v2.19"| mm["chunks_head/<br/>(memory-mapped)"]
+  mm -->|"head spans 1.5x range (3 h)"| blk["Oldest 2 h -><br/>persistent block"]
+  blk --> ckpt["WAL truncated +<br/>checkpoint written"]
 ```
 
 - Samples append to the in-memory *head* and to the WAL (`wal/`, 128 MiB segments, 32 KiB
@@ -951,10 +951,10 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  buf["In-memory buffer (up to 1 s)"] --> mem["In-memory parts (searchable)"]
+  buf["In-memory buffer (up<br/>to 1 s)"] --> mem["In-memory parts<br/>(searchable)"]
   mem -->|"every 5 s"| disk["On-disk parts"]
   disk -->|"atomic registration"| pj["parts.json"]
-  disk --> merge["Background merges (all-or-nothing)"]
+  disk --> merge["Background merges<br/>(all-or-nothing)"]
 ```
 
 - Data is buffered in memory <=1 s -> in-memory parts (searchable) -> persisted every
@@ -1037,7 +1037,7 @@ Cluster tenants `accountID[:projectID]`; single-node has none [S42].
 
 ```mermaid
 flowchart LR
-  id["Trace ID"] -->|"xxhash % 1024"| idx["trace_id_idx_stream partition"]
+  id["Trace ID"] -->|"xxhash % 1024"| idx["trace_id_idx_stream<br/>partition"]
   idx -->|"start_time, end_time"| rng["Bounded time range"]
   rng --> spans["Search span data"]
 ```
@@ -1090,11 +1090,11 @@ flowchart LR
   dist["Distributor"] -->|"shard series, ack after replicated + persisted"| kafka["Kafka partitions"]
   kafka --> z1["Ingester, zone 1"]
   kafka --> z2["Ingester, zone 2"]
-  z1 --> tsdb["Per-tenant TSDB + WAL"]
+  z1 --> tsdb["Per-tenant TSDB +<br/>WAL"]
   z2 --> tsdb
   tsdb -->|"2 h blocks"| obj["Object storage"]
   obj <--> comp["Compactor"]
-  obj --> sg["Store-gateway (index-headers)"]
+  obj --> sg["Store-gateway<br/>(index-headers)"]
 ```
 
 Ingest storage [S55]:
@@ -1156,12 +1156,12 @@ AGPL-3.0-only [S90].
 
 ```mermaid
 flowchart LR
-  dist["Distributor (shard by trace ID)"] -->|"ack, RF1"| kafka["Kafka"]
-  kafka --> live["Live-stores (recent data)"]
+  dist["Distributor (shard<br/>by trace ID)"] -->|"ack, RF1"| kafka["Kafka"]
+  kafka --> live["Live-stores (recent<br/>data)"]
   kafka --> bb["Block-builders"]
-  kafka --> mg["Metrics-generators (optional)"]
+  kafka --> mg["Metrics-generators<br/>(optional)"]
   bb -->|"Parquet blocks"| obj["Object storage"]
-  be["Backend scheduler/workers"] -->|"compaction, retention"| obj
+  be["Backend<br/>scheduler/workers"] -->|"compaction, retention"| obj
 ```
 
 - Distributor shards traces by trace ID -> Kafka (ack, RF1) [S60].
@@ -1215,8 +1215,8 @@ Schema [S61][S62]:
 
 ```mermaid
 flowchart LR
-  id["Trace ID"] --> bloom["Per-block sharded bloom test"]
-  bloom -->|"maybe present"| idx["Trace ID -> row-group index"]
+  id["Trace ID"] --> bloom["Per-block sharded<br/>bloom test"]
+  bloom -->|"maybe present"| idx["Trace ID -><br/>row-group index"]
   idx --> rg["Read one row group"]
 ```
 
@@ -1269,10 +1269,10 @@ AGPL-3.0-only; `pkg/tempopb` Apache-2.0 [S92].
 
 ```mermaid
 flowchart LR
-  wal["WAL"] --> mt["Memtables (routed by time index)"]
+  wal["WAL"] --> mt["Memtables (routed by<br/>time index)"]
   mt --> imm["Immutable memtables"]
   imm -->|"flush"| sst["Parquet SSTs"]
-  sst --> man["Manifest (SST metadata)"]
+  sst --> man["Manifest (SST<br/>metadata)"]
   sst -->|"TWCS + TTL"| comp["Compaction"]
 ```
 
@@ -1384,12 +1384,12 @@ Apache-2.0 [S89].
 
 ```mermaid
 flowchart TD
-  rt["Router"] --> parse["Parse + optional ingest functions"]
-  parse --> norm["Timestamp normalization"]
-  norm --> schema["Schema evolution (lock)"]
+  rt["Router"] --> parse["Parse + optional<br/>ingest functions"]
+  parse --> norm["Timestamp<br/>normalization"]
+  norm --> schema["Schema evolution<br/>(lock)"]
   schema --> alerts["Real-time alerts"]
   alerts --> wal["WAL (hourly buckets)"]
-  alerts --> mt["Arrow memtable (per org/stream_type)"]
+  alerts --> mt["Arrow memtable (per<br/>org/stream_type)"]
   mt -->|"rotate at 512 MB"| imm["Immutable memtable"]
   imm -->|"every 2 s"| pq["Local Parquet"]
   pq -->|"merge + upload"| obj["Object storage"]
@@ -1433,8 +1433,8 @@ Steps [S80]:
 
 ```mermaid
 flowchart LR
-  lead["Receiving querier = leader"] --> fl["Resolve file list by time range"]
-  fl --> part["Partition files across queriers"]
+  lead["Receiving querier =<br/>leader"] --> fl["Resolve file list by<br/>time range"]
+  fl --> part["Partition files<br/>across queriers"]
   part -->|"gRPC fan-out"| qs["Queriers"]
   qs --> mrg["Merge results"]
 ```
@@ -1518,8 +1518,8 @@ the answer from the field is "both":
 
 ```mermaid
 flowchart LR
-  q["Trace-ID query"] --> g["Global: sorted side table / LSM<br/>trace_id -> time bounds"]
-  g -->|"bounded time range"| f["Per-file: bloom + rows sorted by trace ID"]
+  q["Trace-ID query"] --> g["Global: sorted side<br/>table / LSM<br/>trace_id -> time<br/>bounds"]
+  g -->|"bounded time range"| f["Per-file: bloom +<br/>rows sorted by trace<br/>ID"]
   f --> r["Matching spans"]
 ```
 
@@ -1527,10 +1527,10 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  m["Memory only"] --> lf["Local file, not fsynced per ack"]
-  lf --> rq["Replicated in-memory/WAL quorum"]
+  m["Memory only"] --> lf["Local file, not<br/>fsynced per ack"]
+  lf --> rq["Replicated<br/>in-memory/WAL quorum"]
   rq --> ls["Durable log service"]
-  ls --> os["Object store PUT before ack"]
+  ls --> os["Object store PUT<br/>before ack"]
 ```
 
 | Weakest -> strongest | Systems |

@@ -92,8 +92,8 @@ scan(projection, filters, limit):
 flowchart TD
   F["SQL filters"] --> TB["Time bounds lo, hi<br/>from the time column"]
   F --> TI["Trace-id set<br/>or none"]
-  SN["Snapshot: memtable batches<br/>+ segment handles"] --> SEG["Segments in snapshot"]
-  SN --> MEM["Committed memtable batches"]
+  SN["Snapshot: memtable<br/>batches<br/>+ segment handles"] --> SEG["Segments in snapshot"]
+  SN --> MEM["Committed memtable<br/>batches"]
   SEG --> P1{"Time range overlaps<br/>lo, hi?"}
   TB --> P1
   P1 -->|"no"| D1["Skip segment"]
@@ -103,11 +103,11 @@ flowchart TD
   P2 -->|"yes"| P3{"Trace filter may<br/>contain any id?"}
   P3 -->|"no"| D2["Skip segment"]
   P3 -->|"yes"| KEEP
-  KEEP --> PQ["ParquetScan: row-group stats,<br/>page index, bloom filters,<br/>row-level filter pushdown"]
+  KEEP --> PQ["ParquetScan:<br/>row-group stats,<br/>page index, bloom<br/>filters,<br/>row-level filter<br/>pushdown"]
   MEM --> MS["MemoryScan"]
   PQ --> U["Union"]
   MS --> U
-  U --> RF["DataFusion re-applies all filters"]
+  U --> RF["DataFusion<br/>re-applies all<br/>filters"]
 ```
 
 ### Indexed access vs. scan

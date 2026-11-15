@@ -26,8 +26,8 @@ flowchart LR
   T --> F{"Binary fuse filter:<br/>may contain id?"}
   F -->|"no"| S["Skip segment"]
   F -->|"yes"| O["Open segment"]
-  O --> P["trace_id sort order +<br/>Parquet statistics and bloom filters"]
-  P --> R["Matching row groups/pages"]
+  O --> P["trace_id sort order<br/>+<br/>Parquet statistics<br/>and bloom filters"]
+  P --> R["Matching row<br/>groups/pages"]
 ```
 
 ## Alternatives considered

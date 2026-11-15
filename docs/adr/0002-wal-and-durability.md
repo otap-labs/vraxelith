@@ -1,6 +1,7 @@
 # ADR-0002: WAL format, group commit, and the acknowledgement contract
 
-* Status: Accepted (Phase 2); amended in milestone 3A (synced watermark, RISKS R-02)
+* Status: Accepted (Phase 2); amended in milestone 3A (synced watermark, RISKS R-02;
+  conservative recovery and WAL segment format version 2 after the second review)
 
 ## Decision
 
@@ -14,6 +15,9 @@
   * length,
   * sequence number,
   * kind.
+* Segment header: magic plus `FORMAT_VERSION` (now `2`; readers accept `1..=2`).
+  Version 2 means "written by a watermark-aware build"; the record framing is
+  unchanged.
 * Byte-level layout: `docs/design/storage-engine.md` Section 2, "WAL file format".
 
 ### Group commit and backpressure
@@ -40,13 +44,17 @@ The policy is explicit in configuration.
 * Recovery truncates an invalid suffix of the *last* segment only, and only **above**
   the synced watermark (torn writes of never-acknowledged records). See
   [Synced watermark](#synced-watermark).
+* Recovery is conservative: whenever it cannot prove that discarded data was never
+  acknowledged, it fails with corruption instead of truncating.
 * These are reported as corruption:
   * invalid data in earlier segments,
   * sequence gaps between segments,
   * a missing segment,
   * in the last segment, an invalid record or missing bytes **below** the watermark.
 * WAL payloads are replayed through the same deterministic converter.
-  `converter_version` in the payload guards against silent changes.
+  `converter_version` in the payload guards against silent changes:
+  * older version (e.g. 1 when `CONVERTER_VERSION` is 2) -> `IncompatibleSchema`;
+  * unknown (newer) version -> corruption.
 
 ```mermaid
 stateDiagram-v2
@@ -63,6 +71,11 @@ stateDiagram-v2
 * The converter is deterministic given `(request, ingest_ns)`.
 * The cost: re-running conversion on replay, and a dependency on converter determinism
   (RISKS R-03).
+* Policy: a converter change bumps `CONVERTER_VERSION` and does **not** keep old logic
+  for replay. Payloads of an older version are refused, because the new converter
+  could accept records the old one rejected (e.g. a no-recorded-value point) and so
+  change the acknowledged dataset. The old build must drain its WAL first (a clean
+  shutdown flushes).
 
 ## Synced watermark
 
@@ -78,8 +91,25 @@ known to be synced:
   torn write cannot damage both.
 * Slot fields: magic `VRXSYNC1`, counter, segment base, synced byte offset, last synced
   seq, CRC32C.
-* Updates alternate slots; the reader takes the valid slot with the highest counter. An
-  all-zero file means "never written".
+* Updates alternate slots; the reader takes the valid slot with the highest counter.
+
+Each slot is classified as:
+
+| Slot | Meaning |
+|---|---|
+| empty | All zero: never written |
+| valid | Magic and CRC32C check |
+| damaged | Neither valid nor all zero |
+
+`watermark::read` turns this into a `WatermarkState`:
+
+| State | When |
+|---|---|
+| `Missing` | No `SYNCED` file |
+| `NeverWritten` | File is all zero |
+| `Exact(w)` | Every written slot is valid |
+| `Uncertain(w)` | One slot valid, the other damaged |
+| (error) | No valid slot, and a written slot is damaged -> `WalError::Corruption` |
 
 Byte layout: `docs/design/storage-engine.md` Section 2.
 
@@ -104,6 +134,8 @@ sequenceDiagram
   covers it.
 * Crash between steps 2 and 4: the previous slot is in force. The newer records are
   synced but were never acknowledged, so treating them as a tail is safe.
+* A torn write in step 3 leaves that slot damaged (`Uncertain`). The tail after the
+  older slot is then the complete, synced batch of step 2, and it is kept.
 * A failure in step 3 or 4 poisons the WAL like a failed data `fsync`.
 * `Interval` and `Never` also advance the watermark on each sync (so damage below it is
   detected), but acknowledgements do not wait for it (RISKS R-32 unchanged).
@@ -117,13 +149,27 @@ sequenceDiagram
 
 ### Recovery rules
 
+`SYNCED` is read (never created) before the segments are scanned, so a lost file is
+detected rather than silently replaced.
+
 | On disk | Result |
 |---|---|
-| Invalid record, or file shorter than the watermark offset, **below** the watermark | `WalError::Corruption` (acknowledged records damaged / missing) |
-| Invalid suffix **above** the watermark | Torn tail, truncated |
+| `Exact`: invalid record, or file shorter than the watermark offset, **below** the watermark | `WalError::Corruption` (acknowledged records damaged / missing) |
+| `Exact`: invalid suffix **above** the watermark | Torn tail, truncated |
 | Watermark names a segment newer than the last one on disk | `WalError::Corruption` |
-| Both slots invalid (file not all zero) | `WalError::Corruption` |
-| No `SYNCED` file (WAL from an older build) | Old behaviour: truncate invalid tail, with a warning; file created on open |
+| Every written slot damaged (no valid slot) | `WalError::Corruption` |
+| `Uncertain`: log after the valid slot entirely valid | All records kept (`RecoveryReport.watermark_uncertain = true`) |
+| `Uncertain`: any invalid data after the valid slot | `WalError::Corruption` (1) |
+| `Missing` or `NeverWritten`, and a format-2 segment holds data | `WalError::Corruption` (2) |
+| `Missing` or `NeverWritten`, all segments format 1 (legacy WAL) | Truncate invalid tail of last segment, with a warning; `SYNCED` then created |
+
+1. An interrupted watermark update happens after the data `fdatasync` of its batch and
+   before any later write, so the tail after the older watermark is always a complete,
+   valid batch. Invalid data there means a committed watermark slot was damaged, and
+   recovery cannot prove the data was never acknowledged.
+2. A watermark-aware build wrote that segment, so the file was lost, not legitimately
+   absent: acknowledged records cannot be told apart from a torn tail. Deleting
+   `SYNCED` is therefore not a way to force truncation.
 
 Decision flow and crash cases: `docs/design/storage-engine.md` Sections 6 and 7.
 

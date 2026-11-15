@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-11-14._ Checkpoint for continuing work in a new session.
+_Last updated: 2026-11-15._ Checkpoint for continuing work in a new session.
 
 ## Where things stand
 
@@ -10,7 +10,7 @@ review):
 | Milestone | State | Notes |
 |---|---|---|
 | 0-2 Research, requirements, vertical slice | Complete | |
-| 3A Storage correctness | In progress | Done: crash safety, recovery, compaction, retention, WAL synced watermark (R-02, step 1). Partial: schema versions (version contract + reader rule; no migrations, step 4). Open: disk-full/EIO, fuzzing |
+| 3A Storage correctness | In progress | Done: crash safety, recovery, compaction, retention, WAL synced watermark with conservative recovery (R-02, step 1). Partial: schema versions (version contract + reader rule; no migrations, step 4). Open: disk-full/EIO, fuzzing |
 | 3B OTel correctness | In progress | Done: conformance fixtures, typed values, scope/resource/schema_url, series identity, no-recorded-value, HTTP error bodies (steps 5-9, 11). Open: metrics correctness semantics (step 10) |
 | 4 Resource safety and performance | Started | Time pruning, trace filters, Parquet pushdown, per-component limits; no global budget |
 | 5 Signal usability | Not started | SQL and trace-by-id only |
@@ -28,11 +28,11 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --all-features` | 77 tests pass (see below) |
+| `cargo test --workspace --all-features` | 82 tests pass |
 | `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
-The 77 tests include:
+The tests include:
 
 - property tests (including WAL truncation and bit flips against the synced
   watermark),
@@ -44,7 +44,7 @@ The 77 tests include:
 - a reference-model test across 6 crash/restart cycles,
 - a `kill -9` test of the real binary that passed 4 separate runs.
 
-## Bugs found and fixed by testing
+## Bugs found and fixed by testing and review
 
 1. **Relative `data_dir` broke queries on flushed segments** (object store
    needs absolute paths).
@@ -61,6 +61,33 @@ The 77 tests include:
    - Found because the new 3B columns pushed
      `concurrent_ingest_and_snapshots_are_consistent` over its memtable
      budget. Relates to R-28 (not resolved by this).
+4. **Watermark fallback could truncate acknowledged data** (R-02).
+   - If the newest `SYNCED` slot was invalid, recovery fell back to the
+     older slot and truncated an invalid tail. Reproduced: ack 2 records,
+     damage the newest slot and the 2nd record -> startup succeeded, 1
+     record kept, 30 bytes truncated.
+   - Fix: a damaged slot makes the watermark `Uncertain`; the other slot is
+     used only if the log after it is entirely valid, otherwise startup
+     fails with corruption. WAL segment format version 2 marks a
+     watermark-aware build: a missing or never-written `SYNCED` next to a
+     format-2 segment with data is corruption; only all-format-1 WALs fall
+     back to tail truncation.
+   - Regression tests: `damaged_newest_watermark_slot_and_damaged_tail_is_an_error`,
+     `damaged_watermark_slot_with_an_intact_log_keeps_every_record`,
+     `lost_watermark_file_in_a_current_wal_is_an_error`,
+     `legacy_wal_without_watermark_falls_back_to_tail_truncation`.
+   - Found by the second review.
+5. **Converter-v1 WAL replay could resurrect rejected records** (R-03).
+   - Replaying converter-v1 WAL requests with converter v2 could accept
+     records v1 rejected (e.g. a no-recorded-value point), changing the
+     acknowledged dataset.
+   - Fix: older converter versions are refused with `IncompatibleSchema`;
+     the in-place schema upgrade is persisted only after every WAL payload
+     decoded, so a failed open leaves `table_schema_version` unchanged.
+   - Regression tests: `wal_written_by_an_older_converter_is_refused_not_reinterpreted`,
+     `converter_versions_on_replay`,
+     `empty_data_directory_with_old_schema_version_is_upgraded`.
+   - Found by the second review.
 
 ## Most important next steps
 

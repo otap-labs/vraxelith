@@ -55,7 +55,7 @@ See literature review: Loom, SOSP 2025.
 ```mermaid
 flowchart LR
   rec["Record"] --> blk["In-memory block<br/>(arrival order)"]
-  rec --> sum["Per-chunk summary<br/>count/min/max/histogram bins"]
+  rec --> sum["Per-chunk summary<br/>count/min/max/histogram<br/>bins"]
   blk -->|"sequential flush"| log["Append-only log<br/>(uncompressed)"]
   log --> tidx["Coarse time index"]
 ```
@@ -88,7 +88,7 @@ P4/P5 and for trace-by-id over days.
 ```mermaid
 flowchart LR
   ing["Ingest"] --> mt["Memtable"]
-  mt -->|"flush: sort + encode"| seg["Immutable Parquet segments<br/>time partitioned, sorted per signal"]
+  mt -->|"flush: sort + encode"| seg["Immutable Parquet<br/>segments<br/>time partitioned,<br/>sorted per signal"]
   q["DataFusion<br/>(vectorized)"] --> mt
   q -->|"predicate/projection pushdown"| seg
 ```
@@ -118,10 +118,10 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  ing["Ingest"] --> hot["Hot tier<br/>append + selective indexes"]
-  ing --> met["Specialized metrics engine"]
-  hot -->|"tier migration"| hist["Historical segments<br/>(immutable, compressed)"]
-  hist -->|"tier migration"| cold["Object-storage cold tier"]
+  ing["Ingest"] --> hot["Hot tier<br/>append + selective<br/>indexes"]
+  ing --> met["Specialized metrics<br/>engine"]
+  hot -->|"tier migration"| hist["Historical segments<br/>(immutable,<br/>compressed)"]
+  hist -->|"tier migration"| cold["Object-storage cold<br/>tier"]
   plan["Unified planner"] --> hot
   plan --> met
   plan --> hist
@@ -151,11 +151,11 @@ Candidate B, but:
 ```mermaid
 flowchart LR
   req["OTLP request"] --> val["Validate"]
-  val --> wal["WAL append<br/>(one per request, group commit)"]
-  wal --> mt["Unsorted memtable<br/>(Arrow, arrival order)"]
-  mt -->|"seal / flush"| seal["Sort, partition, encode,<br/>compress, stats, filters"]
-  seal --> seg["Immutable Parquet segment"]
-  seg --> man["Manifest<br/>(min/max time, trace filter)"]
+  val --> wal["WAL append<br/>(one per request,<br/>group commit)"]
+  wal --> mt["Unsorted memtable<br/>(Arrow, arrival<br/>order)"]
+  mt -->|"seal / flush"| seal["Sort, partition,<br/>encode,<br/>compress, stats,<br/>filters"]
+  seal --> seg["Immutable Parquet<br/>segment"]
+  seg --> man["Manifest<br/>(min/max time, trace<br/>filter)"]
   seg -->|"size-tiered compaction"| seg
 ```
 

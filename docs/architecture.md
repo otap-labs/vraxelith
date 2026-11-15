@@ -72,27 +72,27 @@ Everything inside one process, and how data moves between the parts.
 
 ```mermaid
 flowchart TB
-    subgraph api["API layer (vraxelith-server)"]
+    subgraph api["API layer<br/>(vraxelith-server)"]
         grpc["OTLP gRPC<br/>(tonic)"]
         http["HTTP<br/>(axum)"]
-        auth["Auth + TLS<br/>API key -> tenant, roles"]
+        auth["Auth + TLS<br/>API key -> tenant,<br/>roles"]
     end
 
-    subgraph model["Model (vraxelith-model)"]
-        conv["OTLP -> Arrow<br/>validate, partial success"]
+    subgraph model["Model<br/>(vraxelith-model)"]
+        conv["OTLP -> Arrow<br/>validate, partial<br/>success"]
     end
 
-    subgraph storage["Storage engine (vraxelith-storage)"]
+    subgraph storage["Storage engine<br/>(vraxelith-storage)"]
         eng["Engine.ingest"]
         mem["Memtables<br/>per tenant + signal"]
-        flush["Flush<br/>sort, partition, encode"]
-        maint["Maintenance loop<br/>flush, compact, retention"]
+        flush["Flush<br/>sort, partition,<br/>encode"]
+        maint["Maintenance loop<br/>flush, compact,<br/>retention"]
     end
 
-    walc["WAL (vraxelith-wal)<br/>CRC32C, group commit, fsync"]
+    walc["WAL (vraxelith-wal)<br/>CRC32C, group<br/>commit, fsync"]
 
-    subgraph query["Query (vraxelith-query)"]
-        df["DataFusion<br/>TelemetryTable + pruning"]
+    subgraph query["Query<br/>(vraxelith-query)"]
+        df["DataFusion<br/>TelemetryTable +<br/>pruning"]
     end
 
     subgraph disk["data_dir"]
@@ -304,15 +304,15 @@ even when pruning is imperfect.
 ```mermaid
 flowchart TD
     root["data_dir/"] --> lock["LOCK<br/>exclusive flock"]
-    root --> man["MANIFEST<br/>checksummed JSON: live segments,<br/>flushed_seq per stream"]
+    root --> man["MANIFEST<br/>checksummed JSON:<br/>live segments,<br/>flushed_seq per<br/>stream"]
     root --> wal["wal/"]
     root --> seg["segments/"]
-    wal --> wf["00000000000000000001.wal<br/>named by first sequence number"]
-    wal --> sy["SYNCED<br/>synced watermark, 2 slots"]
+    wal --> wf["00000000000000000001.wal<br/>named by first<br/>sequence number"]
+    wal --> sy["SYNCED<br/>synced watermark, 2<br/>slots"]
     seg --> ten["tenant/"]
     ten --> sig["signal/"]
     sig --> pq["0000000000000017.parquet<br/>immutable segment"]
-    sig --> tf["0000000000000017.tfilter<br/>trace-id filter (spans, logs)"]
+    sig --> tf["0000000000000017.tfilter<br/>trace-id filter<br/>(spans, logs)"]
 ```
 
 | File | Format | Mutable? |
@@ -330,8 +330,10 @@ its table schema version (`vraxelith.schema_version` metadata; currently 2).
 
 The synced watermark records how far the active WAL segment is known to be
 fsynced. Recovery uses it to tell a torn tail (truncated) from damage to
-acknowledged records (reported). Details: `docs/design/storage-engine.md`
-and ADR-0002.
+acknowledged records (reported). Recovery is conservative: a damaged
+watermark slot (unless the log after the other slot is entirely valid), or a
+missing watermark next to a format-2 WAL segment with data, fails startup.
+Details: `docs/design/storage-engine.md` and ADR-0002.
 
 ### Segment life cycle
 
@@ -356,11 +358,11 @@ signals that a memtable should be flushed.
 flowchart TD
     wake["Wake: timer tick or<br/>flush_needed signal"] --> stop{"closing or<br/>fatal error?"}
     stop -->|"yes"| exit["exit loop"]
-    stop -->|"no"| fl["flush frozen / due memtables"]
+    stop -->|"no"| fl["flush frozen / due<br/>memtables"]
     fl -->|"error"| wake
-    fl --> cp["compact: merge groups of small<br/>segments in a time partition"]
+    fl --> cp["compact: merge<br/>groups of small<br/>segments in a time<br/>partition"]
     cp --> rt{"60 s since last<br/>retention?"}
-    rt -->|"yes"| ret["retention: publish manifest<br/>without expired segments"]
+    rt -->|"yes"| ret["retention: publish<br/>manifest<br/>without expired<br/>segments"]
     rt -->|"no"| wake
     ret --> wake
 ```
@@ -384,15 +386,15 @@ What happens at startup, including after a crash or `kill -9`.
 flowchart TD
     a["flock LOCK"] -->|"held by another process"| x1["fail"]
     a --> b["delete MANIFEST.tmp"]
-    b --> c["load MANIFEST (verify CRC32C)"]
+    b --> c["load MANIFEST<br/>(verify CRC32C)"]
     c -->|"segments with another<br/>schema version"| x3["refuse to start:<br/>IncompatibleSchema"]
-    c --> d["delete segment files not in MANIFEST"]
-    d --> e["scan WAL: CRC, lengths, sequence continuity,<br/>synced watermark"]
+    c --> d["delete segment files<br/>not in MANIFEST"]
+    d --> e["scan WAL: CRC,<br/>lengths, sequence<br/>continuity,<br/>synced watermark"]
     e -->|"torn tail of last file<br/>above the watermark"| t["truncate tail<br/>(never acknowledged)"]
     e -->|"damage below the watermark<br/>or corruption elsewhere"| x2["refuse to start"]
-    e --> r["replay records with<br/>seq > flushed_seq of their stream"]
+    e --> r["replay records with<br/>seq > flushed_seq of<br/>their stream"]
     t --> r
-    r --> s["fsync WAL, start serving"]
+    r --> s["fsync WAL, start<br/>serving"]
 ```
 
 The guarantee: every acknowledged record is present exactly once after
@@ -406,16 +408,16 @@ R-01).
 
 ```mermaid
 flowchart LR
-    req["Request<br/>Authorization: Bearer key<br/>x-tenant-id (optional)"] --> tls["TLS<br/>(if configured)"]
+    req["Request<br/>Authorization:<br/>Bearer key<br/>x-tenant-id<br/>(optional)"] --> tls["TLS<br/>(if configured)"]
     tls --> keys{"API keys<br/>configured?"}
-    keys -->|"no (dev mode)"| dev["tenant = x-tenant-id<br/>or default, all roles"]
+    keys -->|"no (dev mode)"| dev["tenant = x-tenant-id<br/>or default, all<br/>roles"]
     keys -->|"yes"| look["hash key, look up<br/>tenant + roles"]
     look -->|"missing or unknown key"| r401["HTTP 401 /<br/>UNAUTHENTICATED"]
     look -->|"x-tenant-id differs<br/>from key's tenant"| r403["HTTP 403 /<br/>PERMISSION_DENIED"]
     look -->|"role missing"| r403
-    look --> ok["principal: tenant + roles"]
+    look --> ok["principal: tenant +<br/>roles"]
     dev --> ok
-    ok --> route["Ingest / Query / Admin<br/>handler, scoped to tenant"]
+    ok --> route["Ingest / Query /<br/>Admin<br/>handler, scoped to<br/>tenant"]
 ```
 
 | Concept | Rule |
@@ -440,12 +442,12 @@ flowchart LR
         g["gRPC server task"]
         h["HTTP server task"]
         m["Maintenance task"]
-        q["DataFusion query tasks"]
+        q["DataFusion query<br/>tasks"]
     end
     subgraph blocking["Tokio blocking pool"]
-        io["Flush / compaction /<br/>retention / backup I/O"]
+        io["Flush / compaction /<br/>retention / backup<br/>I/O"]
     end
-    wt["WAL writer<br/>(dedicated OS thread)"]
+    wt["WAL writer<br/>(dedicated OS<br/>thread)"]
     g --> wt
     h --> wt
     m --> io
@@ -519,7 +521,7 @@ flowchart LR
     req --> a["A: Loom-style<br/>append-only<br/>2.80"]
     req --> b["B: Columnar<br/>segments<br/>4.05"]
     req --> c["C: Hybrid<br/>engine<br/>3.80"]
-    req --> d["D: Columnar segments +<br/>Loom-style write path<br/>4.30 (selected)"]
+    req --> d["D: Columnar segments<br/>+<br/>Loom-style write<br/>path<br/>4.30 (selected)"]
 ```
 
 D keeps ingest cheap (no per-record indexing) and pays for sorting, encoding
@@ -544,13 +546,13 @@ flowchart LR
     mem["Memtables"] --> fl["Flush"]
     fl --> seg["Segments"]
     fl --> man["MANIFEST<br/>atomic publish"]
-    man --> trunc["WAL truncation<br/>per-stream flushed_seq"]
+    man --> trunc["WAL truncation<br/>per-stream<br/>flushed_seq"]
     seg --> comp["Compaction"]
     seg --> ret["Retention"]
     comp --> man
     ret --> man
-    rec["Recovery on startup:<br/>orphan cleanup + WAL replay"] -.-> man
-    lock["LOCK file:<br/>one process per data_dir"] -.-> rec
+    rec["Recovery on startup:<br/>orphan cleanup + WAL<br/>replay"] -.-> man
+    lock["LOCK file:<br/>one process per<br/>data_dir"] -.-> rec
 ```
 
 Verified by crash-injection tests at 8 points and repeated `kill -9` under
@@ -561,11 +563,11 @@ load (`docs/design/storage-engine.md` Section 7).
 ```mermaid
 flowchart LR
     fl["Flush"] --> stats["Parquet stats +<br/>page index"]
-    fl --> bloom["Parquet bloom filters<br/>trace_id, span_id"]
-    fl --> fuse["Per-segment binary fuse<br/>trace filter (sidecar)"]
-    q["Query"] --> tp["Time pruning<br/>(segment min/max time)"]
+    fl --> bloom["Parquet bloom<br/>filters<br/>trace_id, span_id"]
+    fl --> fuse["Per-segment binary<br/>fuse<br/>trace filter<br/>(sidecar)"]
+    q["Query"] --> tp["Time pruning<br/>(segment min/max<br/>time)"]
     q --> fp["Trace-id pruning<br/>(fuse filter probe)"]
-    q --> pd["Parquet pushdown<br/>(stats, page index, bloom)"]
+    q --> pd["Parquet pushdown<br/>(stats, page index,<br/>bloom)"]
     stats -.-> pd
     bloom -.-> pd
     fuse -.-> fp
@@ -579,8 +581,8 @@ range; a global trace-id index is the planned fallback.
 ```mermaid
 flowchart LR
     l["OTLP LogRecord"] --> logs[("logs<br/>1 row per log record")]
-    s["OTLP Span"] --> spans[("spans<br/>1 row per span,<br/>events + links nested")]
-    m["OTLP metric data point<br/>gauge, sum, histogram,<br/>exp. histogram, summary"] --> metrics[("metrics<br/>1 row per data point,<br/>series_id")]
+    s["OTLP Span"] --> spans[("spans<br/>1 row per span,<br/>events + links<br/>nested")]
+    m["OTLP metric data<br/>point<br/>gauge, sum,<br/>histogram,<br/>exp. histogram,<br/>summary"] --> metrics[("metrics<br/>1 row per data<br/>point,<br/>series_id")]
 ```
 
 Column-level detail: `docs/design/data-model.md`. Exactly which OTLP fields
@@ -615,7 +617,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    gen["Synthetic generator<br/>(vraxelith-model synth)"] --> h["vraxelith-bench<br/>harness"]
+    gen["Synthetic generator<br/>(vraxelith-model<br/>synth)"] --> h["vraxelith-bench<br/>harness"]
     h -->|"Engine::ingest<br/>(in-process)"| e["Storage engine"]
     h -->|"QueryEngine::sql"| q["Query engine"]
     h --> out["bench-results/<br/>JSON + logs"]

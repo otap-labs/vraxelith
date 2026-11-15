@@ -110,6 +110,11 @@ format-version contract before 3B changes the stored schema.
      the WAL. Acceptance test
      `corrupt_last_acknowledged_record_in_active_segment_is_an_error` passes.
      Details: ADR-0002, `docs/design/storage-engine.md`.
+   - Done (second review): recovery is conservative. A damaged slot is used
+     only if the log after the other slot is entirely valid; a missing or
+     never-written `SYNCED` next to a format-2 WAL segment with data is
+     corruption; only all-format-1 (legacy) WALs fall back to tail
+     truncation. WAL segment `FORMAT_VERSION` is now 2.
    - Persist how far the WAL is known to be synced, so corruption inside
      synced data is reported, not truncated.
    - Specify crash ordering between WAL data and the synced watermark,
@@ -151,14 +156,17 @@ open under the versioning rules.
 
 **Scope:** stop irreversible information loss before more data is written.
 Once the WAL is reclaimed, a later schema upgrade cannot reconstruct
-discarded information. Converter changes bump `converter_version` (R-03).
+discarded information. Converter changes bump `converter_version` (R-03);
+WAL payloads of an older converter version are refused on replay, so the old
+build must drain its WAL first (clean shutdown flushes).
 
 5. **OTLP preservation matrix and conformance fixtures.** **Done.**
    - Done: matrix updated to schema version 2;
      `crates/vraxelith-storage/tests/fidelity.rs` checks rows column for
      column after memtable, flush, compaction, WAL replay and reopen.
-     Metric fixtures through storage use gauge points (other point types
-     are covered at conversion).
+     Storage fixtures cover logs, spans (events and links) and all metric
+     point types (gauge, sum, histogram, exponential histogram, summary)
+     with exemplars and no-recorded-value markers. Coverage is complete.
    - Keep [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md)
      (preserved / transformed / rejected / omitted, per field) current.
    - Version-pinned OTLP fixtures for every signal and point type, checked

@@ -9,8 +9,6 @@ isolation guarantees, but several release gates are open:
 - fuzzing,
 - schema migrations with upgrade/rollback tests (the version contract and
   reader rule exist),
-- OTLP conformance fixtures for histogram, exponential histogram and
-  summary points through storage (logs, spans and gauge points are done),
 - bounded RSS under mixed load, and per-tenant limits,
 - soak testing,
 - power-loss validation on real hardware.
@@ -75,10 +73,11 @@ Benchmarks are split in two columns:
    `series_id_covers_every_identifying_property`,
    `no_recorded_value_points_are_stored_not_rejected`.
 2. `typed_and_complete_rows_survive_flush_compaction_and_recovery`
-   (`vraxelith-storage/tests/fidelity.rs`): logs, spans and gauge points
-   (incl. staleness markers) read back identical from memtable, after
-   flush, compaction, WAL replay and reopen. Histogram, exponential
-   histogram and summary points are not yet in the storage fixtures.
+   (`vraxelith-storage/tests/fidelity.rs`): logs, spans (events and links),
+   and all five metric point types - gauge, sum, histogram, exponential
+   histogram and summary - with exemplars and no-recorded-value (staleness)
+   markers read back identical from memtable, after flush, compaction, WAL
+   replay and reopen.
 
 ### Durability and recovery
 
@@ -87,6 +86,8 @@ Benchmarks are split in two columns:
 | Durable ack (fsync + group commit) | Yes | Yes (process crash) | Yes (latency) | No | See note 1 |
 | Torn-write detection and truncation | Yes | Yes (property tests) | - | - | See note 2 |
 | Corruption in synced WAL region reported | Yes (synced watermark) | Yes (property + acceptance tests) | No (note 3) | - | See note 3 |
+| Damaged or lost watermark refused, not truncated | Yes | Yes | - | - | See note 4 |
+| Older-converter WAL refused on replay | Yes (`IncompatibleSchema`) | Yes | - | - | See note 5 |
 | fsync failure handling (poison, read-only) | Yes | Yes (fault injection) | - | - | `failpoints.rs`, `crash.rs` |
 | Crash during flush / compaction / manifest publication | Yes | Yes (8 injection points) | - | - | `vraxelith-storage/tests/crash.rs` |
 | SIGKILL under concurrent load | Yes | Yes (5 kills/run, repeated 4 runs) | - | - | `vraxelith-server/tests/kill9.rs` |
@@ -101,9 +102,17 @@ Benchmarks are split in two columns:
 3. R-02 resolved: `corrupt_last_acknowledged_record_in_active_segment_is_an_error`,
    `bit_flip_in_acknowledged_records_is_reported`,
    `watermark_pointing_at_a_missing_segment_is_an_error`,
-   `wal_without_watermark_file_falls_back_to_tail_truncation`, failpoint
-   `wal-watermark-sync`. Cost: see BENCHMARKS.md, "Milestone 3B + WAL
-   watermark" (not yet attributed; RISKS R-33).
+   `legacy_wal_without_watermark_falls_back_to_tail_truncation` (format-1
+   WAL only), failpoint `wal-watermark-sync`. Cost: see BENCHMARKS.md,
+   "Milestone 3B + WAL watermark" (not yet attributed; RISKS R-33).
+4. Second review (R-02): `damaged_newest_watermark_slot_and_damaged_tail_is_an_error`,
+   `damaged_watermark_slot_with_an_intact_log_keeps_every_record`,
+   `lost_watermark_file_in_a_current_wal_is_an_error`; unit tests
+   `states_missing_never_written_and_exact`, `slots_alternate_and_newest_wins`,
+   `damaged_slot_makes_the_watermark_uncertain`.
+5. Second review (R-03): `wal_written_by_an_older_converter_is_refused_not_reinterpreted`,
+   `converter_versions_on_replay`,
+   `empty_data_directory_with_old_schema_version_is_upgraded`.
 
 ### Storage and resources
 

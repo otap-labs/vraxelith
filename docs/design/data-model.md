@@ -441,8 +441,11 @@ Where it is recorded:
 
 Reader rule: a build opens a data directory only if its `table_schema_version` equals
 `SCHEMA_VERSION`. A directory without segments is upgraded in place (its WAL holds raw
-OTLP, reconverted on replay). Otherwise open fails with `IncompatibleSchema`; no
-migrations exist yet (RISKS R-30). Operator view: [operations.md](../operations.md#upgrades).
+OTLP, converted on replay). The upgrade is persisted only after every WAL payload
+decoded with the current converter version; payloads of an older converter version
+fail with `IncompatibleSchema` (RISKS R-03). Otherwise open fails with
+`IncompatibleSchema`; no migrations exist yet (RISKS R-30).
+Operator view: [operations.md](../operations.md#upgrades).
 
 ## Semantics not (yet) applied
 

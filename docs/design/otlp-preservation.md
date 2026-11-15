@@ -82,7 +82,7 @@ flowchart LR
     conv -->|"Omitted or<br/>Transformed fields"| lost["Not in Arrow rows"]
     conv --> rows["Arrow rows<br/>(memtable)"]
     rows -->|"flush"| seg["Parquet segments"]
-    wal -->|"reclaimed after flush"| gone["Original request gone"]
+    wal -->|"reclaimed after flush"| gone["Original request<br/>gone"]
 ```
 
 The WAL keeps the original request until its rows are flushed; replay re-runs
@@ -394,7 +394,10 @@ per signal carrying
 * all resource and scope fields,
 * kvlist log bodies with duplicate keys,
 * metric metadata,
-* staleness markers (no-recorded-value gauge points).
+* spans with events and links,
+* all five metric point types (gauge, sum, histogram, exponential histogram,
+  summary) with exemplars,
+* staleness markers (no-recorded-value points).
 
 Rows must read back column-for-column identical to the converter output:
 
@@ -403,5 +406,5 @@ Rows must read back column-for-column identical to the converter output:
 3. after compaction (3 segments -> 1),
 4. after WAL replay (crash without shutdown) and reopen.
 
-Metric fixtures through storage use gauge points; the other point types are
-checked at conversion (`crates/vraxelith-model/tests/convert.rs`).
+Storage fixtures cover every metric point type; conversion is also checked
+in `crates/vraxelith-model/tests/convert.rs`.

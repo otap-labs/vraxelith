@@ -22,7 +22,7 @@ No per-record index maintenance on the ingest path.
 ```mermaid
 flowchart LR
   W[("WAL")] --> M["Unsorted per-stream<br/>Arrow memtables"]
-  M -->|"flush: sort, partition"| S[("Immutable Parquet segments<br/>time-partitioned")]
+  M -->|"flush: sort, partition"| S[("Immutable Parquet<br/>segments<br/>time-partitioned")]
   S -->|"atomic publish"| MF[("Manifest")]
   S -->|"size-tiered, within partition"| C["Compaction"]
   S -->|"drop whole segments"| R["Retention"]

@@ -80,16 +80,16 @@ instead:
 
 ```mermaid
 flowchart LR
-    otlp["OTLP gRPC / HTTP"] --> auth["Auth<br/>(API key -> tenant, role)"]
+    otlp["OTLP gRPC / HTTP"] --> auth["Auth<br/>API key to<br/>tenant and role"]
     sql["SQL API"] --> auth
-    auth -->|"ingest"| wal["WAL<br/>(checksums, group commit, fsync)"]
+    auth -->|"ingest"| wal["WAL<br/>checksums, fsync,<br/>group commit"]
     wal --> mem["Memtables"]
     mem -->|"flush"| seg["Parquet segments"]
     seg -->|"listed in"| man["Manifest"]
     auth -->|"query"| df["DataFusion"]
     df -->|"reads snapshot"| mem
     df -->|"reads snapshot"| seg
-    bg["Background tasks:<br/>compaction, retention"] --> seg
+    bg["Background tasks<br/>compaction and<br/>retention"] --> seg
     bg --> man
 ```
 

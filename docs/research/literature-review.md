@@ -57,7 +57,7 @@ Status: Phase 0 (research). Compiled 2026-11-13/14. The bibliography is in
 flowchart LR
   otlp["OTLP ingest"] --> wal["WAL"]
   wal --> hot["Hot tier<br/>mutable, in memory"]
-  hot --> seg["Immutable compressed<br/>segments on local disk"]
+  hot --> seg["Immutable compressed<br/>segments on local<br/>disk"]
   seg --> cold["Object-storage<br/>cold tier"]
 ```
 
@@ -132,15 +132,15 @@ The diagram mirrors the section structure of this review.
 
 ```mermaid
 flowchart LR
-  root["Papers reviewed"] --> prim["Section 2: primary papers<br/>P1-P6"]
-  root --> lsm["3.1 LSM tuning, KV separation<br/>P7-P9"]
+  root["Papers reviewed"] --> prim["Section 2: primary<br/>papers<br/>P1-P6"]
+  root --> lsm["3.1 LSM tuning, KV<br/>separation<br/>P7-P9"]
   root --> idx["3.2 Indexing<br/>P10-P14, P19, P20"]
   root --> filt["3.3 Filters<br/>P15-P18"]
   root --> comp["3.4 Compression<br/>P21-P25"]
-  root --> logs["3.5 Log compression and search<br/>P26-P30"]
-  root --> serv["3.6 Analytical serving<br/>P31-P37"]
+  root --> logs["3.5 Log compression<br/>and search<br/>P26-P30"]
+  root --> serv["3.6 Analytical<br/>serving<br/>P31-P37"]
   root --> obj["3.7 Object storage<br/>P38"]
-  root --> obs["3.8 Observability research<br/>P39-P47"]
+  root --> obs["3.8 Observability<br/>research<br/>P39-P47"]
 ```
 
 ---
@@ -222,7 +222,7 @@ persistent storage:
 
 ```mermaid
 flowchart LR
-  src["Sources<br/>perf, eBPF, app events, HW counters"] --> w["Single writer"]
+  src["Sources<br/>perf, eBPF, app<br/>events, HW counters"] --> w["Single writer"]
   w -->|"append record"| rl["Record log<br/>64 KiB chunks"]
   w -->|"update counters"| acs["Active chunk summary"]
   acs -->|"chunk finalized"| ci["Chunk index"]
@@ -343,7 +343,7 @@ flowchart LR
   q["indexed_scan"] --> ti["Timestamp index<br/>t_range"]
   ti --> cs["Chunk summaries<br/>v_range vs bins"]
   cs --> mc["Matching chunks only"]
-  q --> ac["Active, unindexed chunk<br/>always scanned"]
+  q --> ac["Active, unindexed<br/>chunk<br/>always scanned"]
 ```
 
 Operators compose. For example: find p99.99, then range-scan above it, then raw-scan other
@@ -623,7 +623,7 @@ How the FHI prunes a regex query (fanout reductions are from the results below):
 ```mermaid
 flowchart TD
   re["Regex predicate"] -->|"RE2"| tri["Trigram set algebra"]
-  tri --> root["Root: global query plane"]
+  tri --> root["Root: global query<br/>plane"]
   root -->|"FHI cuts fanout ~80%"| zone["Candidate zones"]
   zone -->|"FHI cuts fanout ~99.5%"| leaf["Candidate leaves<br/>in-memory data"]
 ```
@@ -713,9 +713,9 @@ keeping 26 hours in memory was impractical.
 flowchart TD
   v["Next value"] --> x{"XOR with previous<br/>is 0?"}
   x -->|"yes"| z["Write 0<br/>1 bit"]
-  x -->|"no"| win{"Meaningful bits fit the<br/>previous zero window?"}
+  x -->|"no"| win{"Meaningful bits fit<br/>the<br/>previous zero<br/>window?"}
   win -->|"yes"| c0["Write 1, control 0,<br/>meaningful bits"]
-  win -->|"no"| c1["Write 1, control 1,<br/>5-bit leading zeros, 6-bit length,<br/>meaningful bits"]
+  win -->|"no"| c1["Write 1, control 1,<br/>5-bit leading zeros,<br/>6-bit length,<br/>meaningful bits"]
 ```
 
 **Reported results (author-reported).**
@@ -739,8 +739,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-  pts["Incoming points"] --> slog["Per-shard append-only log<br/>64 kB buffer, not a WAL"]
-  slog -->|"every 2 hours"| blk["Block file<br/>64 kB slabs +<br/>series ID to block pointer table"]
+  pts["Incoming points"] --> slog["Per-shard<br/>append-only log<br/>64 kB buffer, not a<br/>WAL"]
+  slog -->|"every 2 hours"| blk["Block file<br/>64 kB slabs +<br/>series ID to block<br/>pointer table"]
   blk --> ck["Checkpoint file<br/>marks block complete"]
   ck --> del["Delete the<br/>corresponding logs"]
 ```
@@ -827,8 +827,8 @@ segments:
 
 ```mermaid
 flowchart LR
-  q["Attribute lookup"] --> dir["In-memory global directory<br/>filters, ranges or trigram FHI"]
-  dir -->|"candidate segments"| sidx["Per-segment secondary index<br/>dictionary or Roaring postings"]
+  q["Attribute lookup"] --> dir["In-memory global<br/>directory<br/>filters, ranges or<br/>trigram FHI"]
+  dir -->|"candidate segments"| sidx["Per-segment<br/>secondary index<br/>dictionary or<br/>Roaring postings"]
   sidx --> rg["Row groups or pages"]
 ```
 
@@ -1116,7 +1116,7 @@ bytes dominate. This needs validation with Phase 1 benchmarks on OTLP data.
   flowchart LR
     msg["Log message"] --> lt["Log type<br/>template"]
     msg --> dv["Dictionary variables"]
-    msg --> nv["Non-dictionary variables<br/>64-bit values"]
+    msg --> nv["Non-dictionary<br/>variables<br/>64-bit values"]
     dv --> dict["Two-level dictionary"]
     lt --> cols["Columns per file"]
     dv --> cols
@@ -1206,7 +1206,7 @@ bytes dominate. This needs validation with Phase 1 benchmarks on OTLP data.
   ```mermaid
   flowchart LR
     ing["Ingestion server"] -->|"append"| wal["WAL on Colossus"]
-    ing -->|"in parallel"| buf["Data server memory buffers<br/>queryable, dirty reads"]
+    ing -->|"in parallel"| buf["Data server memory<br/>buffers<br/>queryable, dirty<br/>reads"]
     wal -->|"background compaction"| files["Columnar files<br/>Artus format"]
     files -.->|"replaces"| buf
   ```
@@ -1326,11 +1326,11 @@ How the techniques reviewed above map onto our target architecture (details in 4
 
 ```mermaid
 flowchart LR
-  otlp["OTLP ingest<br/>sharded single writers<br/>P1, P3"] --> wal["WAL<br/>fsync policy knob<br/>P1, P3, P4, P31"]
-  otlp --> hot["Hot tier<br/>chunks + summaries<br/>Gorilla codec, P1, P4"]
-  hot -->|"seal"| warm["Warm: sealed segments<br/>per-segment indexes, ALP, FSST<br/>P5, P23-P26"]
+  otlp["OTLP ingest<br/>sharded single<br/>writers<br/>P1, P3"] --> wal["WAL<br/>fsync policy knob<br/>P1, P3, P4, P31"]
+  otlp --> hot["Hot tier<br/>chunks + summaries<br/>Gorilla codec, P1,<br/>P4"]
+  hot -->|"seal"| warm["Warm: sealed<br/>segments<br/>per-segment indexes,<br/>ALP, FSST<br/>P5, P23-P26"]
   warm -->|"tiered compaction"| warm
-  warm -->|"upload"| cold["Cold: object storage<br/>8-16 MiB scans, hedging<br/>P2, P38"]
+  warm -->|"upload"| cold["Cold: object storage<br/>8-16 MiB scans,<br/>hedging<br/>P2, P38"]
   q["Queries"] -.->|"progressive narrowing"| hot
   q -.-> warm
   q -.-> cold
@@ -1372,10 +1372,10 @@ The resulting ingest path (items 1, 2 and 5):
 ```mermaid
 flowchart LR
   dec["Decode OTLP"] --> wal["Append to WAL"]
-  dec --> chunk["Append to active chunk"]
+  dec --> chunk["Append to active<br/>chunk"]
   chunk --> sum["Update chunk<br/>summary counters"]
-  sum -->|"chunk full"| seal["Seal chunk,<br/>publish summary atomically"]
-  seal --> segm["Compacted segment<br/>later replaces WAL + buffer"]
+  sum -->|"chunk full"| seal["Seal chunk,<br/>publish summary<br/>atomically"]
+  seal --> segm["Compacted segment<br/>later replaces WAL +<br/>buffer"]
 ```
 
 ### 4.2 Indexing

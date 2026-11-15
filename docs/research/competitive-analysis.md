@@ -96,14 +96,14 @@ Notes:
 flowchart LR
     perm["Permissive<br/>(Apache-2.0 / MIT)"]
     agpl["AGPL-3.0"]
-    mixed["Mixed / source-available"]
+    mixed["Mixed /<br/>source-available"]
     prop["Proprietary SaaS"]
     nolic["No license file"]
-    permList["ClickHouse, ClickStack UI, Prometheus,<br/>VictoriaMetrics / Logs / Traces, GreptimeDB,<br/>Quickwit, InfluxDB 3 Core, OpenSearch,<br/>Pinot, Druid"]
-    agplList["Loki, Tempo, Mimir,<br/>OpenObserve, Parseable, Uptrace"]
-    mixedList["Elasticsearch (AGPL / SSPL / ELv2),<br/>SigNoz (MIT + proprietary ee/)"]
+    permList["ClickHouse,<br/>ClickStack UI,<br/>Prometheus,<br/>VictoriaMetrics /<br/>Logs / Traces,<br/>GreptimeDB,<br/>Quickwit, InfluxDB 3<br/>Core, OpenSearch,<br/>Pinot, Druid"]
+    agplList["Loki, Tempo, Mimir,<br/>OpenObserve,<br/>Parseable, Uptrace"]
+    mixedList["Elasticsearch (AGPL<br/>/ SSPL / ELv2),<br/>SigNoz (MIT +<br/>proprietary ee/)"]
     propList["Axiom, Honeycomb"]
-    loomNode["Loom (research prototype)"]
+    loomNode["Loom (research<br/>prototype)"]
     perm --> permList
     agpl --> agplList
     mixed --> mixedList
@@ -121,7 +121,7 @@ flowchart LR
     clickstack["ClickStack"]
     signoz["SigNoz"]
     uptrace["Uptrace"]
-    vl["VictoriaLogs logstorage"]
+    vl["VictoriaLogs<br/>logstorage"]
     vt["VictoriaTraces"]
     cortex["Cortex"]
     mimir["Mimir"]
@@ -130,7 +130,7 @@ flowchart LR
     tantivy["tantivy"]
     qw["Quickwit"]
     o2["OpenObserve"]
-    df["DataFusion + Arrow + Parquet"]
+    df["DataFusion + Arrow +<br/>Parquet"]
     greptime["GreptimeDB"]
     influx["InfluxDB 3"]
     parseable["Parseable"]
@@ -196,7 +196,7 @@ Each entry follows the same template:
 
 ```mermaid
 flowchart LR
-    otel["OpenTelemetry Collector<br/>(ingestion)"] --> ch["ClickHouse<br/>(storage / query)"]
+    otel["OpenTelemetry<br/>Collector<br/>(ingestion)"] --> ch["ClickHouse<br/>(storage / query)"]
     ui["HyperDX UI"] -->|"queries"| ch
     ui -->|"app state"| mongo["MongoDB<br/>(dashboards, alerts)"]
 ```
@@ -489,9 +489,9 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    src["Kafka / Pulsar / Kinesis<br/>(exactly-once)"] --> idx["Indexers"]
-    idx -->|"upload splits"| obj["Object storage<br/>(tantivy index + hotcache)"]
-    idx -->|"metadata"| meta["Metastore<br/>(PostgreSQL or file on object storage)"]
+    src["Kafka / Pulsar /<br/>Kinesis<br/>(exactly-once)"] --> idx["Indexers"]
+    idx -->|"upload splits"| obj["Object storage<br/>(tantivy index +<br/>hotcache)"]
+    idx -->|"metadata"| meta["Metastore<br/>(PostgreSQL or file<br/>on object storage)"]
     search["Stateless searchers"] -->|"prune by time range,<br/>read via hotcache"| obj
 ```
 
@@ -1058,12 +1058,12 @@ map of the options, not a recommendation.
 flowchart TD
     goal{"Primary goal?"}
     perm["Apache-2.0 or MIT"]
-    agpl["AGPL-3.0 + commercial license"]
-    sa["Source-available:<br/>ELv2 / SSPL / BSL / FSL"]
-    oc["Monetize via support, add-ons,<br/>or paid enterprise build (open-core)"]
-    cla["Requires CLA or copyright assignment<br/>(many enterprises ban AGPL)"]
-    conv{"Eventual open source?"}
-    delayed["BSL 1.1 (Change License by 4th anniversary)<br/>or FSL 1.1 (2 years)"]
+    agpl["AGPL-3.0 +<br/>commercial license"]
+    sa["Source-available:<br/>ELv2 / SSPL / BSL /<br/>FSL"]
+    oc["Monetize via<br/>support, add-ons,<br/>or paid enterprise<br/>build (open-core)"]
+    cla["Requires CLA or<br/>copyright assignment<br/>(many enterprises<br/>ban AGPL)"]
+    conv{"Eventual open<br/>source?"}
+    delayed["BSL 1.1 (Change<br/>License by 4th<br/>anniversary)<br/>or FSL 1.1 (2 years)"]
     noconv["ELv2 or SSPL 1.0"]
     goal -->|"lowest friction, OEM adoption"| perm
     goal -->|"dual-licensing revenue"| agpl
@@ -1268,30 +1268,30 @@ side):
 
 ```mermaid
 flowchart TD
-    req["Export request<br/>(gRPC :4317 or HTTP :4318)"] --> dec["Decompress<br/>(none or gzip)"]
+    req["Export request<br/>(gRPC :4317 or HTTP<br/>:4318)"] --> dec["Decompress<br/>(none or gzip)"]
     dec --> size{"Over size limit<br/>after decompression?"}
-    size -->|"yes"| tooBig["gRPC: RESOURCE_EXHAUSTED, no RetryInfo<br/>HTTP: 413"]
+    size -->|"yes"| tooBig["gRPC:<br/>RESOURCE_EXHAUSTED,<br/>no RetryInfo<br/>HTTP: 413"]
     size -->|"no"| parse{"Decodable?"}
-    parse -->|"no"| bad["gRPC: INVALID_ARGUMENT<br/>HTTP: 400 + BadRequest"]
+    parse -->|"no"| bad["gRPC:<br/>INVALID_ARGUMENT<br/>HTTP: 400 +<br/>BadRequest"]
     parse -->|"yes"| empty{"Empty request?"}
     empty -->|"yes"| ok0["Success"]
     empty -->|"no"| transient{"Transient failure<br/>or backpressure?"}
-    transient -->|"yes"| retry["gRPC: UNAVAILABLE + RetryInfo<br/>HTTP: 429 or 503 + Retry-After"]
+    transient -->|"yes"| retry["gRPC: UNAVAILABLE +<br/>RetryInfo<br/>HTTP: 429 or 503 +<br/>Retry-After"]
     transient -->|"no"| items{"Items permanently<br/>rejected?"}
-    items -->|"none"| full["Full success<br/>partial_success unset, HTTP 200"]
-    items -->|"some"| partial["Partial success<br/>rejected count + error_message, HTTP 200"]
+    items -->|"none"| full["Full success<br/>partial_success<br/>unset, HTTP 200"]
+    items -->|"some"| partial["Partial success<br/>rejected count +<br/>error_message, HTTP<br/>200"]
 ```
 
 Partial-success responses must also fit the response size limit (A9):
 
 ```mermaid
 flowchart TD
-    resp["Partial-success response"] --> fits{"Within 4 MiB<br/>(RECOMMENDED limit)?"}
+    resp["Partial-success<br/>response"] --> fits{"Within 4 MiB<br/>(RECOMMENDED limit)?"}
     fits -->|"yes"| send["Send response"]
-    fits -->|"no"| trim["SHOULD trim diagnostics"]
+    fits -->|"no"| trim["SHOULD trim<br/>diagnostics"]
     trim --> fits2{"Fits now?"}
     fits2 -->|"yes"| send
-    fits2 -->|"no"| fail["gRPC: RESOURCE_EXHAUSTED (non-retryable)<br/>HTTP: 500<br/>data acceptance unspecified"]
+    fits2 -->|"no"| fail["gRPC:<br/>RESOURCE_EXHAUSTED<br/>(non-retryable)<br/>HTTP: 500<br/>data acceptance<br/>unspecified"]
 ```
 
 ### A. Common to both transports

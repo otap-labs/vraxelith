@@ -198,13 +198,13 @@ useful for two things:
 
 ```mermaid
 flowchart LR
-  otlp["OTLP records (row-shaped)"] --> mem["Per-shard memtable<br/>Arrow RecordBatches"]
+  otlp["OTLP records<br/>(row-shaped)"] --> mem["Per-shard memtable<br/>Arrow RecordBatches"]
   wal["WAL"] -.->|"backs"| mem
-  mem -->|"seal"| seg["Immutable columnar segment"]
+  mem -->|"seal"| seg["Immutable columnar<br/>segment"]
   seg --> rg["Row groups"] --> cc["Column chunks"] --> pg["Pages"]
   seg --> hot["Hot attribute keys<br/>as columns"]
   seg --> tail["Long-tail map column<br/>(shredded-variant-like)"]
-  seg --> doc["Optional doc store block"]
+  seg --> doc["Optional doc store<br/>block"]
 ```
 
 - Buffer ingest as Arrow `RecordBatch`es, row-group sized, in a per-shard memtable backed by
@@ -268,14 +268,14 @@ The structural difference, as described above:
 
 ```mermaid
 flowchart TD
-  subgraph leveled["Leveling: one sorted run per level"]
+  subgraph leveled["Leveling: one sorted<br/>run per level"]
     lm["memtable"] --> l0["L0"] --> l1["L1"] --> l2["L2 = L1 x T"] --> l3["L3 = L2 x T"]
   end
-  subgraph tiered["Tiering: up to T runs per level"]
+  subgraph tiered["Tiering: up to T<br/>runs per level"]
     tm["memtable"] --> r1["runs R1 ... R(n-1)"]
     r1 -->|"merge when size_amp too high"| rn["largest run Rn"]
   end
-  subgraph fifo["FIFO: all files in L0"]
+  subgraph fifo["FIFO: all files in<br/>L0"]
     fm["memtable"] --> f0["L0 files"] -->|"oldest file deleted"| gone["dropped"]
   end
 ```
@@ -417,12 +417,12 @@ in one memtable "comingles" windows [E51]. Mitigations:
 ```mermaid
 flowchart LR
   rec["Incoming record"] --> route{"Event time within<br/>grace bound?"}
-  route -->|"yes"| win["Per-window memtable<br/>(tenant, signal, time_window)"]
-  route -->|"no"| late["Separate late partition"]
-  win -->|"seal"| small["Small sealed segments"]
+  route -->|"yes"| win["Per-window memtable<br/>(tenant, signal,<br/>time_window)"]
+  route -->|"no"| late["Separate late<br/>partition"]
+  win -->|"seal"| small["Small sealed<br/>segments"]
   small -->|"merge, F ~ 8-10,<br/>active and grace window only"| merged["Merged segments"]
-  merged -->|"window closes"| frozen["Frozen, no more merges"]
-  frozen -->|"retention"| drop["Whole partition dropped<br/>(metadata operation)"]
+  merged -->|"window closes"| frozen["Frozen, no more<br/>merges"]
+  frozen -->|"retention"| drop["Whole partition<br/>dropped<br/>(metadata operation)"]
 ```
 
 **Backpressure.** Copy RocksDB's backpressure concepts [E47] with tenant-scoped triggers, so
@@ -553,11 +553,11 @@ Notes:
 ```mermaid
 flowchart TD
   q{"Column class?"} -->|"sort key"| sparse["Sparse primary index<br/>sort order + min/max"]
-  q -->|"low/medium cardinality"| bm["Dictionary + Roaring bitmap"]
-  q -->|"very high cardinality,<br/>equality only"| fuse["Binary fuse filter<br/>+ optional sorted secondary run"]
-  q -->|"high-cardinality numeric range"| zm["Page-level zone maps<br/>+ optional range index"]
-  q -->|"tokenized text"| inv["Term dictionary + block postings"]
-  q -->|"nested or JSON"| js["Shredded hot keys<br/>+ key=value inverted index"]
+  q -->|"low/medium cardinality"| bm["Dictionary + Roaring<br/>bitmap"]
+  q -->|"very high cardinality,<br/>equality only"| fuse["Binary fuse filter<br/>+ optional sorted<br/>secondary run"]
+  q -->|"high-cardinality numeric range"| zm["Page-level zone maps<br/>+ optional range<br/>index"]
+  q -->|"tokenized text"| inv["Term dictionary +<br/>block postings"]
+  q -->|"nested or JSON"| js["Shredded hot keys<br/>+ key=value inverted<br/>index"]
 ```
 
 **Worked numbers for needle lookups by `trace_id` (analysis):**
@@ -932,8 +932,8 @@ File creation and visibility (item 6):
 
 ```mermaid
 flowchart LR
-  a["1. write to temp name"] --> b["2. fsync file"]
-  b --> c["3. rename to final name<br/>(RENAME_NOREPLACE)"]
+  a["1. write to temp<br/>name"] --> b["2. fsync file"]
+  b --> c["3. rename to final<br/>name<br/>(RENAME_NOREPLACE)"]
   c --> d["4. fsync directory"]
   d --> v["visible to recovery"]
 ```
@@ -942,11 +942,11 @@ Recovery decision (item 8):
 
 ```mermaid
 flowchart TD
-  s["Scan segments in order"] --> bad{"Bad CRC or<br/>short frame?"}
+  s["Scan segments in<br/>order"] --> bad{"Bad CRC or<br/>short frame?"}
   bad -->|"no"| s
-  bad -->|"yes"| lsn{"Before last-synced LSN?"}
-  lsn -->|"yes"| corrupt["Report real corruption"]
-  lsn -->|"no"| last{"Last segment, rest zero or<br/>garbage in unsynced region?"}
+  bad -->|"yes"| lsn{"Before last-synced<br/>LSN?"}
+  lsn -->|"yes"| corrupt["Report real<br/>corruption"]
+  lsn -->|"no"| last{"Last segment, rest<br/>zero or<br/>garbage in unsynced<br/>region?"}
   last -->|"yes"| torn["Torn tail: stop here"]
   last -->|"no"| corrupt
 ```
@@ -1391,12 +1391,12 @@ This is an isolation anti-pattern for multi-tenant use.
 
 ```mermaid
 flowchart TD
-  req["Tenant request"] --> adm["1. Admission<br/>token buckets, 429 on excess"]
-  adm --> plc["3. Placement<br/>shuffle sharding + rendezvous hashing"]
-  plc --> ing["2. Ingest isolation<br/>per-tenant memtables and WAL streams"]
-  plc --> lim["6. Scan limits<br/>bytes and segments per query"]
-  lim --> mem["4. Query memory<br/>tenant quota pool, FairSpillPool"]
-  lim --> cpu["5. Query CPU<br/>dedicated runtime, concurrency caps"]
+  req["Tenant request"] --> adm["1. Admission<br/>token buckets, 429<br/>on excess"]
+  adm --> plc["3. Placement<br/>shuffle sharding +<br/>rendezvous hashing"]
+  plc --> ing["2. Ingest isolation<br/>per-tenant memtables<br/>and WAL streams"]
+  plc --> lim["6. Scan limits<br/>bytes and segments<br/>per query"]
+  lim --> mem["4. Query memory<br/>tenant quota pool,<br/>FairSpillPool"]
+  lim --> cpu["5. Query CPU<br/>dedicated runtime,<br/>concurrency caps"]
 ```
 
 ### Implication for our design (DataFusion integration points)
