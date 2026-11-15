@@ -457,11 +457,44 @@ fn empty_data_directory_with_old_schema_version_is_upgraded() {
     drop(engine);
 }
 
+/// Every file under `dir` (relative path -> contents).
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Turn a WAL written by this build into what the previous build left on
+/// disk: format-1 segment headers and no synced watermark.
+fn make_legacy_wal(wal_dir: &std::path::Path) {
+    for base in vraxelith_wal::segment_bases(wal_dir).unwrap() {
+        let p = wal_dir.join(vraxelith_wal::segment_file_name(base));
+        let mut b = std::fs::read(&p).unwrap();
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let crc = crc32c::crc32c(&b[0..28]);
+        b[28..32].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&p, b).unwrap();
+    }
+    std::fs::remove_file(wal_dir.join(vraxelith_wal::WATERMARK_FILE)).unwrap();
+}
+
 #[test]
 fn wal_written_by_an_older_converter_is_refused_not_reinterpreted() {
-    // An old WAL-only directory holds a request with a valid point and a
-    // no-recorded-value point. Converter v1 rejected the marker; replaying the
-    // stored request with v2 would accept it and change the acknowledged data.
+    // A directory as the previous build left it (table schema 1, format-1 WAL
+    // segments, no watermark) whose WAL holds a request with a valid point
+    // and a no-recorded-value point. Converter v1 rejected the marker;
+    // replaying the stored request with v2 would accept it.
     let d = tempfile::tempdir().unwrap();
     let rt = rt();
     {
@@ -482,14 +515,18 @@ fn wal_written_by_an_older_converter_is_refused_not_reinterpreted() {
     .encode()
     .to_vec();
     payload[1..3].copy_from_slice(&1u16.to_le_bytes()); // converter version 1
+    let wal_dir = d.path().join("wal");
     {
-        let (wal, _) =
-            vraxelith_wal::Wal::open(vraxelith_wal::WalConfig::new(d.path().join("wal"))).unwrap();
+        let (wal, _) = vraxelith_wal::Wal::open(vraxelith_wal::WalConfig::new(&wal_dir)).unwrap();
         rt.block_on(wal.append(Signal::Metrics.as_u8(), payload.into()))
             .unwrap();
         wal.close().unwrap();
     }
+    make_legacy_wal(&wal_dir);
     rewrite_manifest(d.path(), |m| m.table_schema_version = 1);
+    // Leave a crash leftover too: a refused start must not clean it up either.
+    std::fs::write(d.path().join("MANIFEST.tmp"), b"partial").unwrap();
+    let before = tree(d.path());
 
     match rt.block_on(Engine::open(config(d.path()))) {
         Err(Error::IncompatibleSchema(msg)) => {
@@ -498,12 +535,24 @@ fn wal_written_by_an_older_converter_is_refused_not_reinterpreted() {
         Err(e) => panic!("unexpected error {e}"),
         Ok(_) => panic!("version-1 WAL payload was replayed by converter version 2"),
     }
-    // The failed open must not have upgraded the directory.
+
+    // Nothing changed: same file names and contents (no new WAL segment, no
+    // watermark, no truncation, manifest still schema 1).
+    let after = tree(d.path());
     assert_eq!(
-        Manifest::load(d.path())
-            .unwrap()
-            .unwrap()
-            .table_schema_version,
-        1
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>(),
+        "file names changed"
     );
+    for (k, v) in &before {
+        assert!(after[k] == *v, "{k} changed");
+    }
+    // The previous build's reader (format-1 segments only) can still read it.
+    for base in vraxelith_wal::segment_bases(&wal_dir).unwrap() {
+        let p = wal_dir.join(vraxelith_wal::segment_file_name(base));
+        let scan = vraxelith_wal::scan_segment(&p, 1 << 20, |_| Ok(())).unwrap();
+        assert_eq!(scan.header.format_version, 1);
+        assert_eq!(scan.end, vraxelith_wal::ScanEnd::Clean);
+    }
+    assert!(!wal_dir.join(vraxelith_wal::WATERMARK_FILE).exists());
 }

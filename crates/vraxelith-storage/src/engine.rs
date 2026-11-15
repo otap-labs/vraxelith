@@ -395,9 +395,15 @@ impl Engine {
         let dir = cfg.data_dir.clone();
         let lock = acquire_lock(&dir)?;
         create_dir_durable(&dir.join(SEGMENTS_DIR))?;
+        // Compatibility checks are read-only and run before recovery changes
+        // anything on disk, so a refused start leaves the directory exactly
+        // as the build that wrote it expects.
+        let loaded = Manifest::load(&dir)?;
+        let checked = loaded.map(|m| check_schema_version(m, &dir)).transpose()?;
+        check_wal_replayable(&dir.join(WAL_DIR), cfg.max_record_bytes)?;
         Manifest::remove_temp(&dir)?;
-        let (manifest, schema_upgrade) = match Manifest::load(&dir)? {
-            Some(m) => check_schema_version(m, &dir)?,
+        let (manifest, schema_upgrade) = match checked {
+            Some(c) => c,
             None => {
                 let m = Manifest::new();
                 m.store(&dir)?;
@@ -1238,6 +1244,35 @@ fn write_segment(
         max_seq,
         schema_version: vraxelith_model::SCHEMA_VERSION,
     })
+}
+
+/// Read-only check that this build can replay every WAL record
+/// (`IngestPayload::decode` refuses older converter versions). Runs before
+/// recovery mutates anything; other WAL problems are left to WAL recovery.
+fn check_wal_replayable(wal_dir: &Path, max_record_bytes: usize) -> Result<()> {
+    if !wal_dir.is_dir() {
+        return Ok(());
+    }
+    for base in vraxelith_wal::segment_bases(wal_dir)? {
+        let path = wal_dir.join(vraxelith_wal::segment_file_name(base));
+        let mut incompatible = None;
+        let _ =
+            vraxelith_wal::scan_segment(
+                &path,
+                max_record_bytes,
+                |rec| match IngestPayload::decode(rec.kind, rec.payload) {
+                    Err(e @ Error::IncompatibleSchema(_)) => {
+                        incompatible = Some(e);
+                        Err(vraxelith_wal::WalError::Closed)
+                    }
+                    _ => Ok(()),
+                },
+            );
+        if let Some(e) = incompatible {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Reader rule: a build opens only data directories whose segments use its
