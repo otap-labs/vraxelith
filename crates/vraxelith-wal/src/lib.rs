@@ -43,10 +43,9 @@
 //! Recovery fails conservatively whenever it cannot prove that discarded
 //! data was never acknowledged:
 //!
-//! * if one watermark slot is damaged ([`WatermarkState::Uncertain`]), the
-//!   other slot is used only if the log after it is entirely valid - an
-//!   interrupted watermark update always leaves a fully synced tail, so any
-//!   invalid data there means a committed watermark was damaged;
+//! * if any written watermark slot is damaged, recovery fails: the damaged
+//!   slot may have been the newest, and valid records after the other slot
+//!   do not prove the log is complete (it may end at a record boundary);
 //! * if the watermark file is missing or was never written while a segment
 //!   of format version 2 (written by a watermark-aware build) holds data,
 //!   recovery fails: the file was lost, not legitimately absent.
@@ -158,9 +157,6 @@ pub struct RecoveryReport {
     /// Synced watermark found on disk (`None`: never written, or no
     /// watermark file existed).
     pub watermark: Option<Watermark>,
-    /// One watermark slot was damaged; recovery accepted the other only
-    /// because the log after it was entirely valid.
-    pub watermark_uncertain: bool,
 }
 
 enum Cmd {
@@ -290,6 +286,12 @@ fn create_segment(dir: &Path, base_seq: u64) -> Result<File> {
         .map_err(|e| WalError::io(&final_path, e))
 }
 
+/// Base sequence numbers of the segment files in `dir`, ascending.
+/// Read-only; used by callers that inspect a WAL before opening it.
+pub fn segment_bases(dir: &Path) -> Result<Vec<u64>> {
+    list_segments(dir)
+}
+
 fn list_segments(dir: &Path) -> Result<Vec<u64>> {
     let mut bases = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| WalError::io(dir, e))? {
@@ -328,7 +330,6 @@ impl Wal {
         // a lost file is detected rather than silently replaced.
         let wm_state = watermark::read(&dir)?;
         let wm = wm_state.watermark();
-        let wm_uncertain = matches!(wm_state, WatermarkState::Uncertain(_));
         if let Some(w) = wm
             && bases.last().is_none_or(|&last| w.segment_base > last)
         {
@@ -344,7 +345,6 @@ impl Wal {
         let mut report = RecoveryReport {
             segments: bases.len(),
             watermark: wm,
-            watermark_uncertain: wm_uncertain,
             ..Default::default()
         };
         let mut legacy_segments = false;
@@ -418,19 +418,6 @@ impl Wal {
                         ),
                     });
                 }
-            }
-            if let ScanEnd::Invalid { offset, reason } = &scan.end
-                && wm_uncertain
-                && wm.is_some_and(|w| base >= w.segment_base)
-            {
-                return Err(WalError::Corruption {
-                    path,
-                    offset: *offset,
-                    reason: format!(
-                        "{reason}; a slot of the synced watermark is damaged, so recovery \
-                         cannot prove this data was never acknowledged"
-                    ),
-                });
             }
             if let ScanEnd::Invalid { offset, reason } = &scan.end {
                 if i + 1 < n {

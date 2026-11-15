@@ -20,8 +20,8 @@
 //!
 //! Updates alternate slots (`counter % 2`); readers take the valid slot with
 //! the highest counter. An all-zero slot was never written. A slot that is
-//! neither valid nor all-zero is *damaged*; see [`WatermarkState`] for why a
-//! damaged slot makes the remaining watermark only conditionally usable.
+//! neither valid nor all-zero is *damaged*, and recovery refuses to start
+//! (see `read`).
 //!
 //! # Ordering (per group commit)
 //!
@@ -104,19 +104,12 @@ pub enum WatermarkState {
     NeverWritten,
     /// Every written slot is valid; `Watermark` is the newest.
     Exact(Watermark),
-    /// One slot is valid and the other is damaged. The damaged slot may have
-    /// been an interrupted update (then the valid one is current and the
-    /// bytes after it are a fully synced, never-acknowledged batch) or a
-    /// committed watermark damaged later (then acknowledged records may lie
-    /// after the valid one). Recovery may rely on this watermark only if the
-    /// log after it is entirely valid.
-    Uncertain(Watermark),
 }
 
 impl WatermarkState {
     pub fn watermark(&self) -> Option<Watermark> {
         match self {
-            WatermarkState::Exact(w) | WatermarkState::Uncertain(w) => Some(*w),
+            WatermarkState::Exact(w) => Some(*w),
             _ => None,
         }
     }
@@ -150,14 +143,20 @@ pub fn read(dir: &Path) -> Result<WatermarkState> {
     let valid: Vec<(u64, Watermark)> = slots.iter().filter_map(|s| s.ok().flatten()).collect();
     let damaged = slots.iter().filter(|s| s.is_err()).count();
     let newest = valid.iter().max_by_key(|(c, _)| *c).map(|(_, w)| *w);
+    // A damaged slot is never accepted. It may have held the newest
+    // watermark, and no other durable evidence says how far acknowledged
+    // records extend: valid records after the remaining slot do not prove
+    // the log is complete (it could have been cut at a record boundary).
+    // Slots are 44 bytes inside one sector-aligned block, so a crash during
+    // an update does not tear them on devices with atomic sector writes (the
+    // assumption PostgreSQL makes for pg_control); damage means corruption.
     match (newest, damaged) {
-        (None, 0) => Ok(WatermarkState::NeverWritten),
-        (None, _) => Err(corrupt(
-            "every written slot of the synced watermark is damaged; the extent of \
-             acknowledged WAL data is unknown",
+        (_, d) if d > 0 => Err(corrupt(
+            "a written slot of the synced watermark is damaged; recovery cannot \
+             prove which acknowledged WAL records exist",
         )),
-        (Some(w), 0) => Ok(WatermarkState::Exact(w)),
-        (Some(w), _) => Ok(WatermarkState::Uncertain(w)),
+        (None, _) => Ok(WatermarkState::NeverWritten),
+        (Some(w), _) => Ok(WatermarkState::Exact(w)),
     }
 }
 
@@ -181,9 +180,8 @@ impl WatermarkFile {
             fs::rename(&tmp, &path).map_err(|e| WalError::io(&path, e))?;
             crate::fsync_dir(dir)?;
         }
-        // Continue the counter from the newest *readable* slot. After an
-        // uncertain state the next write lands on the damaged slot's parity
-        // or the valid one's; either way a fresh, valid, newer slot results.
+        // Continue the counter from the newest slot (recovery has already
+        // refused any damaged one).
         let bytes = fs::read(&path).map_err(|e| WalError::io(&path, e))?;
         let counter = [0usize, SLOT_STRIDE as usize]
             .iter()
@@ -265,18 +263,18 @@ mod tests {
     }
 
     #[test]
-    fn damaged_slot_makes_the_watermark_uncertain() {
-        let d = tempfile::tempdir().unwrap();
-        drop(file_with(d.path(), 2));
-        // Counter 2 lives in slot 0; damage it.
-        let p = d.path().join(WATERMARK_FILE);
-        let mut b = fs::read(&p).unwrap();
-        b[20] ^= 1;
-        fs::write(&p, &b).unwrap();
-        assert_eq!(read(d.path()).unwrap(), WatermarkState::Uncertain(wm(1)));
-        // Both slots damaged: the extent of acknowledged data is unknown.
-        b[SLOT_STRIDE as usize + 20] ^= 1;
-        fs::write(&p, &b).unwrap();
-        assert!(matches!(read(d.path()), Err(WalError::Corruption { .. })));
+    fn any_damaged_slot_is_corruption() {
+        for at in [20, SLOT_STRIDE as usize + 20] {
+            let d = tempfile::tempdir().unwrap();
+            drop(file_with(d.path(), 2));
+            let p = d.path().join(WATERMARK_FILE);
+            let mut b = fs::read(&p).unwrap();
+            b[at] ^= 1;
+            fs::write(&p, &b).unwrap();
+            assert!(
+                matches!(read(d.path()), Err(WalError::Corruption { .. })),
+                "damage at {at}"
+            );
+        }
     }
 }

@@ -438,14 +438,42 @@ fn damaged_newest_watermark_slot_and_damaged_tail_is_an_error() {
 }
 
 #[test]
-fn damaged_watermark_slot_with_an_intact_log_keeps_every_record() {
+fn damaged_watermark_slot_is_refused_even_when_the_log_looks_intact() {
     let d = tempfile::tempdir().unwrap();
     write_n(big_cfg(d.path()), 5, SyncPolicy::Always);
     flip(&d.path().join(WATERMARK_FILE), newest_slot(d.path()) + 20);
-    let (wal, rep) = Wal::open(big_cfg(d.path())).unwrap();
-    assert!(rep.watermark_uncertain);
-    assert_eq!(rep.truncated_bytes, 0);
-    assert_eq!(collect(&wal, 1).len(), 5);
+    assert!(matches!(
+        Wal::open(big_cfg(d.path())),
+        Err(WalError::Corruption { .. })
+    ));
+}
+
+#[test]
+fn damaged_watermark_slot_and_truncation_at_a_record_boundary_is_an_error() {
+    // Two acknowledged records; the newest watermark slot is damaged and the
+    // log is cut exactly after record one. The remaining log is well formed,
+    // so only the watermark can tell that record two is missing.
+    let d = tempfile::tempdir().unwrap();
+    write_n(big_cfg(d.path()), 2, SyncPolicy::Always);
+    let seg = d.path().join(segment_file_name(1));
+    let after_first = (vraxelith_wal::format::SEGMENT_HEADER_LEN
+        + vraxelith_wal::format::RECORD_HEADER_LEN
+        + payload(0).len()) as u64;
+    flip(&d.path().join(WATERMARK_FILE), newest_slot(d.path()) + 20);
+    OpenOptions::new()
+        .write(true)
+        .open(&seg)
+        .unwrap()
+        .set_len(after_first)
+        .unwrap();
+    match Wal::open(big_cfg(d.path())) {
+        Err(WalError::Corruption { .. }) => {}
+        Err(e) => panic!("unexpected error {e}"),
+        Ok((wal, rep)) => panic!(
+            "acknowledged record lost: {} of 2 records recovered",
+            collect(&wal, 1).len().max(rep.records as usize)
+        ),
+    }
 }
 
 #[test]
