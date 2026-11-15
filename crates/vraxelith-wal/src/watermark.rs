@@ -19,7 +19,9 @@
 //! | 40..44 | CRC32C of bytes 0..40 |
 //!
 //! Updates alternate slots (`counter % 2`); readers take the valid slot with
-//! the highest counter. A file of all zeros means "never written".
+//! the highest counter. An all-zero slot was never written. A slot that is
+//! neither valid nor all-zero is *damaged*; see [`WatermarkState`] for why a
+//! damaged slot makes the remaining watermark only conditionally usable.
 //!
 //! # Ordering (per group commit)
 //!
@@ -93,40 +95,79 @@ fn decode(b: &[u8]) -> Option<(u64, Watermark)> {
     ))
 }
 
+/// What the watermark file says, and how much recovery may rely on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatermarkState {
+    /// No `SYNCED` file exists.
+    Missing,
+    /// The file exists but no slot was ever written (all zeros).
+    NeverWritten,
+    /// Every written slot is valid; `Watermark` is the newest.
+    Exact(Watermark),
+    /// One slot is valid and the other is damaged. The damaged slot may have
+    /// been an interrupted update (then the valid one is current and the
+    /// bytes after it are a fully synced, never-acknowledged batch) or a
+    /// committed watermark damaged later (then acknowledged records may lie
+    /// after the valid one). Recovery may rely on this watermark only if the
+    /// log after it is entirely valid.
+    Uncertain(Watermark),
+}
+
+impl WatermarkState {
+    pub fn watermark(&self) -> Option<Watermark> {
+        match self {
+            WatermarkState::Exact(w) | WatermarkState::Uncertain(w) => Some(*w),
+            _ => None,
+        }
+    }
+}
+
 /// Read the watermark in `dir` without creating or modifying anything.
-/// `Ok(None)` if the file is missing or was never written.
-pub fn read(dir: &Path) -> Result<Option<Watermark>> {
+pub fn read(dir: &Path) -> Result<WatermarkState> {
     let path = dir.join(WATERMARK_FILE);
     if !path.exists() {
-        return Ok(None);
+        return Ok(WatermarkState::Missing);
     }
     let bytes = fs::read(&path).map_err(|e| WalError::io(&path, e))?;
+    let corrupt = |reason: &str| WalError::Corruption {
+        path: path.clone(),
+        offset: 0,
+        reason: reason.into(),
+    };
     if bytes.len() as u64 != FILE_LEN {
-        return Err(WalError::Corruption {
-            path,
-            offset: 0,
-            reason: "synced watermark file has the wrong length".into(),
-        });
+        return Err(corrupt("synced watermark file has the wrong length"));
     }
-    let slots = [
-        decode(&bytes[0..SLOT_LEN]),
-        decode(&bytes[SLOT_STRIDE as usize..SLOT_STRIDE as usize + SLOT_LEN]),
-    ];
-    Ok(slots
-        .iter()
-        .flatten()
-        .max_by_key(|(c, _)| *c)
-        .map(|(_, w)| *w))
+    // A slot is empty (never written), valid, or damaged.
+    let slot = |at: usize| {
+        let b = &bytes[at..at + SLOT_LEN];
+        if b.iter().all(|&x| x == 0) {
+            Ok(None)
+        } else {
+            decode(b).map(Some).ok_or(())
+        }
+    };
+    let slots = [slot(0), slot(SLOT_STRIDE as usize)];
+    let valid: Vec<(u64, Watermark)> = slots.iter().filter_map(|s| s.ok().flatten()).collect();
+    let damaged = slots.iter().filter(|s| s.is_err()).count();
+    let newest = valid.iter().max_by_key(|(c, _)| *c).map(|(_, w)| *w);
+    match (newest, damaged) {
+        (None, 0) => Ok(WatermarkState::NeverWritten),
+        (None, _) => Err(corrupt(
+            "every written slot of the synced watermark is damaged; the extent of \
+             acknowledged WAL data is unknown",
+        )),
+        (Some(w), 0) => Ok(WatermarkState::Exact(w)),
+        (Some(w), _) => Ok(WatermarkState::Uncertain(w)),
+    }
 }
 
 impl WatermarkFile {
-    /// Open the watermark file in `dir`, creating an empty one if missing.
-    /// Returns `None` as the watermark when it has never been written or the
-    /// file did not exist (`existed == false`).
-    pub(crate) fn open(dir: &Path) -> Result<(Self, Option<Watermark>, bool)> {
+    /// Open the existing watermark file in `dir`, or create an empty one.
+    /// Recovery reads the state with [`read`] *before* calling this, so a
+    /// missing file is never silently replaced before it was checked.
+    pub(crate) fn open_or_create(dir: &Path, state: &WatermarkState) -> Result<Self> {
         let path = dir.join(WATERMARK_FILE);
-        let existed = path.exists();
-        if !existed {
+        if *state == WatermarkState::Missing {
             let tmp = dir.join(format!("{WATERMARK_FILE}.tmp"));
             let mut f = OpenOptions::new()
                 .create(true)
@@ -140,39 +181,24 @@ impl WatermarkFile {
             fs::rename(&tmp, &path).map_err(|e| WalError::io(&path, e))?;
             crate::fsync_dir(dir)?;
         }
+        // Continue the counter from the newest *readable* slot. After an
+        // uncertain state the next write lands on the damaged slot's parity
+        // or the valid one's; either way a fresh, valid, newer slot results.
         let bytes = fs::read(&path).map_err(|e| WalError::io(&path, e))?;
-        let corrupt = |reason: &str| WalError::Corruption {
-            path: path.clone(),
-            offset: 0,
-            reason: reason.into(),
-        };
-        if bytes.len() as u64 != FILE_LEN {
-            return Err(corrupt("synced watermark file has the wrong length"));
-        }
-        let slots = [
-            decode(&bytes[0..SLOT_LEN]),
-            decode(&bytes[SLOT_STRIDE as usize..SLOT_STRIDE as usize + SLOT_LEN]),
-        ];
-        let best = slots.iter().flatten().max_by_key(|(c, _)| *c).copied();
-        if best.is_none() && bytes.iter().any(|&b| b != 0) {
-            return Err(corrupt(
-                "both slots of the synced watermark are invalid; the extent of \
-                 acknowledged WAL data is unknown",
-            ));
-        }
+        let counter = [0usize, SLOT_STRIDE as usize]
+            .iter()
+            .filter_map(|&at| decode(&bytes[at..at + SLOT_LEN]).map(|(c, _)| c))
+            .max()
+            .unwrap_or(0);
         let file = OpenOptions::new()
             .write(true)
             .open(&path)
             .map_err(|e| WalError::io(&path, e))?;
-        Ok((
-            WatermarkFile {
-                file,
-                path,
-                counter: best.map_or(0, |(c, _)| c),
-            },
-            best.map(|(_, w)| w),
-            existed,
-        ))
+        Ok(WatermarkFile {
+            file,
+            path,
+            counter,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -200,51 +226,57 @@ impl WatermarkFile {
 mod tests {
     use super::*;
 
-    #[test]
-    fn slots_alternate_and_newest_wins() {
-        let d = tempfile::tempdir().unwrap();
-        let (mut f, w, existed) = WatermarkFile::open(d.path()).unwrap();
-        assert!(w.is_none() && !existed);
-        for i in 1..=3 {
-            f.store(&Watermark {
-                segment_base: 1,
-                offset: 100 * i,
-                last_seq: i,
-            })
-            .unwrap();
+    fn wm(i: u64) -> Watermark {
+        Watermark {
+            segment_base: 1,
+            offset: 100 * i,
+            last_seq: i,
         }
-        drop(f);
-        let (_, w, existed) = WatermarkFile::open(d.path()).unwrap();
-        assert!(existed);
-        assert_eq!(w.unwrap().offset, 300);
+    }
+
+    fn file_with(dir: &Path, updates: u64) -> WatermarkFile {
+        let mut f = WatermarkFile::open_or_create(dir, &read(dir).unwrap()).unwrap();
+        for i in 1..=updates {
+            f.store(&wm(i)).unwrap();
+        }
+        f
     }
 
     #[test]
-    fn torn_newest_slot_falls_back_to_previous() {
+    fn states_missing_never_written_and_exact() {
         let d = tempfile::tempdir().unwrap();
-        let (mut f, _, _) = WatermarkFile::open(d.path()).unwrap();
-        for i in 1..=2 {
-            f.store(&Watermark {
-                segment_base: 1,
-                offset: 100 * i,
-                last_seq: i,
-            })
-            .unwrap();
-        }
-        drop(f);
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Missing);
+        drop(file_with(d.path(), 0));
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::NeverWritten);
+        // One write leaves the other slot empty, which is not damage.
+        drop(file_with(d.path(), 1));
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(wm(1)));
+    }
+
+    #[test]
+    fn slots_alternate_and_newest_wins() {
+        let d = tempfile::tempdir().unwrap();
+        drop(file_with(d.path(), 3));
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(wm(3)));
+        // Reopening continues the counter.
+        let mut f = file_with(d.path(), 0);
+        f.store(&wm(4)).unwrap();
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(wm(4)));
+    }
+
+    #[test]
+    fn damaged_slot_makes_the_watermark_uncertain() {
+        let d = tempfile::tempdir().unwrap();
+        drop(file_with(d.path(), 2));
         // Counter 2 lives in slot 0; damage it.
         let p = d.path().join(WATERMARK_FILE);
         let mut b = fs::read(&p).unwrap();
         b[20] ^= 1;
         fs::write(&p, &b).unwrap();
-        let (_, w, _) = WatermarkFile::open(d.path()).unwrap();
-        assert_eq!(w.unwrap().offset, 100);
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Uncertain(wm(1)));
         // Both slots damaged: the extent of acknowledged data is unknown.
         b[SLOT_STRIDE as usize + 20] ^= 1;
         fs::write(&p, &b).unwrap();
-        assert!(matches!(
-            WatermarkFile::open(d.path()),
-            Err(WalError::Corruption { .. })
-        ));
+        assert!(matches!(read(d.path()), Err(WalError::Corruption { .. })));
     }
 }

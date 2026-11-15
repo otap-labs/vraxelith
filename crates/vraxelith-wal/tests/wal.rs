@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use vraxelith_wal::{SyncPolicy, WATERMARK_FILE, Wal, WalConfig, WalError, segment_file_name};
+use vraxelith_wal::{
+    SyncPolicy, WATERMARK_FILE, Wal, WalConfig, WalError, WatermarkState, segment_file_name,
+};
 
 fn cfg(dir: &Path) -> WalConfig {
     let mut c = WalConfig::new(dir);
@@ -293,7 +295,10 @@ proptest! {
         // As if the process died right after record k: later syncs never
         // reached the watermark.
         fs::write(&wm_path, fs::read(d.path().join("wm.snapshot")).unwrap()).unwrap();
-        let wm = vraxelith_wal::watermark::read(d.path()).unwrap().unwrap();
+        let wm = vraxelith_wal::watermark::read(d.path())
+            .unwrap()
+            .watermark()
+            .unwrap();
         prop_assert_eq!(wm.last_seq, k);
 
         let seg = d.path().join(segment_file_name(1));
@@ -381,12 +386,98 @@ fn watermark_pointing_at_a_missing_segment_is_an_error() {
     ));
 }
 
+/// Offset of the watermark slot with the highest counter.
+fn newest_slot(dir: &Path) -> usize {
+    let b = fs::read(dir.join(WATERMARK_FILE)).unwrap();
+    let stride = vraxelith_wal::watermark::SLOT_STRIDE as usize;
+    let counter = |at: usize| u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap());
+    if counter(stride) > counter(0) {
+        stride
+    } else {
+        0
+    }
+}
+
+fn flip(path: &Path, at: usize) {
+    let mut b = fs::read(path).unwrap();
+    b[at] ^= 0x01;
+    fs::write(path, b).unwrap();
+}
+
+/// Rewrite a segment header as format version 1 (written before the
+/// watermark existed).
+fn make_legacy(seg: &Path) {
+    let mut b = fs::read(seg).unwrap();
+    b[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let crc = crc32c::crc32c(&b[0..28]);
+    b[28..32].copy_from_slice(&crc.to_le_bytes());
+    fs::write(seg, b).unwrap();
+}
+
 #[test]
-fn wal_without_watermark_file_falls_back_to_tail_truncation() {
+fn damaged_newest_watermark_slot_and_damaged_tail_is_an_error() {
+    // Two acknowledged records; then the newest watermark slot and the
+    // second record are damaged. Falling back to the older slot would
+    // silently truncate the acknowledged second record.
+    let d = tempfile::tempdir().unwrap();
+    write_n(big_cfg(d.path()), 2, SyncPolicy::Always);
+    flip(&d.path().join(WATERMARK_FILE), newest_slot(d.path()) + 20);
+    let seg = d.path().join(segment_file_name(1));
+    let len = fs::metadata(&seg).unwrap().len() as usize;
+    flip(&seg, len - 1);
+    match Wal::open(big_cfg(d.path())) {
+        Err(WalError::Corruption { reason, .. }) => {
+            assert!(reason.contains("cannot prove"), "{reason}")
+        }
+        Err(e) => panic!("unexpected error {e}"),
+        Ok((_, rep)) => panic!(
+            "acknowledged data discarded: {} records kept, {} bytes truncated",
+            rep.records, rep.truncated_bytes
+        ),
+    }
+}
+
+#[test]
+fn damaged_watermark_slot_with_an_intact_log_keeps_every_record() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(big_cfg(d.path()), 5, SyncPolicy::Always);
+    flip(&d.path().join(WATERMARK_FILE), newest_slot(d.path()) + 20);
+    let (wal, rep) = Wal::open(big_cfg(d.path())).unwrap();
+    assert!(rep.watermark_uncertain);
+    assert_eq!(rep.truncated_bytes, 0);
+    assert_eq!(collect(&wal, 1).len(), 5);
+}
+
+#[test]
+fn lost_watermark_file_in_a_current_wal_is_an_error() {
+    for never_written in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        write_n(big_cfg(d.path()), 10, SyncPolicy::Always);
+        let wm = d.path().join(WATERMARK_FILE);
+        if never_written {
+            fs::write(&wm, vec![0u8; 8192]).unwrap();
+        } else {
+            fs::remove_file(&wm).unwrap();
+        }
+        match Wal::open(big_cfg(d.path())) {
+            Err(WalError::Corruption { reason, .. }) => {
+                assert!(reason.contains("watermark-aware"), "{reason}")
+            }
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("lost watermark (never_written={never_written}) not detected"),
+        }
+        // The check must not have recreated the file.
+        assert_eq!(wm.exists(), never_written);
+    }
+}
+
+#[test]
+fn legacy_wal_without_watermark_falls_back_to_tail_truncation() {
     let d = tempfile::tempdir().unwrap();
     write_n(big_cfg(d.path()), 10, SyncPolicy::Always);
     fs::remove_file(d.path().join(WATERMARK_FILE)).unwrap();
     let seg = d.path().join(segment_file_name(1));
+    make_legacy(&seg);
     let len = fs::metadata(&seg).unwrap().len();
     OpenOptions::new()
         .write(true)
@@ -398,6 +489,9 @@ fn wal_without_watermark_file_falls_back_to_tail_truncation() {
     assert!(rep.watermark.is_none());
     assert_eq!(collect(&wal, 1).len(), 9);
     drop(wal);
-    // The file is recreated, so the next recovery is protected again.
-    assert!(vraxelith_wal::watermark::read(d.path()).unwrap().is_some());
+    // The file now exists, so the next recovery is protected again.
+    assert!(matches!(
+        vraxelith_wal::watermark::read(d.path()).unwrap(),
+        WatermarkState::Exact(_)
+    ));
 }

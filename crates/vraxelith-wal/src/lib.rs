@@ -40,9 +40,20 @@
 //! * an invalid suffix *above* the watermark is a torn write of
 //!   never-acknowledged data and is truncated.
 //!
-//! A WAL directory without a watermark file (created by an older build)
-//! falls back to truncating any invalid suffix of the last segment, with a
-//! warning; the file is created on open.
+//! Recovery fails conservatively whenever it cannot prove that discarded
+//! data was never acknowledged:
+//!
+//! * if one watermark slot is damaged ([`WatermarkState::Uncertain`]), the
+//!   other slot is used only if the log after it is entirely valid - an
+//!   interrupted watermark update always leaves a fully synced tail, so any
+//!   invalid data there means a committed watermark was damaged;
+//! * if the watermark file is missing or was never written while a segment
+//!   of format version 2 (written by a watermark-aware build) holds data,
+//!   recovery fails: the file was lost, not legitimately absent.
+//!
+//! Only a WAL whose segments are all format version 1 (written before the
+//! watermark existed) falls back to truncating an invalid suffix of the last
+//! segment, with a warning; the watermark file is created on open.
 
 mod error;
 pub mod format;
@@ -66,7 +77,7 @@ pub use error::{Result, WalError};
 use format::{RECORD_HEADER_LEN, SegmentHeader, encode_record};
 pub use reader::{Record, ScanEnd, SegmentScan, scan_segment};
 use watermark::WatermarkFile;
-pub use watermark::{WATERMARK_FILE, Watermark};
+pub use watermark::{WATERMARK_FILE, Watermark, WatermarkState};
 
 /// When acknowledged records are made durable. See the crate docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +158,9 @@ pub struct RecoveryReport {
     /// Synced watermark found on disk (`None`: never written, or no
     /// watermark file existed).
     pub watermark: Option<Watermark>,
+    /// One watermark slot was damaged; recovery accepted the other only
+    /// because the log after it was entirely valid.
+    pub watermark_uncertain: bool,
 }
 
 enum Cmd {
@@ -262,6 +276,7 @@ fn create_segment(dir: &Path, base_seq: u64) -> Result<File> {
         let header = SegmentHeader {
             base_seq,
             created_ms: now_ms(),
+            format_version: format::FORMAT_VERSION,
         };
         f.write_all(&header.encode())
             .map_err(|e| WalError::io(&tmp_path, e))?;
@@ -309,19 +324,16 @@ impl Wal {
         }
 
         let mut bases = list_segments(&dir)?;
-        let (mut wm_file, wm, wm_existed) = WatermarkFile::open(&dir)?;
-        if !wm_existed && !bases.is_empty() {
-            tracing::warn!(
-                dir = %dir.display(),
-                "WAL has no synced watermark (older format): an invalid tail of the \
-                 last segment will be truncated without proof that it was unacknowledged"
-            );
-        }
+        // Read (never create) the watermark before looking at the segments, so
+        // a lost file is detected rather than silently replaced.
+        let wm_state = watermark::read(&dir)?;
+        let wm = wm_state.watermark();
+        let wm_uncertain = matches!(wm_state, WatermarkState::Uncertain(_));
         if let Some(w) = wm
             && bases.last().is_none_or(|&last| w.segment_base > last)
         {
             return Err(WalError::Corruption {
-                path: wm_file.path().to_owned(),
+                path: dir.join(WATERMARK_FILE),
                 offset: 0,
                 reason: format!(
                     "synced watermark refers to WAL segment {} which does not exist",
@@ -332,8 +344,10 @@ impl Wal {
         let mut report = RecoveryReport {
             segments: bases.len(),
             watermark: wm,
+            watermark_uncertain: wm_uncertain,
             ..Default::default()
         };
+        let mut legacy_segments = false;
         let mut prev_end: Option<u64> = None; // next expected base
         let mut last_record_seq: Option<u64> = None;
         let n = bases.len();
@@ -359,6 +373,23 @@ impl Wal {
                     offset: 0,
                     reason: format!("gap between segments: expected base {expected}, found {base}"),
                 });
+            }
+            if wm.is_none() {
+                if scan.header.format_version >= 2
+                    && scan.file_len > format::SEGMENT_HEADER_LEN as u64
+                {
+                    return Err(WalError::Corruption {
+                        path: dir.join(WATERMARK_FILE),
+                        offset: 0,
+                        reason: format!(
+                            "the synced watermark is missing or was never written, but segment \
+                             {} was written by a watermark-aware build and holds data; \
+                             acknowledged records cannot be told apart from a torn tail",
+                            path.display()
+                        ),
+                    });
+                }
+                legacy_segments |= scan.header.format_version < 2;
             }
             if let Some(w) = wm
                 && w.segment_base == base
@@ -387,6 +418,19 @@ impl Wal {
                         ),
                     });
                 }
+            }
+            if let ScanEnd::Invalid { offset, reason } = &scan.end
+                && wm_uncertain
+                && wm.is_some_and(|w| base >= w.segment_base)
+            {
+                return Err(WalError::Corruption {
+                    path,
+                    offset: *offset,
+                    reason: format!(
+                        "{reason}; a slot of the synced watermark is damaged, so recovery \
+                         cannot prove this data was never acknowledged"
+                    ),
+                });
             }
             if let ScanEnd::Invalid { offset, reason } = &scan.end {
                 if i + 1 < n {
@@ -455,7 +499,15 @@ impl Wal {
                 .and_then(|f| f.sync_all())
                 .map_err(|e| WalError::io(&prev, e))?;
         }
+        if legacy_segments {
+            tracing::warn!(
+                dir = %dir.display(),
+                "WAL segments predate the synced watermark (format version 1): an invalid \
+                 tail of the last segment is truncated without proof it was unacknowledged"
+            );
+        }
         let active_base = *bases.last().expect("active segment");
+        let mut wm_file = WatermarkFile::open_or_create(&dir, &wm_state)?;
         wm_file
             .store(&Watermark {
                 segment_base: active_base,

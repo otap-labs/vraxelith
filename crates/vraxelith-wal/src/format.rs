@@ -22,7 +22,16 @@
 use crate::error::WalError;
 
 pub const SEGMENT_MAGIC: [u8; 8] = *b"VRXWAL\0\x01";
-pub const FORMAT_VERSION: u32 = 1;
+/// WAL segment format version written by this build.
+///
+/// * 1: original format.
+/// * 2: same record framing; the directory also maintains the `SYNCED`
+///   watermark (see `crate::watermark`). Recovery uses the version to tell a
+///   legitimately old WAL (no watermark yet) from one whose watermark file
+///   was lost.
+pub const FORMAT_VERSION: u32 = 2;
+/// Oldest segment format this build reads.
+pub const MIN_FORMAT_VERSION: u32 = 1;
 pub const SEGMENT_HEADER_LEN: usize = 32;
 pub const RECORD_HEADER_LEN: usize = 24;
 
@@ -30,6 +39,9 @@ pub const RECORD_HEADER_LEN: usize = 24;
 pub struct SegmentHeader {
     pub base_seq: u64,
     pub created_ms: u64,
+    /// Format version read from the file; `encode` always writes
+    /// [`FORMAT_VERSION`].
+    pub format_version: u32,
 }
 
 impl SegmentHeader {
@@ -56,10 +68,11 @@ impl SegmentHeader {
             return Err("segment header checksum mismatch".into());
         }
         let version = u32::from_le_bytes(b[8..12].try_into().expect("4 bytes"));
-        if version != FORMAT_VERSION {
+        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(format!("unsupported WAL format version {version}"));
         }
         Ok(Self {
+            format_version: version,
             base_seq: u64::from_le_bytes(b[12..20].try_into().expect("8 bytes")),
             created_ms: u64::from_le_bytes(b[20..28].try_into().expect("8 bytes")),
         })
@@ -133,6 +146,7 @@ mod tests {
         let h = SegmentHeader {
             base_seq: 42,
             created_ms: 7,
+            format_version: FORMAT_VERSION,
         };
         assert_eq!(SegmentHeader::decode(&h.encode()).unwrap(), h);
         let mut bad = h.encode();
