@@ -1,120 +1,347 @@
 # Development Plan
 
-Phases follow the mission brief. Status as of 2026-11-14.
+This file is the **single authoritative priority order** for Vraxelith.
+`STATUS.md`, `RISKS.md` and `PRODUCTION_READINESS.md` follow it. Status as of
+2026-11-14.
 
-A phase is complete only when:
+## TL;DR
+
+- Phases 0-2 are done and kept below as history; the work started under the
+  old phases 3-7 is summarized in [Built so far](#built-so-far).
+- Remaining work is ordered into milestones (from an external review,
+  2026-11-14): **3A** storage correctness, **3B** OTel correctness, **4**
+  resource safety and performance, **5** signal usability, **6** operational
+  release, **7** competitive validation, **8+** expansion.
+- Steps are numbered globally **1-36** in priority order. Other docs refer to
+  them as "PLAN step N". Old numbers map to new ones in
+  [Step renumbering](#step-renumbering).
+- Benchmarking runs throughout. Competitor comparisons are product evidence,
+  not release gates.
+
+## Contents
+
+- [Definition of done](#definition-of-done)
+- [Milestones](#milestones)
+- [Done: phases 0-2 (history)](#done-phases-0-2-history)
+- [Built so far](#built-so-far)
+- [Milestone 3A: Storage correctness](#milestone-3a-storage-correctness)
+- [Milestone 3B: OTel correctness](#milestone-3b-otel-correctness)
+- [Milestone 4: Resource safety and performance](#milestone-4-resource-safety-and-performance)
+- [Milestone 5: Signal usability](#milestone-5-signal-usability)
+- [Milestone 6: Operational release](#milestone-6-operational-release)
+- [Milestone 7: Competitive validation](#milestone-7-competitive-validation)
+- [Milestone 8+: Expansion](#milestone-8-expansion)
+- [Benchmarking throughout](#benchmarking-throughout)
+- [Step renumbering](#step-renumbering)
+
+## Definition of done
+
+A milestone is complete only when:
 
 - its code compiles,
 - its tests pass,
 - invariants are verified,
+- its "Exit evidence" exists,
 - docs are updated,
 - risks are recorded,
 - and work is committed.
 
-## Phases
+## Milestones
 
 ```mermaid
 flowchart LR
-    p0["0 Research<br/>Done"] --> p1["1 Requirements<br/>Done"]
-    p1 --> p2["2 Vertical slice<br/>Done"]
-    p2 --> p3["3 Storage engine<br/>Mostly done"]
-    p3 --> p4["4 Indexing, compression<br/>Started"]
-    p4 --> p5["5 Signal completeness<br/>Partial"]
-    p5 --> p6["6 Security, operations<br/>Partial"]
-    p6 --> p7["7 Benchmarking<br/>Started"]
-    p7 --> p8["8 Distributed<br/>Not started"]
-    p8 --> p9["9 Commercialization<br/>Not started"]
+    done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness"]
+    m3a --> m3b["3B OTel<br/>correctness"]
+    m3b --> m4["4 Resource safety<br/>and performance"]
+    m4 --> m5["5 Signal<br/>usability"]
+    m5 --> m6["6 Operational<br/>release"]
+    m6 --> m7["7 Competitive<br/>validation"]
+    m7 --> m8["8+ Expansion"]
+    bench["Benchmarking<br/>(runs throughout)"] -.-> m4
+    bench -.-> m7
 ```
+
+| Milestone | Scope | Steps | Exit evidence |
+|---|---|---|---|
+| 0-2 | Research, requirements, vertical slice | - | Done (history below) |
+| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | Fault tests preserve acknowledged records or report corruption |
+| 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | Version-pinned conformance fixtures survive storage and recovery |
+| 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Sustained mixed workload meets a selected profile |
+| 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | End-to-end queries return documented expected results |
+| 6 | Restore drills, upgrades, packaging/CI, security review, soak, power loss | 26-29 | Reproducible release checklist |
+| 7 | Matched durability, hardware, datasets, query semantics | 30 | Published reproducible comparisons |
+| 8+ | Object storage, replication/sharding, optional transports and signals | 31-36 | Separate ADRs and failure-model tests |
+
+## Done: phases 0-2 (history)
 
 | Phase | Scope | Status | Notes |
 |---|---|---|---|
 | 0 | Research and source verification | **Done** | `docs/research/*` (4 documents, ~380 verified references) |
 | 1 | Requirements, workloads, architecture selection | **Done** | `docs/requirements.md`, `docs/architecture-evaluation.md`, ADR-0001...0007 |
 | 2 | Vertical slice: OTLP ingest -> WAL -> memtable -> segments -> query | **Done** | Restart-safe |
-| 3 | Reliable single-node storage engine | **Mostly done** | See [Phase 3 completion](#phase-3-completion-correctness-first) |
-| 4 | Indexing, compression, query optimization | **Started** | Time pruning, trace filters, Parquet pushdown; measurement in progress |
-| 5 | Metrics/logs/traces completeness | **Partial** | All OTLP data types stored; gaps listed below |
-| 6 | Security, operations, fault tolerance | **Partial** | TLS, API keys, tenancy, audit log, metrics, backup, verify |
-| 7 | Benchmarking and competitive evaluation | **Started** | Harness + first internal results; no competitor runs yet |
-| 8 | Distributed architecture | Not started | |
-| 9 | Commercialization readiness | Not started | Licence decision pending owner |
 
-## Next steps, in priority order
+## Built so far
 
-Steps are numbered globally (1-21); other docs refer to them as
-"PLAN step N".
+Work started under the old phase numbering (before the 2026-11-14 review).
+What remains of it is now scheduled in the milestones below.
 
-### Phase 3 completion (correctness first)
+| Old phase | Scope | State | What exists |
+|---|---|---|---|
+| 3 | Reliable single-node storage engine | Mostly done | Manifest commit point, recovery, compaction, retention; crash tests |
+| 4 | Indexing, compression, query optimization | Started | Time pruning, trace filters, Parquet pushdown; measurement in progress |
+| 5 | Metrics/logs/traces completeness | Partial | Three tables; exact coverage in the [preservation matrix](docs/design/otlp-preservation.md) |
+| 6 | Security, operations, fault tolerance | Partial | TLS, API keys, tenancy, audit log, metrics, backup, verify |
+| 7 | Benchmarking and competitive evaluation | Started | Harness + first internal results; no competitor runs yet |
+| 8 | Distributed architecture | Not started | Now milestone 8+ |
+| 9 | Commercialization readiness | Not started | Licence decided: Apache-2.0 (R-18) |
 
-1. R-02: persist the WAL synced offset so corruption inside synced data is
-   reported, not truncated.
-2. Disk-full test (ENOSPC injected at WAL write, segment write, manifest
-   write).
-   - Expected: engine read-only / flush retried, no loss.
-3. Long-running soak test (hours) with periodic kill -9, retention, and
-   compaction.
-   - Track RSS and file counts over time.
-4. Fuzz (`cargo fuzz`) these paths:
+## Milestone 3A: Storage correctness
+
+**Scope:** make every acknowledged record either survive or be reported as
+corrupt, under media corruption, disk-full and I/O errors; and fix the
+format-version contract before 3B changes the stored schema.
+
+1. **WAL synced watermark (R-02).**
+   - Persist how far the WAL is known to be synced, so corruption inside
+     synced data is reported, not truncated.
+   - Specify crash ordering between WAL data and the synced watermark,
+     including: watermark corruption, failed sync, and rotation.
+   - A watermark updated only at rotation/checkpoint is not enough: recently
+     acknowledged records could sit outside it.
+   - Acceptance test: corrupt an acknowledged record in the **active** WAL
+     segment; recovery must fail explicitly.
+2. **Disk-full and I/O errors.**
+   - Inject ENOSPC and EIO at WAL write, segment write, and manifest
+     publication.
+   - Expected: engine read-only / flush retried, no loss; publication order
+     (files before manifest) holds.
+3. **Fuzzing** (`cargo fuzz`) of:
    - WAL reader
    - manifest loader
    - trace-filter loader
    - OTLP decode
-5. Delta manifest (R-13) once segment counts justify it.
+4. **Explicit schema and format versions** (R-30).
+   - A schema version per table plus documented supported-reader rules
+     (which binary versions read which formats).
+   - Migration fixtures: data directories written by each released format
+     are kept and opened by newer binaries in tests.
+   - Rollback tests: an older binary refuses newer formats cleanly.
+   - Parquet `created_by` is a producer string, not this contract.
+   - Must land before 3B changes stored columns.
 
-### Phase 4
+**Exit evidence:** fault tests (corruption, ENOSPC/EIO, crash at each
+publication point) either preserve every acknowledged record or report
+corruption; fuzzers run without crashes; fixtures of the current format
+open under the versioning rules.
 
-6. Benchmark trace-by-id at 10^3-10^4 segments; decide on global trace-id
-   index (ADR-0004 revisit).
-7. Bounded trace-filter cache (R-09).
-8. Encoding study per column on real public datasets (R-12):
-   - dictionary vs plain
-   - delta for timestamps
-   - zstd levels
-9. Optional attribute bloom/inverted index for high-cardinality needles (P4).
+## Milestone 3B: OTel correctness
 
-### Phase 5
+**Scope:** stop irreversible information loss before more data is written.
+Once the WAL is reclaimed, a later schema upgrade cannot reconstruct
+discarded information. Converter changes bump `converter_version` (R-03).
 
-10. OTLP/HTTP JSON; `google.rpc.Status` error bodies; invalid-UTF-8 handling.
-11. Metric temporality helpers (R-08); typed attributes (R-07).
-12. Out-of-window timestamp policy (R-14).
+5. **OTLP preservation matrix and conformance fixtures.**
+   - Keep [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md)
+     (preserved / transformed / rejected / omitted, per field) current.
+   - Version-pinned OTLP fixtures for every signal and point type, checked
+     after conversion, flush, compaction, and recovery.
+6. **Typed attribute values and log bodies** (R-07).
+   - Keep the OTel `AnyValue` type (string, int, double, bool, bytes, array,
+     kvlist) for attributes and log bodies instead of rendered strings.
+7. **Scope, resource and schema_url completeness** (R-26).
+   - Scope attributes on spans and metrics (logs already have them).
+   - Resource and scope `schema_url`.
+   - Resource and scope `dropped_attributes_count`.
+8. **Metric series identity** (R-25).
+   - A versioned, typed canonical identity: includes scope attributes,
+     schema URL, temporality and monotonicity; int `1` and string `"1"`
+     differ.
+   - Retain enough information to detect and resolve hash collisions.
+9. **No-recorded-value points** (R-27).
+   - Accept number points that set the no-recorded-value flag
+     (`DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`) instead of rejecting them
+     for a missing value; keep the flag queryable.
+10. **Metrics correctness semantics** (R-08).
+    - Define supported query semantics, with documented expected results
+      and test fixtures, for:
+      - counter resets
+      - gaps
+      - overlapping writers
+      - duplicate timestamps
+      - out-of-order points
+      - staleness
+      - histogram aggregation
+      - incompatible temporalities (delta and cumulative mixed)
+    - Full PromQL can wait; trustworthy metric calculations cannot.
+11. **OTLP/HTTP error bodies** (R-29).
+    - Return protobuf `google.rpc.Status` for HTTP errors (spec: MUST).
+    - Exercise errors from auth, body limits, decompression, decoding, and
+      overload.
+    - This is mandatory protobuf-path conformance; JSON encoding is
+      optional and in 8+ (step 32).
 
-### Phase 6
+**Exit evidence:** version-pinned conformance fixtures survive conversion,
+flush, compaction and recovery, and match the preservation matrix.
 
-13. Per-tenant quotas and memory accounting (R-10).
-14. Power-loss testing on bare metal / LazyFS (R-01).
-15. Move conversion off async workers (R-05); query CPU/memory accounting
-    (R-06, R-20).
+## Milestone 4: Resource safety and performance
 
-### Phase 7
+**Scope:** bound the whole process, not just components, then measure and
+improve throughput. Starts after 3A.
 
-16. Comparative benchmarks with matched durability settings (documented per
-    system) vs:
+12. **Benchmark methodology upgrades** (R-12).
+    - Collector-to-server runs over gRPC/HTTP (transport included).
+    - Concurrent ingestion of all three signals plus queries.
+    - Cold-cache runs.
+    - Cardinality churn.
+    - Steady-state flush/compaction debt over long runs.
+    - Validate query results for all three signals.
+    - Define bytes/point: whether it includes attributes, indexes, WAL and
+      metadata, before using the 4-byte target to trigger a storage
+      redesign.
+    - Real public datasets where licences allow.
+13. **Global memory budget and tenant admission** (R-28, R-10).
+    - One process-wide budget with admission control, and per-tenant
+      allocations under it (per-tenant memory accounting, token buckets).
+    - Covers memtables, query pools, decoding, results, filters,
+      maintenance.
+    - Measure decoded compaction memory, not compressed input bytes.
+14. **CPU isolation and query accounting.**
+    - Move conversion off async workers (R-05).
+    - Query CPU/memory accounting (R-06, R-20).
+15. **Parallelize flush** across streams/partitions.
+    - Flush is the bottleneck above ~250k records/s (`BENCHMARKS.md`).
+16. **Bounded trace-filter cache** (R-09).
+17. **Out-of-window timestamp policy** (R-14).
+18. **Trace-by-id at 10^3-10^4 segments.**
+    - Benchmark, then decide on a global trace-id index (ADR-0004 revisit).
+19. **Encoding study** per column on real public datasets (R-12):
+    - dictionary vs plain
+    - delta for timestamps
+    - zstd levels
+20. **Delta manifest** (R-13) once segment counts justify it.
+21. **Optional attribute bloom/inverted index** for high-cardinality
+    needles (P4).
+
+**Exit evidence:** a sustained mixed workload (all signals, queries,
+compaction, backup) meets a selected requirements profile with bounded RSS.
+
+## Milestone 5: Signal usability
+
+**Scope:** make the stored signals answer real questions correctly.
+
+22. **One query snapshot per query** (R-31).
+    - Today each table scan takes its own snapshot, so a query joining
+      tables may see them at different points.
+    - Decide and document whether cross-table queries promise one
+      consistent snapshot; implement a shared snapshot if they do.
+23. **Metric query functions** built on the step 10 semantics (rate,
+    increase, temporality conversion, histogram aggregation).
+24. **Log search and pagination, trace retrieval, and cross-signal
+    workflows** (exemplar-to-trace, trace-to-log).
+25. **Collector examples and example queries.**
+    - Runnable OTel Collector configurations.
+    - Useful queries for every signal, and cross-signal correlation.
+
+**Exit evidence:** end-to-end queries (through the server) return
+documented expected results.
+
+## Milestone 6: Operational release
+
+**Scope:** a release an operator can run, restore and upgrade.
+
+26. **Long-running soak test** (hours; 24 h for the release gate) with
+    periodic kill -9, retention, and compaction.
+    - Track RSS and file counts over time.
+27. **Power-loss testing** on bare metal / LazyFS (R-01).
+28. **Runbooks with measurable acceptance criteria:**
+    - recovery,
+    - restore time (restore drills),
+    - disk pressure,
+    - upgrade (test across two released versions).
+29. **Packaging, CI and security review.**
+    - Build the Docker image in CI.
+    - Security review (auth, input limits, path handling) by a second
+      party.
+
+**Exit evidence:** a reproducible release checklist
+(`PRODUCTION_READINESS.md` release gates).
+
+## Milestone 7: Competitive validation
+
+30. **Comparative benchmarks** with matched durability (documented per
+    system), hardware, datasets and query semantics, vs:
     - ClickHouse (OTel exporter schema)
     - GreptimeDB
     - VictoriaLogs/Traces
     - Loki
     - Prometheus/VictoriaMetrics
 
-### Phase 8
+**Exit evidence:** published, reproducible comparisons. These are product
+evidence, not release gates.
 
-17. Object-storage segment tier with conditional-write manifest CAS.
+## Milestone 8+: Expansion
+
+**Scope:** separately scoped capabilities. Each needs its own ADRs and
+failure-model tests, and none may delay fidelity for the three signals.
+
+31. **Object-storage segment tier** with conditional-write manifest CAS.
     - Then: replication / sharding design with its own ADRs and
       fault-injection acceptance tests.
-
-### OTel-native completeness (later phases)
-
-These close the gaps in the README's "OpenTelemetry-native" claim that are
-not covered by steps 10 and 11. Each lists its target phase.
-
-18. **OTel-Arrow (OTAP) ingest** (Phase 5 or later; R-21).
+32. **OTLP/HTTP JSON** (optional) and invalid-UTF-8 handling (R-16).
+33. **OTel-Arrow (OTAP) ingest** (R-21).
     - Accept OTAP streams alongside OTLP, mapping Arrow batches directly to
       the existing tables.
-19. **Profiles signal** (later phase, once OTel profiles stabilize; R-22).
+34. **Profiles signal** (once OTel profiles stabilize; R-22).
     - New `profiles` table and OTLP profiles service.
-20. **Semantic-convention-aware indexing** (Phase 4; R-23).
+35. **Semantic-convention-aware indexing** (R-23).
     - Promote common attributes (for example `http.*`, `db.*`, `k8s.*`) to
       dedicated columns or indexes, driven by measured query patterns.
-    - Builds on step 9 (generic attribute index).
-21. **Query interfaces beyond SQL** (Phase 7 or later; R-24).
+    - Builds on step 21 (generic attribute index).
+36. **Query interfaces beyond SQL** (R-24).
     - Evaluate PromQL compatibility and TraceQL/LogQL-style APIs so
       Grafana and existing dashboards work without SQL.
+
+Commercialization readiness (old phase 9) also sits here; no architectural
+change is expected.
+
+**Exit evidence:** separate ADRs and failure-model tests per capability.
+
+## Benchmarking throughout
+
+- Every milestone re-runs the benchmark harness and records results in
+  `BENCHMARKS.md`; step 12 upgrades the methodology.
+- Engine (in-process) and transport (end-to-end) results are reported
+  separately.
+- Competitor comparisons (step 30) are product evidence. They are not
+  correctness or operational release gates.
+
+## Step renumbering
+
+Old step numbers (before 2026-11-14) -> new step numbers.
+
+| Old | Topic | New |
+|---|---|---|
+| 1 | WAL synced offset (R-02) | 1 |
+| 2 | Disk-full test | 2 |
+| 3 | Soak test | 26 |
+| 4 | Fuzzing | 3 |
+| 5 | Delta manifest (R-13) | 20 |
+| 6 | Trace-by-id at 10^3-10^4 segments | 18 |
+| 7 | Bounded trace-filter cache (R-09) | 16 |
+| 8 | Encoding study (R-12) | 19 |
+| 9 | Optional attribute index (P4) | 21 |
+| 10 | `google.rpc.Status` error bodies | 11 |
+| 10 | OTLP/HTTP JSON, invalid UTF-8 | 32 |
+| 11 | Typed attributes (R-07) | 6 |
+| 11 | Metric temporality helpers (R-08) | 10 and 23 |
+| 12 | Out-of-window timestamps (R-14) | 17 |
+| 13 | Per-tenant quotas, memory accounting (R-10) | 13 |
+| 14 | Power-loss testing (R-01) | 27 |
+| 15 | Conversion off async workers; query accounting | 14 |
+| 16 | Comparative benchmarks | 30 |
+| 17 | Object storage, replication | 31 |
+| 18 | OTAP ingest (R-21) | 33 |
+| 19 | Profiles signal (R-22) | 34 |
+| 20 | Semantic-convention indexing (R-23) | 35 |
+| 21 | Query interfaces beyond SQL (R-24) | 36 |
+| - | New in 2026-11-14 review | 4, 5, 7, 8, 9, 12, 15, 22, 24, 25, 28, 29 |

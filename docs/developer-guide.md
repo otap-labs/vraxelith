@@ -50,8 +50,10 @@ cargo fmt --all
 
 1. **Ack => durable per policy.** `Engine::ingest` returns only after the WAL
    commit for its sequence number.
-2. **Visibility = durability.** Snapshots include memtable entries only with
-   `seq <= wal.committed_seq()`.
+2. **Visibility = durability (with `wal_sync = always`).** Snapshots include
+   memtable entries only with `seq <= wal.committed_seq()`. Under
+   `interval`/`Never`, `committed_seq` is the written (not synced) sequence
+   (RISKS R-32).
 3. **Per-stream order (I1).** Sequence assignment and memtable insertion
    happen under `ingest_order`; frozen memtables flush in FIFO order per
    stream. `flushed_seq[stream]` is therefore a prefix watermark.

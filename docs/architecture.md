@@ -11,14 +11,16 @@ and the ADRs in `docs/adr/`. For byte-level and algorithm detail, see
 ## Summary
 
 - **Single node, single process.** One `vraxelith` server owns one data
-  directory on local disk. Distribution is planned (Phase 8), not built.
+  directory on local disk. Distribution is planned (milestone 8+), not
+  built.
 - **Write path:** OTLP request -> auth -> convert to Arrow -> WAL (fsync,
   group commit) -> in-memory memtable -> acknowledge.
 - **Storage:** memtables are flushed to sorted, compressed **Parquet
   segments**; a checksummed **manifest** lists the live segments and is
   replaced atomically.
-- **Read path:** SQL -> DataFusion over a consistent snapshot (memtables +
-  segments), with time and trace-id pruning.
+- **Read path:** SQL -> DataFusion over a consistent snapshot of each table
+  (memtables + segments), with time and trace-id pruning. Snapshots are per
+  table scan, not per query (RISKS R-31).
 - **Background:** one maintenance loop flushes, compacts (size-tiered within
   a time partition) and applies retention (drops whole segments).
 
@@ -187,7 +189,7 @@ Key properties:
 |---|---|
 | Durable acknowledgement | Reply only after the WAL record is fsynced (`wal_sync = always`, the default) |
 | Throughput | Group commit: one fsync covers many concurrent requests |
-| No dirty reads | Queries only see memtable entries with `seq <= committed_seq` |
+| No dirty reads (default) | Queries only see memtable entries with `seq <= committed_seq`; see note below |
 | Ordering | A short `ingest_order` lock assigns the sequence number and inserts into the memtable together |
 | Backpressure | Memtable hard limit -> retryable `RESOURCE_EXHAUSTED` / HTTP 429 |
 | Bad records | Rejected per record and reported via OTLP partial success; the rest is stored |
@@ -202,8 +204,14 @@ stateDiagram-v2
     Flushed --> [*]: removed from memory,<br/>WAL truncated up to the floor
 ```
 
+Note on visibility: with the default `wal_sync = "always"`, `committed_seq`
+is the highest fsynced record, so visible == durable. With `interval` (or the
+WAL-level `Never`), `committed_seq` is the highest **written** record:
+queries can see records that are not yet fsynced and that an OS crash or
+power loss can lose (RISKS R-32).
+
 Queries read both active and frozen memtables, so data is queryable from the
-moment it is durable.
+moment it is committed (durable, with the default policy).
 
 ### 4.3 Flush: memtable -> Parquet segment
 
@@ -252,7 +260,7 @@ sequenceDiagram
     A-->>H: tenant
     H->>Q: session(tenant) - only logs, spans, metrics of this tenant
     Q->>Q: plan SQL (read-only, no DDL/DML/COPY)
-    Q->>E: snapshot(tenant, signal)
+    Q->>E: snapshot(tenant, signal) - once per table scan
     E-->>Q: committed memtable batches + segment handles
     Q->>Q: prune segments by time range and trace-id filter
     Q->>P: scan surviving segments (row-group stats, page index, bloom)
@@ -260,6 +268,11 @@ sequenceDiagram
     Q-->>H: rows (bounded by limits)
     H-->>U: JSON result
 ```
+
+Snapshots are taken **per table scan**, not per query. Each table's snapshot
+is consistent, but a query that reads several tables (for example a join of
+`spans` and `logs`) may see them at slightly different points. Whether
+cross-table queries should share one snapshot is PLAN step 22 (RISKS R-31).
 
 ### 5.2 Pruning pipeline
 
@@ -438,35 +451,54 @@ flowchart LR
 
 ## 11. Architecture by phase
 
-How the architecture was built up, following `PLAN.md`. Phases 0-1 produced
-decisions; phases 2-7 added the code shown above; phase 8 is the planned
-distributed design.
+How the architecture was built up, and what comes next, following
+`PLAN.md`.
+
+- Phases 0-1 produced decisions; phase 2 built the vertical slice.
+- Work then started under the old phases 3-7 (diagrams below show what is
+  built).
+- After the 2026-11-14 external review, the remaining work is ordered into
+  milestones 3A-8+. Milestone 8+ is the planned distributed design.
 
 ```mermaid
 flowchart LR
     p0["0 Research"] --> p1["1 Requirements +<br/>architecture choice"]
     p1 --> p2["2 Vertical slice"]
-    p2 --> p3["3 Reliable engine"]
-    p3 --> p4["4 Indexing +<br/>query pruning"]
-    p4 --> p5["5 Signal<br/>completeness"]
-    p5 --> p6["6 Security +<br/>operations"]
-    p6 --> p7["7 Benchmarks"]
-    p7 --> p8["8 Distributed<br/>(planned)"]
-    p8 --> p9["9 Commercial<br/>readiness"]
+    p2 --> m3a["3A Storage<br/>correctness"]
+    m3a --> m3b["3B OTel<br/>correctness"]
+    m3b --> m4["4 Resource safety +<br/>performance"]
+    m4 --> m5["5 Signal<br/>usability"]
+    m5 --> m6["6 Operational<br/>release"]
+    m6 --> m7["7 Competitive<br/>validation"]
+    m7 --> m8["8+ Expansion<br/>(planned)"]
 ```
 
-| Phase | Status | Architectural result |
+| Milestone | Status | Architectural result or change |
 |---|---|---|
 | 0 | Done | Research on papers, existing systems, storage engines |
 | 1 | Done | Requirements; Candidate D selected |
 | 2 | Done | End-to-end slice: OTLP -> WAL -> memtable -> Parquet -> SQL |
-| 3 | Mostly done | Crash safety: manifest commit point, recovery, compaction, retention |
-| 4 | Started | Time pruning, trace-id filters, Parquet pushdown |
-| 5 | Partial | All OTLP data types stored in three tables |
-| 6 | Partial | TLS, API keys, tenancy, audit, metrics, backup, verify |
-| 7 | Started | In-process benchmark harness |
-| 8 | Not started | Object storage + replication (design below is a plan) |
-| 9 | Not started | No architectural change expected |
+| 3A | In progress | Built: manifest commit point, recovery, compaction, retention. Next: WAL synced watermark, disk-full, explicit format versions |
+| 3B | In progress | Built: `logs`, `spans`, `metrics` tables (coverage: preservation matrix). Next: typed values, scope/resource `schema_url`, series identity |
+| 4 | Started | Built: time pruning, trace-id filters, Parquet pushdown. Next: global memory budget, parallel flush |
+| 5 | Not started | Shared query snapshot, metric functions, cross-signal workflows |
+| 6 | Partial | Built: TLS, API keys, tenancy, audit, metrics, backup, verify. Next: soak, power loss, runbooks |
+| 7 | Not started | Comparisons only; in-process benchmark harness exists |
+| 8+ | Not started | Object storage + replication (design below is a plan) |
+
+Commercialization readiness (old phase 9) is part of 8+; no architectural
+change is expected.
+
+Old phase -> milestone, for the diagrams below:
+
+| Old phase | Diagram below | Continues in milestone |
+|---|---|---|
+| 3 | Reliable single-node engine | 3A |
+| 4 | Indexing and query pruning | 4 |
+| 5 | Signals and tables | 3B, 5 |
+| 6 | Security and operations | 4 (tenant limits), 6 |
+| 7 | Benchmarking | 4 (methodology), 7 |
+| 8 | Distributed | 8+ |
 
 ### Phase 0-1: from research to Candidate D
 
@@ -492,7 +524,7 @@ flowchart LR
     mem --> sql
 ```
 
-### Phase 3: reliable single-node engine
+### Phase 3: reliable single-node engine (now milestone 3A)
 
 Adds the pieces that make crashes safe and keep disk use bounded.
 
@@ -513,7 +545,7 @@ flowchart LR
 Verified by crash-injection tests at 8 points and repeated `kill -9` under
 load (`docs/design/storage-engine.md` Section 7).
 
-### Phase 4: indexing and query pruning
+### Phase 4: indexing and query pruning (now milestone 4)
 
 ```mermaid
 flowchart LR
@@ -531,7 +563,7 @@ flowchart LR
 Open question (ADR-0004): trace-by-id cost at 10^3-10^4 segments per time
 range; a global trace-id index is the planned fallback.
 
-### Phase 5: signals and tables
+### Phase 5: signals and tables (now milestones 3B and 5)
 
 ```mermaid
 flowchart LR
@@ -540,9 +572,13 @@ flowchart LR
     m["OTLP metric data point<br/>gauge, sum, histogram,<br/>exp. histogram, summary"] --> metrics[("metrics<br/>1 row per data point,<br/>series_id")]
 ```
 
-Column-level detail: `docs/design/data-model.md`.
+Column-level detail: `docs/design/data-model.md`. Exactly which OTLP fields
+are preserved, transformed, rejected or omitted:
+[`docs/design/otlp-preservation.md`](design/otlp-preservation.md). The main
+gaps (typed attributes, scope attributes on spans and metrics, `schema_url`)
+are milestone 3B.
 
-### Phase 6: security and operations
+### Phase 6: security and operations (now milestones 4 and 6)
 
 ```mermaid
 flowchart LR
@@ -564,7 +600,7 @@ flowchart LR
     srv --- ops
 ```
 
-### Phase 7: benchmarking
+### Phase 7: benchmarking (now milestones 4 and 7)
 
 ```mermaid
 flowchart LR
@@ -575,11 +611,13 @@ flowchart LR
 ```
 
 The harness is in-process, so network, gRPC decoding and auth costs are not
-measured yet. Competitor comparisons have not been run (`BENCHMARKS.md`).
+measured yet (transport benchmarks: PLAN step 12). Competitor comparisons
+have not been run (`BENCHMARKS.md`); they are milestone 7 and are not
+release gates.
 
-### Phase 8: distributed (planned, not built)
+### Phase 8: distributed (planned, not built; now milestone 8+)
 
-The intended direction from `PLAN.md` step 17. This diagram is a plan, not
+The intended direction from `PLAN.md` step 31. This diagram is a plan, not
 the current system.
 
 ```mermaid
@@ -611,6 +649,7 @@ segments through DataFusion's `object_store` layer.
 | Why this architecture | `docs/architecture-evaluation.md`, `docs/adr/` |
 | Storage engine internals, WAL format, failure scenarios | `docs/design/storage-engine.md` |
 | Table schemas and OTLP mapping | `docs/design/data-model.md` |
+| Field-by-field OTLP preservation | [`docs/design/otlp-preservation.md`](design/otlp-preservation.md) |
 | OTLP protocol behaviour | `docs/design/otlp.md` |
 | Query planning and limits | `docs/design/query.md` |
 | Running the server | `docs/operations.md` |

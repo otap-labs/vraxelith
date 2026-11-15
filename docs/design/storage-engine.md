@@ -13,7 +13,10 @@ Code references are to `crates/vraxelith-wal` and `crates/vraxelith-storage`.
 
 * **Write path:** each accepted OTLP request becomes one WAL record (group-committed fsync),
   then an unsorted append to a per-(tenant, signal) Arrow memtable.
-* **Visibility:** rows become visible to queries exactly when they become durable.
+* **Visibility:** with the default `wal_sync = "always"`, rows become visible to queries
+  exactly when they become durable. With `interval` (or the WAL-level `Never`), they
+  become visible once written, before `fsync` (RISKS R-32).
+* **Snapshots:** taken per table scan, not per query (RISKS R-31).
 * **Flush:** frozen memtables are sorted into time-partitioned Parquet segments. The
   rename of `MANIFEST` is the commit point.
 * **Compaction and retention:** size-tiered merges within a time partition; retention
@@ -216,10 +219,21 @@ bottleneck at the rates measured so far (see `BENCHMARKS.md`).
 ### Visibility (read path)
 
 Memtable entries carry their sequence number. A query snapshot includes only entries
-with `seq <= wal.committed_seq()`.
+with `seq <= wal.committed_seq()`. What "committed" means depends on the sync policy
+(`crates/vraxelith-wal/src/lib.rs`):
 
-Rows become visible exactly when they become durable, so a query can never observe
-data that a crash would take away (no dirty reads).
+| `wal_sync` | `committed_seq` | Can a query see data a crash removes? |
+|---|---|---|
+| `always` (default) | Highest **synced** sequence | No: visible == durable (no dirty reads) |
+| `interval` | Highest **written** sequence | Yes, on OS crash or power loss (1) |
+| `Never` (WAL-level `SyncPolicy`, not in server config) | Highest **written** sequence | Yes, on OS crash or power loss (1) |
+
+1. Records written to the page cache but not yet fsynced are already visible; an OS
+   crash or power loss can lose them (RISKS R-32). A process crash alone does not.
+
+Each table scan takes its own snapshot. A query that reads several tables (for example
+a join of `spans` and `logs`) gets one snapshot per table, not one consistent snapshot
+for the whole query (RISKS R-31, PLAN step 22).
 
 ```mermaid
 flowchart LR

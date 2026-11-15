@@ -46,15 +46,22 @@ metrics, Loki for logs, Tempo for traces) or are general databases with an
 OpenTelemetry schema layered on top. Vraxelith starts from OpenTelemetry
 instead:
 
-- **OTel-native data model.** Logs, traces and metrics keep OTLP semantics
-  (temporality, exemplars, histograms, resource/scope) instead of being
-  flattened to fit another system's model.
+- **Goal: lossless OTel semantics.** Keep OTLP semantics (temporality,
+  exemplars, histograms, resource/scope) instead of flattening them to fit
+  another system's model. This is not complete yet: see
+  [what is preserved today](docs/design/otlp-preservation.md). Main gaps,
+  being fixed in milestone 3B:
+  - attribute values and log bodies are stored as strings (type lost);
+  - scope attributes are not stored for spans and metrics;
+  - resource and scope `schema_url` are not stored.
 - **One engine, all three signals.** One storage format, one SQL query
   layer, one operational model.
 - **Fast trace-by-id on cheap storage.** Per-segment trace filters avoid a
   separate trace index service.
-- **Durable by default.** Data is acknowledged only after `fsync`; crash
-  recovery is tested with fault injection and `kill -9`.
+- **Durable by default.** With the default `wal_sync = "always"`, data is
+  acknowledged and visible to queries only after `fsync`; crash recovery is
+  tested with fault injection and `kill -9`. With `interval`, queries can
+  see records that are not yet fsynced.
 - **Open formats.** Data is stored as standard Parquet, readable by DuckDB,
   Spark or pyarrow.
 - **Rust, single binary.** Predictable memory use and simple deployment.
@@ -63,6 +70,7 @@ instead:
 > [`BENCHMARKS.md`](BENCHMARKS.md) for what has been measured so far and
 > [`RISKS.md`](RISKS.md) for known gaps (for example, attribute values are
 > currently stored as strings, R-07). No competitor benchmarks yet.
+> Priorities are in [`PLAN.md`](PLAN.md).
 > Background: [`docs/research/competitive-analysis.md`](docs/research/competitive-analysis.md).
 
 ## Architecture overview
@@ -86,7 +94,10 @@ flowchart LR
   default) -> memtables -> flushed to Parquet segments recorded in the
   manifest.
 - **Read path:** SQL API -> auth -> DataFusion over a consistent snapshot of
-  memtables and segments.
+  memtables and segments (one snapshot per table scan). With the default
+  `wal_sync = "always"`, queries see only fsynced data; with `interval`,
+  they can also see written but not yet fsynced records that a crash can
+  lose.
 - **Background:** compaction merges segments; retention drops whole expired
   segments.
 
@@ -155,8 +166,9 @@ Production configuration, Docker, backups, and upgrades:
 | [`docs/architecture.md`](docs/architecture.md) | In-depth architecture: components, write/read paths, storage layout, recovery, security, per-phase diagrams |
 | `docs/research` | Literature review, system comparisons, trade-offs, competitive and licence analysis |
 | `docs/design` | Storage engine, query, data model, OTLP behaviour |
+| [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md) | Field-by-field OTLP preservation matrix |
 | `docs/adr` | Architecture decision records |
-| `PLAN.md`, `STATUS.md`, `DECISIONS.md` | Project tracking: plan, status, decisions |
+| `PLAN.md`, `STATUS.md`, `DECISIONS.md` | Project tracking: plan (authoritative priority order), status, decisions |
 | `RISKS.md`, `BENCHMARKS.md`, `PRODUCTION_READINESS.md` | Project tracking: risks, benchmarks, readiness |
 
 ## Development

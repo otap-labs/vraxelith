@@ -36,7 +36,7 @@ Weighted by the requirements (weights sum to 100):
 | C4 | Analytical scans and aggregations (P2, P6) | 15 | Dashboards and ad-hoc analysis |
 | C5 | Storage cost (bytes/event, long retention P5) | 15 | Dominant cost at scale |
 | C6 | High-cardinality filtering (P4) | 10 | Needle lookups on ids |
-| C7 | Path to object storage and distribution | 10 | Phases 8-9 |
+| C7 | Path to object storage and distribution | 10 | Milestone 8+ (planned as phases 8-9 at the time) |
 | C8 | Implementation risk / time to correct milestone | 10 | Small team, correctness first |
 
 ## 2. Candidates
@@ -191,7 +191,7 @@ flowchart LR
    compress it well (delta encodings not enabled yet).
    Specialized layout deferred until benchmarks show the gap (ADR-0005).
 6. **Tiering/objects:** immutable segments + atomic manifest are designed to
-   move to object storage unchanged (Phase 8, PLAN step 17).
+   move to object storage unchanged (milestone 8+, PLAN step 31).
 
 ## 3. Scoring
 

@@ -119,7 +119,9 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.compaction*` | - | Size-tiered compaction within partitions |
 
 1. `always`: fsync before acknowledging. `interval`: acknowledge after
-   write, fsync every `wal_sync_interval`.
+   write, fsync every `wal_sync_interval`. With `interval`, queries can also
+   see records that are written but not yet fsynced; an OS crash or power
+   loss can remove them (RISKS R-32).
 
 ### `query`, `retention`, `logging`
 
@@ -208,22 +210,36 @@ Audit events are logged on the `audit` target:
 
 ## Upgrades
 
-1. Read the release notes for format changes. Every on-disk structure is
-   versioned (see below). A binary refuses to open newer formats.
+1. Read the release notes for format changes. The custom on-disk files
+   carry version headers (see below); a binary refuses to open newer
+   versions of those files.
 2. Take a backup (see [Backup and restore](#backup-and-restore)).
 3. `SIGTERM` the old process and wait for exit. It flushes memtables and
    closes the WAL, so the new version has nothing to replay.
 4. Start the new version; check `/health/ready`.
 
-Versioned on-disk structures:
-
-* WAL segment header and payload
-* manifest envelope
-* Parquet `created_by`
-* trace filter magic
-
 **Rollback:** restore the backup taken in step 2 if the new version wrote
 newer formats.
+
+### Format versioning: current state
+
+| Structure | Version marker | Enforced on open? |
+|---|---|---|
+| WAL segment header and payload | Header version, `converter_version` in payload | Yes (newer/unknown rejected; tested for WAL) |
+| Manifest envelope | `format_version` | Yes (newer rejected) |
+| Trace filter | Magic `VRXTFLT1` | Yes (mismatch rejected) |
+| Parquet segments | `created_by` | No (1) |
+
+1. Parquet `created_by` is a **producer string**, not a compatibility
+   contract. Nothing yet says which table schema a segment uses or which
+   binaries may read it.
+
+What is missing, and scheduled in milestone 3A as PLAN step 4 (RISKS R-30):
+
+* an explicit schema version per table,
+* documented supported-reader rules,
+* migration fixtures (data directories from each released format),
+* rollback tests.
 
 ## Backup and restore
 
@@ -282,11 +298,14 @@ backups.
 
 ## Recovery and troubleshooting
 
+Runbooks for recovery, restore time, disk pressure and upgrades, with
+measurable acceptance criteria, are PLAN step 28 (milestone 6).
+
 | Symptom | Cause | Action |
 |---|---|---|
 | `data directory ... is in use by another process` | Another `vraxelith` holds the lock | Stop the other process |
 | Startup error `WAL corruption ... in <file>` (not the last file) | Media corruption in a sealed WAL segment | See (1) |
-| Startup warning `truncating torn tail` | Crash during a WAL write | None; truncated bytes were never acknowledged |
+| Startup warning `truncating torn tail` | Crash during a WAL write | See (3) |
 | `segment ... has N bytes, manifest says M` | Segment file damaged or replaced | Restore that file from backup; `vraxelith verify` |
 | 503 with `Retry-After` on ingest | Memory budget exceeded or engine read-only | See (2) |
 | Queries return 413 | Result above `query.max_result_rows` | Add `LIMIT` or aggregate |
@@ -295,3 +314,8 @@ backups.
 1. Restore from backup, or (accepting loss) move the damaged WAL file and
    later ones aside.
 2. Check `/health/ready`, disk, `vraxelith_engine_memtable_bytes`.
+3. Normally none: with `wal_sync = "always"`, a torn tail was never
+   acknowledged. Two exceptions: media corruption inside the synced region
+   of the last WAL file is currently also truncated (RISKS R-02, PLAN
+   step 1); and with `interval`, an OS crash can tear records that were
+   already acknowledged (R-32).

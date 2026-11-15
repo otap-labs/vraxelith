@@ -80,7 +80,7 @@ limits of one node's:
 * WAL device, and
 * memory bandwidth.
 
-It is the profile that forces a distributed design (Phase 8).
+It is the profile that forces a distributed design (milestone 8+).
 
 ## 3. Service-level objectives (hypotheses)
 
@@ -146,7 +146,7 @@ Every record has exactly one of these outcomes:
 ### 4.3 Single-node availability
 
 * Availability is bounded by restart time.
-* There is no replication before Phase 8.
+* There is no replication before milestone 8+.
 * Availability SLO on one node: 99.5% monthly, excluding host failures.
 
 ### 4.4 Corruption
@@ -205,11 +205,11 @@ In scope:
 
 Out of scope until later phases:
 
-* OTLP/HTTP JSON
-* OTel-Arrow (OTAP) (PLAN step 18)
-* OTel profiles signal (PLAN step 19)
-* semantic-convention-aware indexing (PLAN step 20)
-* PromQL and other non-SQL query languages (PLAN step 21)
+* OTLP/HTTP JSON (PLAN step 32)
+* OTel-Arrow (OTAP) (PLAN step 33)
+* OTel profiles signal (PLAN step 34)
+* semantic-convention-aware indexing (PLAN step 35)
+* PromQL and other non-SQL query languages (PLAN step 36)
 * full-text inverted index
 * object-storage tier
 * replication

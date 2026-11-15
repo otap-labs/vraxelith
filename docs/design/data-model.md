@@ -12,6 +12,8 @@ Source files:
 * All timestamps are `Timestamp(Nanosecond, "UTC")`. Ids are lowercase hex strings.
 * Attributes are `Map<Utf8, Utf8>`; the original value type is not preserved.
 * Invalid records are rejected individually and reported as OTLP partial success.
+* Field-by-field status (preserved, transformed, rejected, omitted):
+  [otlp-preservation.md](otlp-preservation.md).
 
 ## Contents
 
@@ -254,7 +256,9 @@ Fields of each `exemplars` element:
 3. metric name, type, unit,
 4. key-sorted point attributes.
 
-It is stable across attribute ordering.
+It is stable across attribute ordering. It does not include scope attributes, schema
+URLs, temporality or monotonicity, and hashes rendered (untyped) attribute values, so
+distinct streams can share a `series_id` (RISKS R-25, PLAN step 8).
 
 ## Attributes
 
@@ -267,7 +271,7 @@ Stored as `Map<Utf8, Utf8>`. Query with `attributes['key']`.
 | bytes | Standard base64 |
 | array, key-value list | JSON |
 
-* **The original value type is not preserved** (RISKS R-07).
+* **The original value type is not preserved** (RISKS R-07, PLAN step 6).
 * Duplicate keys (invalid in OTLP) are kept as sent.
 
 ## Validation (rejected -> OTLP partial success)
@@ -291,7 +295,7 @@ Stored as `Map<Utf8, Utf8>`. Query with `attributes['key']`.
 
 * the metric name is empty;
 * the point timestamp is 0 or out of range;
-* a number point has no value;
+* a number point has no value (even when it sets the no-recorded-value flag; RISKS R-27);
 * a histogram's `bucket_counts` length != bounds + 1;
 * an exemplar has bad ids/timestamp.
 
@@ -302,6 +306,7 @@ Other rules:
 
 ## Semantics not (yet) applied
 
-* No delta<->cumulative conversion; temporality is stored per point.
+* No delta<->cumulative conversion; temporality is stored per point (RISKS R-08,
+  PLAN steps 10 and 23).
 * No deduplication of retried requests (at-least-once; RISKS R-04).
 * `StringValueStrindex` (profiles-only) renders as empty.

@@ -115,7 +115,8 @@ Measurement definitions:
     340-410 ms).
   - Flush is currently one task processing streams sequentially, with
     single-threaded sort + zstd per segment.
-  - **Action:** parallelize flush across streams/partitions (PLAN Phase 4).
+  - **Action:** parallelize flush across streams/partitions (PLAN step 15,
+    milestone 4).
 - **CPU per million records rises with 32 tasks** (10.6-22.5 vs 6.7-8.8
   CPU-s). Not yet profiled; candidates are contention on the ingest-order
   lock or runtime overhead.
@@ -184,12 +185,19 @@ Observations:
 
 ## Not yet measured
 
+All results above are **engine** (in-process) benchmarks. PLAN step 12
+(milestone 4) adds the missing methodology: Collector-to-server
+(transport) runs, concurrent signals and queries, cold cache, cardinality
+churn, steady-state flush/compaction debt, result validation for all three
+signals, and a definition of bytes/point (RISKS R-12).
+
 - End-to-end over gRPC/HTTP (network, decode, auth).
 - Cold-cache queries (drop page cache; WSL2 makes this unreliable).
 - Concurrent query throughput; queries during peak ingest.
 - Retention cleanup cost; long-run compaction overhead.
 - Object-storage requests (no object-storage tier yet).
-- Any competitor - Phase 7:
+- Any competitor - milestone 7 (PLAN step 30; product evidence, not a
+  release gate):
   - ClickHouse
   - GreptimeDB
   - OpenObserve
