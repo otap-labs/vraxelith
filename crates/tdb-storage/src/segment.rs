@@ -1,0 +1,329 @@
+//! Immutable segment files.
+//!
+//! A segment is a Parquet file holding rows of one stream (tenant, signal)
+//! from one time partition, sorted by the signal's sort key (see
+//! [`Signal::sort_columns`]). Segments that contain trace ids also get a
+//! sidecar *trace filter*: a binary fuse filter (Graf & Lemire, 2022) over the
+//! 64-bit xxh3 hashes of the distinct trace ids, so trace-by-id lookups can
+//! skip segments without opening their Parquet footer.
+//!
+//! Both files are written to a temporary name, fsynced, then renamed into
+//! place, and the containing directory is fsynced, before the manifest that
+//! references them is published.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow::array::{AsArray, RecordBatch, UInt32Array};
+use arrow::compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch};
+use arrow::datatypes::TimestampNanosecondType;
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::SortingColumn;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::schema::types::ColumnPath;
+use tdb_model::Signal;
+use tdb_model::schema::col;
+use xorf::{BinaryFuse8, BinaryFuse8Ref, DmaSerializable, Filter, FilterRef};
+
+use crate::error::{Error, Result};
+use crate::manifest::sync_dir;
+
+/// Tunables for segment encoding.
+#[derive(Debug, Clone)]
+pub struct SegmentOptions {
+    pub zstd_level: i32,
+    pub max_row_group_rows: usize,
+    pub data_page_rows: usize,
+    /// Write Parquet split-block bloom filters for id columns.
+    pub parquet_bloom_filters: bool,
+}
+
+impl Default for SegmentOptions {
+    fn default() -> Self {
+        Self { zstd_level: 3, max_row_group_rows: 64 * 1024, data_page_rows: 8 * 1024, parquet_bloom_filters: true }
+    }
+}
+
+pub fn trace_id_hash(hex_trace_id: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(hex_trace_id.as_bytes())
+}
+
+/// Sort a batch by the signal's sort key.
+pub fn sort_batch(signal: Signal, batch: &RecordBatch) -> Result<RecordBatch> {
+    if batch.num_rows() <= 1 {
+        return Ok(batch.clone());
+    }
+    let cols: Vec<SortColumn> = signal
+        .sort_columns()
+        .iter()
+        .map(|name| {
+            let values = batch
+                .column_by_name(name)
+                .ok_or_else(|| Error::InvalidArgument(format!("missing sort column {name}")))?
+                .clone();
+            Ok(SortColumn { values, options: Some(SortOptions { descending: false, nulls_first: true }) })
+        })
+        .collect::<Result<_>>()?;
+    let idx = lexsort_to_indices(&cols, None)?;
+    Ok(take_record_batch(batch, &idx)?)
+}
+
+/// Split a batch into time partitions of `partition_ns` nanoseconds.
+pub fn split_by_partition(signal: Signal, batch: &RecordBatch, partition_ns: i64) -> Result<BTreeMap<i64, RecordBatch>> {
+    let ts = batch
+        .column_by_name(signal.time_column())
+        .ok_or_else(|| Error::InvalidArgument("missing time column".into()))?
+        .as_primitive::<TimestampNanosecondType>();
+    let mut groups: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+    for (i, t) in ts.values().iter().enumerate() {
+        groups.entry(t.div_euclid(partition_ns) * partition_ns).or_default().push(i as u32);
+    }
+    if groups.len() == 1 {
+        let (k, _) = groups.pop_first().expect("one group");
+        return Ok(BTreeMap::from([(k, batch.clone())]));
+    }
+    groups
+        .into_iter()
+        .map(|(k, rows)| Ok((k, take_record_batch(batch, &UInt32Array::from(rows))?)))
+        .collect()
+}
+
+pub fn time_bounds(signal: Signal, batch: &RecordBatch) -> Option<(i64, i64)> {
+    let ts = batch.column_by_name(signal.time_column())?.as_primitive::<TimestampNanosecondType>();
+    let min = arrow::compute::min(ts)?;
+    let max = arrow::compute::max(ts)?;
+    Some((min, max))
+}
+
+fn writer_props(signal: Signal, opts: &SegmentOptions, schema: &arrow::datatypes::Schema) -> Result<WriterProperties> {
+    let sorting: Vec<SortingColumn> = signal
+        .sort_columns()
+        .iter()
+        .map(|n| SortingColumn {
+            column_idx: schema.index_of(n).expect("sort column in schema") as i32,
+            descending: false,
+            nulls_first: true,
+        })
+        .collect();
+    let mut b = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(opts.zstd_level)?))
+        .set_max_row_group_row_count(Some(opts.max_row_group_rows))
+        .set_data_page_row_count_limit(opts.data_page_rows)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_sorting_columns(Some(sorting))
+        .set_created_by(format!("telemetry-db {}", env!("CARGO_PKG_VERSION")));
+    if opts.parquet_bloom_filters {
+        for c in [col::TRACE_ID, col::SPAN_ID] {
+            if schema.index_of(c).is_ok() {
+                b = b.set_column_bloom_filter_enabled(ColumnPath::from(c), true);
+            }
+        }
+    }
+    Ok(b.build())
+}
+
+/// `Write` adapter that tracks CRC32C and length of everything written.
+struct CrcWriter<W: Write> {
+    inner: W,
+    crc: u32,
+    len: u64,
+}
+
+impl<W: Write> Write for CrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub struct WrittenFile {
+    pub bytes: u64,
+    pub crc32c: u32,
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
+/// Write `data` produced by `f` to `path` atomically and durably.
+fn write_atomic(path: &Path, f: impl FnOnce(&mut CrcWriter<BufWriter<File>>) -> Result<()>) -> Result<WrittenFile> {
+    let tmp = tmp_path(path);
+    let file = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp).map_err(|e| Error::io(&tmp, e))?;
+    let mut w = CrcWriter { inner: BufWriter::with_capacity(1 << 20, file), crc: 0, len: 0 };
+    f(&mut w)?;
+    w.flush().map_err(|e| Error::io(&tmp, e))?;
+    let (crc, len) = (w.crc, w.len);
+    let file = w.inner.into_inner().map_err(|e| Error::io(&tmp, e.into_error()))?;
+    crate::failpoint!("segment-before-sync");
+    file.sync_all().map_err(|e| Error::io(&tmp, e))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| Error::io(path, e))?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(WrittenFile { bytes: len, crc32c: crc })
+}
+
+/// Write a sorted batch as a Parquet segment at `path`.
+pub fn write_parquet(signal: Signal, batch: &RecordBatch, path: &Path, opts: &SegmentOptions) -> Result<WrittenFile> {
+    let props = writer_props(signal, opts, batch.schema_ref())?;
+    write_atomic(path, |w| {
+        let mut aw = ArrowWriter::try_new(w, batch.schema(), Some(props))?;
+        aw.write(batch)?;
+        aw.close()?;
+        Ok(())
+    })
+}
+
+const FILTER_MAGIC: &[u8; 8] = b"TDBTFLT1";
+
+/// Build the trace-id filter for a batch, if it has any non-null trace ids.
+pub fn build_trace_filter(batch: &RecordBatch) -> Result<Option<Vec<u8>>> {
+    let Some(col) = batch.column_by_name(col::TRACE_ID) else { return Ok(None) };
+    let ids = col.as_string::<i32>();
+    let mut hashes: Vec<u64> = ids.iter().flatten().map(trace_id_hash).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.is_empty() {
+        return Ok(None);
+    }
+    let f = BinaryFuse8::try_from(&hashes)
+        .map_err(|e| Error::InvalidArgument(format!("building trace filter: {e}")))?;
+    let mut out = Vec::with_capacity(8 + 4 + BinaryFuse8::DESCRIPTOR_LEN + f.fingerprints.len());
+    out.extend_from_slice(FILTER_MAGIC);
+    out.extend_from_slice(&(BinaryFuse8::DESCRIPTOR_LEN as u32).to_le_bytes());
+    let mut desc = vec![0u8; BinaryFuse8::DESCRIPTOR_LEN];
+    f.dma_copy_descriptor_to(&mut desc);
+    out.extend_from_slice(&desc);
+    out.extend_from_slice(f.dma_fingerprints());
+    Ok(Some(out))
+}
+
+pub fn write_trace_filter(bytes: &[u8], path: &Path) -> Result<WrittenFile> {
+    write_atomic(path, |w| w.write_all(bytes).map_err(|e| Error::io(path, e)))
+}
+
+/// A loaded trace-id filter.
+#[derive(Debug)]
+pub struct TraceFilter {
+    bytes: Vec<u8>,
+    desc_len: usize,
+}
+
+impl TraceFilter {
+    pub fn load(path: &Path, expected_crc: Option<u32>) -> Result<Self> {
+        let bytes = fs::read(path).map_err(|e| Error::io(path, e))?;
+        if let Some(crc) = expected_crc
+            && crc32c::crc32c(&bytes) != crc
+        {
+            return Err(Error::Corruption(format!("trace filter checksum mismatch: {}", path.display())));
+        }
+        Self::from_bytes(bytes).map_err(|m| Error::Corruption(format!("{}: {m}", path.display())))
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> std::result::Result<Self, &'static str> {
+        if bytes.len() < 12 || &bytes[..8] != FILTER_MAGIC {
+            return Err("bad trace filter header");
+        }
+        let desc_len = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+        if desc_len != BinaryFuse8::DESCRIPTOR_LEN || bytes.len() < 12 + desc_len {
+            return Err("bad trace filter descriptor");
+        }
+        Ok(Self { bytes, desc_len })
+    }
+
+    pub fn may_contain(&self, hex_trace_id: &str) -> bool {
+        let f = BinaryFuse8Ref::from_dma(&self.bytes[12..12 + self.desc_len], &self.bytes[12 + self.desc_len..]);
+        f.contains(&trace_id_hash(hex_trace_id))
+    }
+
+    pub fn size_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// Read a whole segment into memory (used by compaction and integrity checks).
+pub fn read_parquet(path: &Path) -> Result<Vec<RecordBatch>> {
+    let file = File::open(path).map_err(|e| Error::io(path, e))?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(64 * 1024).build()?;
+    reader.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Verify a file's CRC32C against the manifest.
+pub fn verify_crc(path: &Path, expected: u32) -> Result<u64> {
+    use std::io::Read;
+    let mut f = File::open(path).map_err(|e| Error::io(path, e))?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut crc = 0u32;
+    let mut len = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| Error::io(path, e))?;
+        if n == 0 {
+            break;
+        }
+        crc = crc32c::crc32c_append(crc, &buf[..n]);
+        len += n as u64;
+    }
+    if crc != expected {
+        return Err(Error::Corruption(format!("checksum mismatch in {}", path.display())));
+    }
+    Ok(len)
+}
+
+pub fn concat(signal: Signal, batches: &[RecordBatch]) -> Result<RecordBatch> {
+    Ok(concat_batches(&signal.schema(), batches)?)
+}
+
+pub fn batch_bytes(b: &RecordBatch) -> usize {
+    b.get_array_memory_size()
+}
+
+pub type SharedBatch = Arc<RecordBatch>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Array;
+    use tdb_model::{convert_spans, synth};
+
+    #[test]
+    fn trace_filter_has_no_false_negatives() {
+        let (req, ids) = synth::traces_request(1, 500, 3, 1_000, 1_000_000);
+        let b = convert_spans(&req, 0).unwrap().batch;
+        let bytes = build_trace_filter(&b).unwrap().unwrap();
+        let f = TraceFilter::from_bytes(bytes).unwrap();
+        for id in &ids {
+            assert!(f.may_contain(&tdb_model::hex_lower(id)));
+        }
+        let fp = (0..10_000).filter(|i| f.may_contain(&format!("{i:032x}"))).count();
+        assert!(fp < 100, "false positive count {fp}");
+    }
+
+    #[test]
+    fn sort_and_partition() {
+        let (req, _) = synth::traces_request(2, 100, 2, 0, 10_000);
+        let b = convert_spans(&req, 0).unwrap().batch;
+        let parts = split_by_partition(Signal::Traces, &b, 2_500).unwrap();
+        assert!(parts.len() > 1);
+        assert_eq!(parts.values().map(|p| p.num_rows()).sum::<usize>(), b.num_rows());
+        for (start, p) in &parts {
+            let (lo, hi) = time_bounds(Signal::Traces, p).unwrap();
+            assert!(lo >= *start && hi < start + 2_500);
+            let s = sort_batch(Signal::Traces, p).unwrap();
+            let t = s.column_by_name("trace_id").unwrap().as_string::<i32>();
+            assert!((1..t.len()).all(|i| t.value(i - 1) <= t.value(i)));
+        }
+    }
+}
