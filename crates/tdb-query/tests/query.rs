@@ -317,3 +317,22 @@ fn queries_see_consistent_data_during_compaction_and_retention() {
         assert!(!arr[0].column(0).is_null(0));
     });
 }
+
+#[test]
+fn relative_data_dir_is_queryable() {
+    let d = tempfile::tempdir_in(".").unwrap();
+    let rel = d
+        .path()
+        .strip_prefix(std::env::current_dir().unwrap())
+        .unwrap()
+        .to_path_buf();
+    assert!(rel.is_relative());
+    rt().block_on(async {
+        let (e, _) = Engine::open(EngineConfig::new(&rel)).await.unwrap();
+        let (r, ids) = synth::traces_request(1, 3, 2, BASE, 1_000);
+        e.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
+        e.flush(true).await.unwrap();
+        let q = QueryEngine::new(e, QueryConfig::default());
+        assert_eq!(rows(&q.trace("t", &hex_lower(&ids[0])).await.unwrap()), 2);
+    });
+}

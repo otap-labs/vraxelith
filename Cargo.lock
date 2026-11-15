@@ -3368,6 +3368,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdb-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "clap",
+ "libc",
+ "opentelemetry-proto",
+ "prost",
+ "serde",
+ "serde_json",
+ "tdb-model",
+ "tdb-query",
+ "tdb-storage",
+ "tokio",
+]
+
+[[package]]
 name = "tdb-model"
 version = "0.1.0"
 dependencies = [

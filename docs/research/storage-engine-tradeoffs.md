@@ -1,8 +1,8 @@
 # Storage-engine tradeoffs for a Rust-native OpenTelemetry database
 
-Phase 0 research. Scope: storage-engine design questions, answered from primary sources on Apache Pinot, Apache Druid, RocksDB, Cassandra, ScyllaDB, Lucene/Elasticsearch, Quickwit/Tantivy, Parquet, Arrow, DataFusion, and object-storage-native systems (S3, S3 Express One Zone, SlateDB, Neon, WarpStream, turbopuffer). ClickHouse, Loki, Prometheus TSDB, VictoriaMetrics/Mimir, GreptimeDB and OpenObserve are covered in `architecture-comparison.md` and `_refs-systems-a.md`. This document mentions them only where a comparison is needed.
+Phase 0 research. Scope: storage-engine design questions, answered from primary sources on Apache Pinot, Apache Druid, RocksDB, Cassandra, ScyllaDB, Lucene/Elasticsearch, Quickwit/Tantivy, Parquet, Arrow, DataFusion, and object-storage-native systems (S3, S3 Express One Zone, SlateDB, Neon, WarpStream, turbopuffer). ClickHouse, Loki, Prometheus TSDB, VictoriaMetrics/Mimir, GreptimeDB and OpenObserve are covered in `architecture-comparison.md` and `references.md`. This document mentions them only where a comparison is needed.
 
-Citations `[E<n>]` point to `_refs-systems-b.md`.
+Citations `[E<n>]` point to `references.md`.
 
 **Evidence labels.**
 - A sentence with a citation states what that source said when we read it (2026-11).

@@ -1,6 +1,6 @@
 # Competitive Analysis, Market Gaps, Licensing, and OTLP Server Obligations
 
-**Phase:** 0 (research) · **Snapshot date:** 2026-11-13/14 · **Bibliography:** [`_refs-competitive.md`](./_refs-competitive.md)
+**Phase:** 0 (research) · **Snapshot date:** 2026-11-13/14 · **Bibliography:** [`references.md`](./references.md)
 
 ## Conventions
 

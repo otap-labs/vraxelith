@@ -1,0 +1,23 @@
+# Local deployment: `docker compose -f deploy/docker-compose.yml up --build`
+services:
+  tdb:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    environment:
+      TDB_INGEST_KEY: ${TDB_INGEST_KEY:?set TDB_INGEST_KEY (>=16 chars)}
+      TDB_QUERY_KEY: ${TDB_QUERY_KEY:?set TDB_QUERY_KEY (>=16 chars)}
+      TDB_ADMIN_KEY: ${TDB_ADMIN_KEY:?set TDB_ADMIN_KEY (>=16 chars)}
+    volumes:
+      - tdb-data:/var/lib/tdb
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/4318 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+volumes:
+  tdb-data:

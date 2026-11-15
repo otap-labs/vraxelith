@@ -1,6 +1,6 @@
 # Literature Review: Storage, Indexing and Compression for a Rust-native OpenTelemetry Database
 
-Status: Phase 0 (research). Compiled 2026-11-13/14. The bibliography is in [`_refs-papers.md`](./_refs-papers.md); citations below use `[Pn]` labels from that file.
+Status: Phase 0 (research). Compiled 2026-11-13/14. The bibliography is in [`references.md`](./references.md); citations below use `[Pn]` labels from that file.
 
 ## How to read this document
 

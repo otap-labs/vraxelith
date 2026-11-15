@@ -1,7 +1,7 @@
 # Architecture Comparison: Production Observability / Analytics Databases
 
 **Phase:** 0 (research) · **Author role:** storage-engine engineering · **Research window:** 2026-11-13 → 2026-11-14
-**Bibliography:** [`_refs-systems-a.md`](./_refs-systems-a.md) (citations below are `[S<n>]`).
+**Bibliography:** [`references.md`](./references.md) (citations below are `[S<n>]`).
 
 ## 0. How to read this document
 

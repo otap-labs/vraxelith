@@ -1,0 +1,6 @@
+target
+.cargo-home
+.tmp
+.scratch
+.git
+bench-results

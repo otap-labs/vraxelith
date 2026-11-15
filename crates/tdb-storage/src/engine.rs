@@ -385,11 +385,14 @@ pub struct Engine {
 
 impl Engine {
     /// Open the engine, running crash recovery.
-    pub async fn open(cfg: EngineConfig) -> Result<(Arc<Engine>, RecoveryInfo)> {
+    pub async fn open(mut cfg: EngineConfig) -> Result<(Arc<Engine>, RecoveryInfo)> {
         cfg.validate()?;
         let started = Instant::now();
+        create_dir_durable(&cfg.data_dir)?;
+        // Segment paths are handed to the query layer's object store, which
+        // requires absolute paths.
+        cfg.data_dir = fs::canonicalize(&cfg.data_dir).map_err(|e| Error::io(&cfg.data_dir, e))?;
         let dir = cfg.data_dir.clone();
-        create_dir_durable(&dir)?;
         let lock = acquire_lock(&dir)?;
         create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         Manifest::remove_temp(&dir)?;
