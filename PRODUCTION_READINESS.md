@@ -105,12 +105,14 @@ Benchmarks are split in two columns:
    `legacy_wal_without_watermark_falls_back_to_tail_truncation` (format-1
    WAL only), failpoint `wal-watermark-sync`. Cost: see BENCHMARKS.md,
    "Milestone 3B + WAL watermark" (not yet attributed; RISKS R-33).
-4. Second review (R-02): `damaged_newest_watermark_slot_and_damaged_tail_is_an_error`,
-   `damaged_watermark_slot_with_an_intact_log_keeps_every_record`,
+4. Second and third review (R-02): `damaged_newest_watermark_slot_and_damaged_tail_is_an_error`,
+   `damaged_watermark_slot_is_refused_even_when_the_log_looks_intact`,
+   `damaged_watermark_slot_and_truncation_at_a_record_boundary_is_an_error`,
    `lost_watermark_file_in_a_current_wal_is_an_error`; unit tests
    `states_missing_never_written_and_exact`, `slots_alternate_and_newest_wins`,
-   `damaged_slot_makes_the_watermark_uncertain`.
-5. Second review (R-03): `wal_written_by_an_older_converter_is_refused_not_reinterpreted`,
+   `any_damaged_slot_is_corruption`. Any damaged watermark slot refuses startup.
+5. Second and third review (R-03): `wal_written_by_an_older_converter_is_refused_not_reinterpreted`
+   (a refused start leaves the data directory byte-identical),
    `converter_versions_on_replay`,
    `empty_data_directory_with_old_schema_version_is_upgraded`.
 

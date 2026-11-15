@@ -27,10 +27,12 @@ Code references are to `crates/vraxelith-wal` and `crates/vraxelith-storage`.
 * **Conservative recovery:** a damaged watermark slot, or a missing watermark next to
   a format-2 WAL segment with data, makes startup fail rather than truncate data that
   may have been acknowledged.
-* **Converter versions:** WAL payloads of an older converter version are refused on
-  replay (`IncompatibleSchema`), not reinterpreted (RISKS R-03).
-* **Recovery:** check the table schema version, load the manifest, delete orphans,
-  replay the WAL above each stream's `flushed_seq`.
+* **Converter versions:** WAL payloads of an older converter version are refused
+  (`IncompatibleSchema`), not reinterpreted (RISKS R-03).
+* **Recovery:** a read-only preflight first loads the manifest, checks the table schema
+  version and checks every WAL payload is replayable; a refused start changes nothing
+  on disk. Then recovery deletes orphans and replays the WAL above each stream's
+  `flushed_seq`.
 * Every crash point in Section 7 is exercised by a test.
 
 ## Contents
@@ -212,8 +214,10 @@ write cannot damage both. Each slot (little-endian):
 | `Missing` | No `SYNCED` file |
 | `NeverWritten` | All zero |
 | `Exact(w)` | Every written slot valid; `w` is the newest |
-| `Uncertain(w)` | One slot valid (`w`), the other damaged |
-| `WalError::Corruption` | No valid slot and a damaged one, or wrong file length |
+| `WalError::Corruption` | Any written slot damaged (one or both), or wrong file length |
+
+One damaged slot is refused even if the other is valid
+(Section 6, "Why any damaged slot is refused").
 
 The data directory layout and the table schema version are otherwise unchanged; Parquet
 segments carry `vraxelith.schema_version` key-value metadata
@@ -287,7 +291,7 @@ Crash cases:
 |---|---|---|
 | During steps 1-2 | Previous slot | Invalid suffix is above it: truncated (never acknowledged) |
 | Between steps 2 and 4 (slot not written or not synced) | Previous slot | Newer records are synced but were never acknowledged: treated as tail (safe) |
-| In step 3, torn slot write | Previous slot, other slot damaged (`Uncertain`) | Tail after the previous slot is the complete batch of step 2: valid, all records kept |
+| In step 3, torn slot write (only possible without atomic sector writes) | None: one slot damaged | Startup refused (availability cost, no silent loss) |
 | After step 4, before step 5 | New slot | Records kept and replayed; not acknowledged, so the client may retry (R-04) |
 
 Failures: a failed write or `fdatasync` in step 3 or 4 **poisons** the WAL exactly like
@@ -444,25 +448,30 @@ stateDiagram-v2
 ```text
 open(data_dir):
   flock(LOCK) or fail                       # one process per directory
-  delete MANIFEST.tmp
-  manifest = load(MANIFEST) (verify CRC32C) or create empty
-  check table_schema_version == SCHEMA_VERSION
-      (no segments: upgrade in place, persisted after WAL decoding;
+  # read-only preflight: nothing on disk changes before these checks pass
+  manifest = load(MANIFEST) (verify CRC32C), if present
+  check table_schema_version == SCHEMA_VERSION     # no write here
+      (no segments: upgrade needed, persisted after WAL decoding;
        otherwise fail: IncompatibleSchema)
+  check_wal_replayable: scan every WAL segment, decode each payload
+      older converter version -> fail: IncompatibleSchema
+  # recovery: mutations start here
+  delete MANIFEST.tmp
+  no MANIFEST loaded: create empty
   delete files under segments/ not referenced by manifest   # orphans, *.tmp
   check every referenced segment exists with recorded size
   wal.open(min_next_seq = manifest.max_seq + 1):
-      read wal/SYNCED, never create it here: Missing / NeverWritten / Exact / Uncertain
+      read wal/SYNCED, never create it here: Missing / NeverWritten / Exact
+      any written slot damaged -> refuse (corruption)
       scan all WAL files: CRC, length bounds, sequence continuity
       no watermark and a format-2 segment holds data -> refuse (corruption)
-      Uncertain and invalid data after the watermark -> refuse (corruption)
       LAST file: damage below the watermark -> refuse to start (corruption)
                  invalid suffix above it -> truncate (torn, never acknowledged)
                  legacy WAL (all format 1, no watermark) -> truncate, warn
       invalid data elsewhere / gaps -> refuse to start (corruption)
       fsync the previous last segment, create SYNCED if missing,
       move the watermark to the active segment
-  decode every WAL payload: older converter version -> fail: IncompatibleSchema
+  decode every WAL payload
   persist an in-place schema upgrade (only now, after all payloads decoded)
   for record in wal (in seq order):
       if record.seq <= manifest.flushed_seq[record.stream]: skip   # already in segments
@@ -473,17 +482,18 @@ open(data_dir):
 ```mermaid
 flowchart TD
   A["flock(LOCK)"] -->|"already locked"| X1["fail"]
-  A --> B["delete MANIFEST.tmp"]
-  B --> C["load MANIFEST,<br/>verify CRC32C<br/>or create empty"]
-  C --> D["delete unreferenced<br/>files<br/>under segments/"]
-  D --> E["check referenced<br/>segments exist<br/>with recorded size"]
+  A --> C["load MANIFEST,<br/>verify CRC32C"]
   C -->|"segments with another<br/>schema version"| X3["fail:<br/>IncompatibleSchema"]
+  C --> P["read-only scan:<br/>decode every<br/>WAL payload"]
+  P -->|"older converter<br/>version"| X4["fail:<br/>IncompatibleSchema"]
+  P --> B["delete MANIFEST.tmp,<br/>create empty<br/>MANIFEST if none"]
+  B --> D["delete unreferenced<br/>files<br/>under segments/"]
+  D --> E["check referenced<br/>segments exist<br/>with recorded size"]
   E --> F["wal.open: check CRC,<br/>length bounds,<br/>sequence continuity,<br/>watermark"]
   F -->|"invalid suffix of last file<br/>above the watermark"| G["truncate torn tail"]
-  F -->|"damage below the watermark,<br/>invalid data elsewhere or gaps"| X2["refuse to start:<br/>corruption"]
+  F -->|"damage below the watermark,<br/>damaged slot, invalid<br/>data elsewhere or gaps"| X2["refuse to start:<br/>corruption"]
   F -->|"valid"| DC["decode WAL<br/>payloads"]
   G --> DC
-  DC -->|"older converter<br/>version"| X4["fail:<br/>IncompatibleSchema"]
   DC --> R["replay records in<br/>seq order"]
   R -->|"seq within flushed_seq of its stream"| SK["skip"]
   R -->|"otherwise"| IN["convert, push into<br/>memtable<br/>flush if memory is<br/>high"]
@@ -491,6 +501,30 @@ flowchart TD
   IN --> SY
   SY --> SV["serve"]
 ```
+
+### Read-only startup preflight
+
+`Engine::open` runs the compatibility checks before recovery changes anything on disk:
+
+1. load `MANIFEST`;
+2. check the table schema version (`check_schema_version` no longer writes; it returns
+   whether an in-place upgrade is needed);
+3. `check_wal_replayable`: a read-only scan of every WAL segment
+   (`vraxelith_wal::segment_bases` + `scan_segment`) that decodes each payload and
+   returns `IncompatibleSchema` for any converter-version-1 record.
+
+Only then does recovery mutate anything: `MANIFEST.tmp` removal, orphan removal,
+`Wal::open` (truncation, new segment, watermark), replay, and (if needed) persisting the
+schema upgrade.
+
+Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks)
+leaves every file name and byte of the data directory unchanged (the lock file aside,
+which already existed). The previous build can therefore still open it.
+
+Why: previously `Engine::open` called the mutating `Wal::open` (new segment
+`00000000000000000002.wal` in format v2, watermark update) before the converter check.
+A refused start thus changed the WAL, and format-2 segments are unreadable by the old
+build, which undermined "recover with the old build".
 
 ### Last WAL segment: truncate or refuse?
 
@@ -508,17 +542,24 @@ Watermark exact (`Exact`), applied to the segment the watermark names (the last 
 
 Damaged slot:
 
-* Every written slot damaged (no valid slot) -> `WalError::Corruption` (the extent of
-  acknowledged data is unknown).
-* One slot damaged (`Uncertain`): the valid slot is used **only** if the log after it
-  is entirely valid. Then every record is kept and
-  `RecoveryReport.watermark_uncertain = true`.
-* `Uncertain` and any invalid data after the valid slot -> `WalError::Corruption`
-  ("... a slot of the synced watermark is damaged, so recovery cannot prove this data
-  was never acknowledged").
-* Why: an interrupted watermark update happens after the data `fdatasync` of its batch
-  and before any later write. So the tail after the older watermark is always a
-  complete, valid batch; invalid data there means a committed watermark was damaged.
+* Any written slot damaged (neither valid nor all zero), one or both ->
+  `WalError::Corruption` ("a written slot of the synced watermark is damaged; recovery
+  cannot prove which acknowledged WAL records exist").
+* This holds even when the other slot is valid and the log after it looks intact.
+  There is no override; the operator treats it as storage corruption (restore from
+  backup, investigate the disk).
+
+Why any damaged slot is refused:
+
+* Valid records after the remaining slot do **not** prove the log is complete. The
+  third review round reproduced this: acknowledge 2 records, damage the newest slot,
+  truncate the WAL exactly after record one (a record boundary). The log after the
+  older slot looked valid, so the previous rule accepted it and lost record two.
+* Each slot is 44 bytes inside one sector-aligned 4 KiB block. On devices with atomic
+  sector writes (the assumption PostgreSQL makes for `pg_control`), a crash during an
+  update does not tear a slot, so a damaged slot means corruption.
+* Two alternating slots are kept so that, on devices **without** atomic sector writes, a
+  torn update is detected (refused) rather than misread.
 
 Missing vs legacy:
 
@@ -536,17 +577,13 @@ flowchart TD
   B -->|"missing or<br/>never written"| V{"v2 segment<br/>with data?"}
   V -->|"yes"| X["refuse:<br/>corruption"]
   V -->|"no, legacy"| L["warn, truncate<br/>invalid tail"]
-  B -->|"no valid slot,<br/>one damaged"| X
-  B -->|"damaged slot"| U{"tail after<br/>it clean?"}
-  U -->|"yes"| K["keep all<br/>records"]
-  U -->|"no"| X
+  B -->|"any written<br/>slot damaged"| X
   B -->|"exact"| D{"names a<br/>segment newer<br/>than last?"}
   D -->|"yes"| X
   D -->|"no"| E{"damage below<br/>watermark?"}
   E -->|"yes"| X
   E -->|"no"| T["truncate any<br/>suffix above it"]
   T --> OK["continue<br/>recovery"]
-  K --> OK
   L --> OK
 ```
 
@@ -582,11 +619,11 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F12 | Corruption of an acknowledged record in the active WAL segment | Damage below the watermark | Startup refuses with corruption error (not truncated) |
 | F13 | Between data fsync and watermark fsync | Records synced, watermark not advanced | Previous slot in force; tail treated as unacknowledged (it was never acknowledged) |
 | F14 | Watermark write or fsync fails | Unknown | WAL poisoned -> engine read-only, as F8 (1) |
-| F15 | Watermark slot damaged (e.g. torn slot write), log intact | One slot damaged | All records kept (`watermark_uncertain`) |
+| F15 | Watermark slot damaged (committed slot, or torn slot write without atomic sector writes); log looks intact, even if truncated at a record boundary | One slot damaged | Startup refuses with corruption error (availability cost, no silent loss) |
 | F16 | Committed watermark slot damaged, plus damaged data after the other slot | One slot damaged, invalid tail | Startup refuses with corruption error (not truncated) |
 | F17 | `SYNCED` deleted or zeroed in a current (format 2) WAL with data | Watermark missing / never written | Startup refuses with corruption error |
 | F18 | Legacy WAL (all segments format 1), no `SYNCED` | Invalid tail possible | Tail truncated with a warning; `SYNCED` created |
-| F19 | WAL written by converter version 1, data directory upgraded | Old payloads in WAL | `IncompatibleSchema`; manifest keeps its old table schema version |
+| F19 | WAL written by converter version 1, data directory upgraded | Old payloads in WAL | `IncompatibleSchema` from the read-only preflight; data directory left byte-identical |
 
 (1) Restart recovers from disk.
 
@@ -608,7 +645,7 @@ Tests per scenario:
 | F12 | `corrupt_last_acknowledged_record_in_active_segment_is_an_error`, `bit_flip_in_acknowledged_records_is_reported` |
 | F13 | `truncation_is_recovered_above_the_watermark_and_reported_below`, `slots_alternate_and_newest_wins` (unit: newest valid slot wins) |
 | F14 | `io_failures_poison_the_wal_and_recovery_keeps_acked_records` (failpoint `wal-watermark-sync`) |
-| F15 | `damaged_watermark_slot_with_an_intact_log_keeps_every_record`, `damaged_slot_makes_the_watermark_uncertain` (unit) |
+| F15 | `damaged_watermark_slot_is_refused_even_when_the_log_looks_intact`, `damaged_watermark_slot_and_truncation_at_a_record_boundary_is_an_error`, `any_damaged_slot_is_corruption` (unit) |
 | F16 | `damaged_newest_watermark_slot_and_damaged_tail_is_an_error` |
 | F17 | `lost_watermark_file_in_a_current_wal_is_an_error` (deleted and all-zero cases), `states_missing_never_written_and_exact` (unit) |
 | F18 | `legacy_wal_without_watermark_falls_back_to_tail_truncation` |

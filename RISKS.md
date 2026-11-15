@@ -101,12 +101,8 @@ Short form. Full description and mitigation for each risk are in
   watermark, so acknowledged records could be truncated (reproduced: ack 2
   records, damage newest slot + 2nd record -> startup succeeded, 1 record
   kept, 30 bytes truncated). Fixed:
-  - each slot is empty (all zero), valid, or damaged; `watermark::read`
-    returns `Missing`, `NeverWritten`, `Exact(w)` or `Uncertain(w)` (one
-    valid, one damaged); no valid slot and a damaged one -> corruption;
-  - `Uncertain`: the valid slot is used only if the log after it is
-    entirely valid (an interrupted update always leaves a complete, valid
-    batch there); otherwise `WalError::Corruption`;
+  - each slot is empty (all zero), valid, or damaged; a damaged slot no
+    longer falls back silently (final rule: third review, below);
   - WAL segment `FORMAT_VERSION` bumped 1 -> 2 ("written by a
     watermark-aware build"; readers accept 1..=2). `SYNCED` missing or never
     written while a format-2 segment holds data -> `WalError::Corruption`;
@@ -114,6 +110,23 @@ Short form. Full description and mitigation for each risk are in
   - only a WAL whose segments are all format 1 falls back to tail
     truncation, with a warning; `SYNCED` is then created.
   - Deleting `SYNCED` is no longer a workaround for a current WAL.
+- **Third review:** found the remaining case. Ack 2 records, damage the
+  newest `SYNCED` slot, truncate the WAL exactly after record one (a record
+  boundary) -> the log after the older slot looked valid, so startup
+  succeeded and record two was lost. Valid records after the remaining slot
+  do not prove the log is complete. Fixed:
+  - `watermark::read` returns only `Missing`, `NeverWritten` (all zero) or
+    `Exact(w)`;
+  - any damaged written slot (one or both) -> `WalError::Corruption` ("a
+    written slot of the synced watermark is damaged; recovery cannot prove
+    which acknowledged WAL records exist"). No automatic override exists;
+    operators treat it as storage corruption and restore from backup;
+  - rationale: each slot is 44 bytes inside one sector-aligned 4 KiB block,
+    so a crash during an update does not tear it on devices with atomic
+    sector writes (the assumption PostgreSQL makes for `pg_control`); a
+    damaged slot therefore means corruption. The two alternating slots make
+    a torn update on devices without atomic sector writes detected (startup
+    refused: an availability cost, no silent loss) rather than misread.
 - **Tests:**
   - `corrupt_last_acknowledged_record_in_active_segment_is_an_error` (the
     acceptance test);
@@ -121,14 +134,16 @@ Short form. Full description and mitigation for each risk are in
     and `bit_flip_in_acknowledged_records_is_reported`;
   - `watermark_pointing_at_a_missing_segment_is_an_error`;
   - `damaged_newest_watermark_slot_and_damaged_tail_is_an_error` (the
-    reviewer's reproduction),
-    `damaged_watermark_slot_with_an_intact_log_keeps_every_record`;
+    second reviewer's reproduction),
+    `damaged_watermark_slot_is_refused_even_when_the_log_looks_intact`,
+    `damaged_watermark_slot_and_truncation_at_a_record_boundary_is_an_error`
+    (the third reviewer's reproduction);
   - `lost_watermark_file_in_a_current_wal_is_an_error` (deleted and
     all-zero cases), `legacy_wal_without_watermark_falls_back_to_tail_truncation`
     (format-1 segment);
   - unit tests `states_missing_never_written_and_exact`,
     `slots_alternate_and_newest_wins`,
-    `damaged_slot_makes_the_watermark_uncertain`;
+    `any_damaged_slot_is_corruption`;
   - failpoint `wal-watermark-sync` in
     `io_failures_poison_the_wal_and_recovery_keeps_acked_records`.
 - **Residual:** one extra small `fdatasync` per group commit. (benchmark of
@@ -154,12 +169,29 @@ Short form. Full description and mitigation for each risk are in
     flushes);
   - the in-place schema upgrade of a data directory without segments is
     persisted only after every WAL payload decoded with the current
-    converter version, so a failed open leaves `table_schema_version`
-    unchanged.
+    converter version.
+- **Third review:** `Engine::open` called the mutating `Wal::open` (new
+  segment `00000000000000000002.wal` in format v2, watermark update) before
+  the converter check, so a refused start changed the WAL, and format-2
+  segments are unreadable by the old build. Fixed:
+  - a read-only startup preflight runs first: load `MANIFEST`, check the
+    table schema version (`check_schema_version` no longer writes), and
+    `check_wal_replayable` (scans every WAL segment via
+    `vraxelith_wal::segment_bases` + `scan_segment`, decodes each payload,
+    returns `IncompatibleSchema` for any converter-version-1 record);
+  - only then does recovery mutate anything (`MANIFEST.tmp` removal, orphan
+    removal, `Wal::open`, replay, schema upgrade);
+  - a refused start leaves the data directory byte-identical (every file
+    name and byte, lock file aside), so the previous build can still open
+    it.
 - **Tests:** `converter_versions_on_replay` (unit),
-  `wal_written_by_an_older_converter_is_refused_not_reinterpreted` (v1
-  WAL-only directory with a mixed request incl. a staleness marker ->
-  `IncompatibleSchema`, manifest stays version 1),
+  `wal_written_by_an_older_converter_is_refused_not_reinterpreted` (builds
+  a directory exactly as the previous build leaves it: table schema 1,
+  format-1 WAL segments with a mixed request incl. a staleness marker, no
+  `SYNCED`, a `MANIFEST.tmp` crash leftover -> `IncompatibleSchema`; then
+  the full file tree is byte-identical, every WAL segment is still format 1
+  and scans cleanly, and no `SYNCED` was created; the test fails with the
+  preflight disabled),
   `empty_data_directory_with_old_schema_version_is_upgraded` (a truly empty
   v1 directory still upgrades).
 

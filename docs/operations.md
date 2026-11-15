@@ -167,8 +167,10 @@ echo -n "$KEY" | vraxelith hash-key    # sha256 of an existing key
   from damage to acknowledged records (startup refused).
 * Recovery is conservative: if it cannot prove that discarded data was never
   acknowledged, startup fails instead of truncating.
-  * One damaged `SYNCED` slot: startup succeeds only if the WAL after the
-    other slot is entirely valid (then every record is kept).
+  * Any damaged `SYNCED` slot (one or both): startup fails, even if the other
+    slot is valid and the WAL looks intact. Valid records after the remaining
+    slot do not prove the log is complete (it could be cut at a record
+    boundary). Treat it as storage corruption (troubleshooting note (5)).
   * `SYNCED` missing or all zero while a WAL file of format version 2
     (written by a watermark-aware build) holds data: startup fails.
     **Deleting `SYNCED` is not a workaround**; it is detected.
@@ -272,8 +274,13 @@ Reader rule, applied when the server opens `data_dir`:
 
 1. The upgrade is persisted only after all WAL payloads decoded with the
    current `converter_version`. A WAL record written by an older converter
-   version fails startup with `IncompatibleSchema`, and `table_schema_version`
-   stays unchanged (see the troubleshooting table, note (7)).
+   version fails startup with `IncompatibleSchema` (see the troubleshooting
+   table, note (7)).
+
+Both checks run in a read-only startup preflight, before recovery changes
+anything on disk. A refused start (`IncompatibleSchema`) leaves every file
+name and byte of the data directory unchanged (the lock file aside), so the
+previous build can still open it.
 
 * **A version-1 data directory with segments cannot be opened by this
   build.** No migration exists yet.
@@ -288,7 +295,7 @@ Reader rule, applied when the server opens `data_dir`:
 |---|---|---|
 | WAL segment header | `format_version` (writes 2, reads 1..=2) | Yes (newer/unknown rejected; tested for WAL) |
 | WAL payload | `converter_version` | Yes (older -> `IncompatibleSchema`; newer/unknown -> corruption) |
-| WAL synced watermark (`wal/SYNCED`) | Magic `VRXSYNC1` per slot | Yes (no valid slot -> refused; one damaged slot -> see [Recovery](#recovery-and-troubleshooting)) |
+| WAL synced watermark (`wal/SYNCED`) | Magic `VRXSYNC1` per slot | Yes (any damaged slot -> refused; see [Recovery](#recovery-and-troubleshooting)) |
 | Manifest envelope | `format_version` | Yes (newer rejected) |
 | Table schema (manifest) | `table_schema_version` (absent => 1) | Yes (reader rule above) |
 | Segment entries (manifest) | `schema_version` (absent => 1) | Recorded |
@@ -371,8 +378,7 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | Startup error `WAL corruption ... in <file>` (not the last file) | Media corruption in a sealed WAL segment | See (1) |
 | Startup error `WAL corruption in <last .wal file> ...: ... inside the synced region ...: acknowledged records are damaged` (or `... are missing`) | Acknowledged records in the last WAL file are damaged or truncated | See (4) |
 | Startup error `WAL corruption in .../wal/SYNCED ...: synced watermark refers to WAL segment N which does not exist` | The newest WAL file was deleted or lost | See (4) |
-| Startup error `WAL corruption in .../wal/SYNCED ...: every written slot of the synced watermark is damaged ...` (or `... has the wrong length`) | Damaged `SYNCED` file | See (5) |
-| Startup error `WAL corruption in <.wal file> ...: ...; a slot of the synced watermark is damaged, so recovery cannot prove this data was never acknowledged` | One `SYNCED` slot damaged and invalid WAL data after the other | See (5) |
+| Startup error `WAL corruption in .../wal/SYNCED ...: a written slot of the synced watermark is damaged; recovery cannot prove which acknowledged WAL records exist` (or `... has the wrong length`) | Damaged `SYNCED` file (one or both slots): storage corruption | See (5) |
 | Startup error `WAL corruption in .../wal/SYNCED ...: the synced watermark is missing or was never written, but segment ... was written by a watermark-aware build and holds data ...` | `SYNCED` deleted, lost or zeroed | See (5) |
 | Startup warning `WAL segments predate the synced watermark (format version 1) ...` | Legacy WAL written before the watermark existed | None; `SYNCED` is created on open |
 | Startup error `incompatible data directory: a WAL record was written by converter version 1 ...` | WAL written by an older build, not drained | See (7) |
@@ -393,14 +399,17 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
    silently drop it. Investigate the media (`dmesg`, SMART, filesystem
    errors), then restore from backup. Accepting loss instead (moving WAL
    files aside) loses acknowledged records.
-5. Acknowledged WAL data may be damaged, or its extent is unknown.
-   Investigate the media (disk) and restore from backup. Deleting `SYNCED`
-   does not help: a missing watermark next to a format-2 WAL is detected.
+5. Acknowledged WAL data may be damaged, or its extent is unknown. Treat it
+   as storage corruption: investigate the media (disk) and restore from
+   backup. No automatic override exists. Deleting `SYNCED` does not help: a
+   missing watermark next to a format-2 WAL is detected.
 6. Run the build that wrote the data, or start this build from an empty data
    directory (see [Table schema version](#table-schema-version)). No
    migration exists yet.
 7. Old WAL records are refused, not reinterpreted: the new converter could
    accept records the old one rejected. Recover with the build that wrote
    the WAL and shut it down cleanly (`SIGTERM`; this flushes the WAL), then
-   start this build. Or start from an empty data directory. A failed start
-   leaves `table_schema_version` unchanged.
+   start this build. Or start from an empty data directory. The refused
+   start is detected by a read-only preflight and leaves the data directory
+   untouched (every file name and byte, lock file aside), so the old build can
+   still open it.

@@ -76,6 +76,10 @@ stateDiagram-v2
   could accept records the old one rejected (e.g. a no-recorded-value point) and so
   change the acknowledged dataset. The old build must drain its WAL first (a clean
   shutdown flushes).
+* The check runs in a read-only startup preflight (`check_wal_replayable`), before
+  recovery mutates anything. A refused start therefore leaves every file name and byte
+  of the data directory unchanged (lock file aside), so the previous build can still
+  open it (RISKS R-03).
 
 ## Synced watermark
 
@@ -108,8 +112,10 @@ Each slot is classified as:
 | `Missing` | No `SYNCED` file |
 | `NeverWritten` | File is all zero |
 | `Exact(w)` | Every written slot is valid |
-| `Uncertain(w)` | One slot valid, the other damaged |
-| (error) | No valid slot, and a written slot is damaged -> `WalError::Corruption` |
+| (error) | Any written slot is damaged (one or both) -> `WalError::Corruption` |
+
+A single damaged slot is refused even when the other slot is valid and the log after it
+looks intact (see "Why a damaged slot is refused" below).
 
 Byte layout: `docs/design/storage-engine.md` Section 2.
 
@@ -134,8 +140,9 @@ sequenceDiagram
   covers it.
 * Crash between steps 2 and 4: the previous slot is in force. The newer records are
   synced but were never acknowledged, so treating them as a tail is safe.
-* A torn write in step 3 leaves that slot damaged (`Uncertain`). The tail after the
-  older slot is then the complete, synced batch of step 2, and it is kept.
+* A torn write in step 3 is only possible on a device without atomic sector writes. It
+  leaves that slot damaged, and the next startup refuses (availability cost, no silent
+  loss).
 * A failure in step 3 or 4 poisons the WAL like a failed data `fsync`.
 * `Interval` and `Never` also advance the watermark on each sync (so damage below it is
   detected), but acknowledgements do not wait for it (RISKS R-32 unchanged).
@@ -157,21 +164,31 @@ detected rather than silently replaced.
 | `Exact`: invalid record, or file shorter than the watermark offset, **below** the watermark | `WalError::Corruption` (acknowledged records damaged / missing) |
 | `Exact`: invalid suffix **above** the watermark | Torn tail, truncated |
 | Watermark names a segment newer than the last one on disk | `WalError::Corruption` |
-| Every written slot damaged (no valid slot) | `WalError::Corruption` |
-| `Uncertain`: log after the valid slot entirely valid | All records kept (`RecoveryReport.watermark_uncertain = true`) |
-| `Uncertain`: any invalid data after the valid slot | `WalError::Corruption` (1) |
+| Any written slot damaged (one or both), whatever the log looks like | `WalError::Corruption` (1) |
 | `Missing` or `NeverWritten`, and a format-2 segment holds data | `WalError::Corruption` (2) |
 | `Missing` or `NeverWritten`, all segments format 1 (legacy WAL) | Truncate invalid tail of last segment, with a warning; `SYNCED` then created |
 
-1. An interrupted watermark update happens after the data `fdatasync` of its batch and
-   before any later write, so the tail after the older watermark is always a complete,
-   valid batch. Invalid data there means a committed watermark slot was damaged, and
-   recovery cannot prove the data was never acknowledged.
+1. Error text: "a written slot of the synced watermark is damaged; recovery cannot prove
+   which acknowledged WAL records exist". See the next section for why.
 2. A watermark-aware build wrote that segment, so the file was lost, not legitimately
    absent: acknowledged records cannot be told apart from a torn tail. Deleting
    `SYNCED` is therefore not a way to force truncation.
 
 Decision flow and crash cases: `docs/design/storage-engine.md` Sections 6 and 7.
+
+### Why a damaged slot is refused
+
+* Valid records after the remaining slot do **not** prove the log is complete. The third
+  review round reproduced this: acknowledge 2 records, damage the newest slot, truncate
+  the WAL exactly after record one (a record boundary). The log after the older slot
+  looked valid, so the previous rule accepted it and lost record two.
+* Each slot is 44 bytes inside one sector-aligned 4 KiB block. On devices with atomic
+  sector writes (the assumption PostgreSQL makes for `pg_control`), a crash during an
+  update does not tear a slot, so a damaged slot means corruption.
+* Two alternating slots are kept so that, on devices **without** atomic sector writes, a
+  torn update is detected (and refused) rather than misread.
+* Operator action: treat it as storage corruption; restore from backup and investigate
+  the disk. No automatic override exists.
 
 ### Cost
 

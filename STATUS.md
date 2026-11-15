@@ -28,7 +28,7 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --all-features` | 82 tests pass |
+| `cargo test --workspace --all-features` | 83 tests pass |
 | `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
@@ -45,6 +45,9 @@ The tests include:
 - a `kill -9` test of the real binary that passed 4 separate runs.
 
 ## Bugs found and fixed by testing and review
+
+The third review round found two remaining cases, in bugs 4 and 5 below;
+both are fixed.
 
 1. **Relative `data_dir` broke queries on flushed segments** (object store
    needs absolute paths).
@@ -66,28 +69,44 @@ The tests include:
      older slot and truncated an invalid tail. Reproduced: ack 2 records,
      damage the newest slot and the 2nd record -> startup succeeded, 1
      record kept, 30 bytes truncated.
-   - Fix: a damaged slot makes the watermark `Uncertain`; the other slot is
-     used only if the log after it is entirely valid, otherwise startup
-     fails with corruption. WAL segment format version 2 marks a
+   - The third review found a remaining case: ack 2 records, damage the
+     newest slot, truncate the WAL exactly after record one (a record
+     boundary) -> the log after the older slot looked valid, so startup
+     succeeded and record two was lost.
+   - Final fix: any damaged written watermark slot (one or both) fails
+     startup with corruption; no damaged slot is ever accepted. Slots are
+     44 bytes in one sector-aligned 4 KiB block, so with atomic sector writes
+     a damaged slot means corruption. WAL segment format version 2 marks a
      watermark-aware build: a missing or never-written `SYNCED` next to a
      format-2 segment with data is corruption; only all-format-1 WALs fall
      back to tail truncation.
    - Regression tests: `damaged_newest_watermark_slot_and_damaged_tail_is_an_error`,
-     `damaged_watermark_slot_with_an_intact_log_keeps_every_record`,
+     `damaged_watermark_slot_is_refused_even_when_the_log_looks_intact`,
+     `damaged_watermark_slot_and_truncation_at_a_record_boundary_is_an_error`,
      `lost_watermark_file_in_a_current_wal_is_an_error`,
-     `legacy_wal_without_watermark_falls_back_to_tail_truncation`.
-   - Found by the second review.
+     `legacy_wal_without_watermark_falls_back_to_tail_truncation`;
+     unit test `any_damaged_slot_is_corruption`.
+   - Found by the second review; the remaining case by the third review.
 5. **Converter-v1 WAL replay could resurrect rejected records** (R-03).
    - Replaying converter-v1 WAL requests with converter v2 could accept
      records v1 rejected (e.g. a no-recorded-value point), changing the
      acknowledged dataset.
-   - Fix: older converter versions are refused with `IncompatibleSchema`;
-     the in-place schema upgrade is persisted only after every WAL payload
-     decoded, so a failed open leaves `table_schema_version` unchanged.
-   - Regression tests: `wal_written_by_an_older_converter_is_refused_not_reinterpreted`,
+   - The third review found a remaining case: `Engine::open` ran the
+     mutating `Wal::open` (new format-2 segment, watermark update) before
+     the converter check, so a refused start changed the WAL and the old
+     build could no longer read it.
+   - Final fix: older converter versions are refused with
+     `IncompatibleSchema` by a read-only startup preflight (load `MANIFEST`,
+     check the table schema version, `check_wal_replayable`) that runs
+     before recovery mutates anything. A refused start leaves every file
+     name and byte of the data directory unchanged (lock file aside), so the
+     previous build can still open it. The in-place schema upgrade is still
+     persisted only after every WAL payload decoded.
+   - Regression tests: `wal_written_by_an_older_converter_is_refused_not_reinterpreted`
+     (asserts the file tree is byte-identical after the refused start),
      `converter_versions_on_replay`,
      `empty_data_directory_with_old_schema_version_is_upgraded`.
-   - Found by the second review.
+   - Found by the second review; the remaining case by the third review.
 
 ## Most important next steps
 

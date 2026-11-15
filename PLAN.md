@@ -110,11 +110,12 @@ format-version contract before 3B changes the stored schema.
      the WAL. Acceptance test
      `corrupt_last_acknowledged_record_in_active_segment_is_an_error` passes.
      Details: ADR-0002, `docs/design/storage-engine.md`.
-   - Done (second review): recovery is conservative. A damaged slot is used
-     only if the log after the other slot is entirely valid; a missing or
-     never-written `SYNCED` next to a format-2 WAL segment with data is
-     corruption; only all-format-1 (legacy) WALs fall back to tail
-     truncation. WAL segment `FORMAT_VERSION` is now 2.
+   - Done (second and third review): recovery is conservative. Any damaged
+     watermark slot refuses startup (valid records after the other slot do
+     not prove the log is complete); a missing or never-written `SYNCED`
+     next to a format-2 WAL segment with data is corruption; only
+     all-format-1 (legacy) WALs fall back to tail truncation. WAL segment
+     `FORMAT_VERSION` is now 2.
    - Persist how far the WAL is known to be synced, so corruption inside
      synced data is reported, not truncated.
    - Specify crash ordering between WAL data and the synced watermark,

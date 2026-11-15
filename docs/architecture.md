@@ -330,9 +330,9 @@ its table schema version (`vraxelith.schema_version` metadata; currently 2).
 
 The synced watermark records how far the active WAL segment is known to be
 fsynced. Recovery uses it to tell a torn tail (truncated) from damage to
-acknowledged records (reported). Recovery is conservative: a damaged
-watermark slot (unless the log after the other slot is entirely valid), or a
-missing watermark next to a format-2 WAL segment with data, fails startup.
+acknowledged records (reported). Recovery is conservative: any damaged
+watermark slot (even if the other slot is valid and the log looks intact), or
+a missing watermark next to a format-2 WAL segment with data, fails startup.
 Details: `docs/design/storage-engine.md` and ADR-0002.
 
 ### Segment life cycle
@@ -385,13 +385,15 @@ What happens at startup, including after a crash or `kill -9`.
 ```mermaid
 flowchart TD
     a["flock LOCK"] -->|"held by another process"| x1["fail"]
-    a --> b["delete MANIFEST.tmp"]
-    b --> c["load MANIFEST<br/>(verify CRC32C)"]
+    a --> c["load MANIFEST<br/>(verify CRC32C)"]
     c -->|"segments with another<br/>schema version"| x3["refuse to start:<br/>IncompatibleSchema"]
-    c --> d["delete segment files<br/>not in MANIFEST"]
+    c --> p["read-only scan:<br/>decode every<br/>WAL payload"]
+    p -->|"older converter<br/>version"| x3
+    p --> b["delete MANIFEST.tmp"]
+    b --> d["delete segment files<br/>not in MANIFEST"]
     d --> e["scan WAL: CRC,<br/>lengths, sequence<br/>continuity,<br/>synced watermark"]
     e -->|"torn tail of last file<br/>above the watermark"| t["truncate tail<br/>(never acknowledged)"]
-    e -->|"damage below the watermark<br/>or corruption elsewhere"| x2["refuse to start"]
+    e -->|"damage below the watermark,<br/>damaged watermark slot<br/>or corruption elsewhere"| x2["refuse to start"]
     e --> r["replay records with<br/>seq > flushed_seq of<br/>their stream"]
     t --> r
     r --> s["fsync WAL, start<br/>serving"]
@@ -401,6 +403,10 @@ The guarantee: every acknowledged record is present exactly once after
 restart (process crash), or recovery fails with an explicit corruption
 error if acknowledged WAL records were damaged. Power-loss durability is not yet verified (RISKS
 R-01).
+
+The schema and converter checks (the first three steps after the lock) are read-only.
+A refused start (`IncompatibleSchema`) therefore leaves every file name and byte of the
+data directory unchanged (the lock file aside), so the previous build can still open it.
 
 ---
 
