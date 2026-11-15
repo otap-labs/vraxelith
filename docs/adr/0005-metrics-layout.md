@@ -4,23 +4,35 @@
 
 ## Decision
 
-Metric data points are rows in a `metrics` table with one row per data point,
-all OTel point types in one schema (number, histogram, exponential histogram,
-summary, exemplars), temporality and monotonicity preserved. `series_id` =
-xxh3 over canonicalized resource attributes, scope, metric name, type, unit,
-and point attributes. Segments are sorted by `(metric_name, series_id,
-timestamp)` so each series is contiguous and Parquet's dictionary/RLE and
-delta encodings apply.
+Metric data points are rows in a `metrics` table, one row per data point:
+
+* All OTel point types share one schema: number, histogram, exponential histogram,
+  summary, exemplars.
+* Temporality and monotonicity are preserved.
+* `series_id` = xxh3 over canonicalized:
+  * resource attributes,
+  * scope,
+  * metric name, type, unit,
+  * point attributes.
+* Segments are sorted by `(metric_name, series_id, timestamp)`. So each series is
+  contiguous, and Parquet's dictionary/RLE and delta encodings apply.
+
+Column details: `docs/design/data-model.md`.
 
 ## Why not a Gorilla/Prometheus-style series store now?
 
-It would add a second storage engine (series index, chunk format, head
-block, its own WAL/checkpoint semantics). The research shows Prometheus
-reaches ~1–2 bytes/sample (project-reported); we will measure our bytes per
-point and series-query latency and adopt a specialized layout only if the
-gap matters for the target profiles.
+It would add a second storage engine:
+
+* series index,
+* chunk format,
+* head block,
+* its own WAL/checkpoint semantics.
+
+The research shows Prometheus reaches ~1-2 bytes/sample (project-reported). We will
+measure our bytes per point and series-query latency. We adopt a specialized layout
+only if the gap matters for the target profiles.
 
 ## Consequences
 
-* No delta→cumulative conversion or rate() semantics at ingest; temporality is
+* No delta->cumulative conversion or rate() semantics at ingest. Temporality is
   stored, and correct aggregation is the query's responsibility (RISKS R-08).

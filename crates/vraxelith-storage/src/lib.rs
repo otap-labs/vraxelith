@@ -2,9 +2,9 @@
 //!
 //! See `docs/design/storage-engine.md` for the full design. In short:
 //!
-//! * **Write path**: OTLP request → validate/convert to Arrow → append the
-//!   encoded request to the WAL → insert the Arrow batch into the stream's
-//!   active memtable → wait for the WAL commit → acknowledge.
+//! * **Write path**: OTLP request -> validate/convert to Arrow -> append the
+//!   encoded request to the WAL -> insert the Arrow batch into the stream's
+//!   active memtable -> wait for the WAL commit -> acknowledge.
 //! * **Read path**: a snapshot of memtable batches whose sequence number is
 //!   committed, plus the stream's immutable segment files.
 //! * **Flush**: memtables are frozen, sorted, split by time partition, and

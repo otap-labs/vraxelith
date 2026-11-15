@@ -1,72 +1,159 @@
 # Query Planning and Execution
 
-Implementation: `crates/vraxelith-query`. Engine: Apache DataFusion (ADR-0007).
+* Implementation: `crates/vraxelith-query`
+* Engine: Apache DataFusion (ADR-0007)
 
 ## 1. Theory in brief
 
-A scan-oriented analytical engine is fast when it (a) reads little data and
-(b) processes what it reads in tight loops over columnar vectors. (a) comes
-from *pruning* (skipping whole files, row groups, pages, and rows using
-metadata and indexes) and *projection* (reading only needed columns). (b)
-comes from vectorized operators over Arrow arrays. The planner's job is to
-push predicates and projections as close to storage as possible.
+A scan-oriented analytical engine is fast when it:
+
+* **(a) reads little data.** This comes from *pruning* (skipping whole files, row
+  groups, pages, and rows using metadata and indexes) and *projection* (reading only
+  needed columns).
+* **(b) processes what it reads in tight loops over columnar vectors.** This comes from
+  vectorized operators over Arrow arrays.
+
+The planner's job is to push predicates and projections as close to storage as
+possible.
 
 ## 2. Tables and isolation
 
-`QueryEngine::session(tenant)` creates a fresh DataFusion `SessionContext`
-with its own memory pool and registers three `TelemetryTable` providers
-(`logs`, `spans`, `metrics`) bound to `(tenant, signal)`. Only these tables
-exist; DDL, DML, `SET`, `COPY`, and file-path table references are rejected
-(`SQLOptions` with DDL/DML/statements disabled). Isolation therefore does not
-depend on any predicate in the SQL.
+`QueryEngine::session(tenant)` creates a fresh DataFusion `SessionContext` with its own
+memory pool. It registers three `TelemetryTable` providers (`logs`, `spans`, `metrics`)
+bound to `(tenant, signal)`.
+
+Only these tables exist. The following are rejected (`SQLOptions` with
+DDL/DML/statements disabled):
+
+* DDL and DML,
+* `SET`,
+* `COPY`,
+* file-path table references.
+
+Isolation therefore does not depend on any predicate in the SQL.
 
 ## 3. Access-path selection (per table scan)
 
+Each scan of `logs`, `spans`, or `metrics` runs these steps:
+
+1. **Snapshot.** Take the committed memtable batches and segment handles of
+   `(tenant, signal)`.
+2. **Time bounds.** Derive `[lo, hi]` from filters on the signal's time column.
+3. **Trace ids** (spans and logs only). Derive a finite set of trace ids, if the
+   filters force one.
+4. **Segment pruning.** Keep a segment only if it overlaps `[lo, hi]` and, when trace
+   ids are known, its trace filter may contain at least one of them.
+5. **Plan.** Union a memory scan of the memtable batches with a Parquet scan of the
+   surviving segments.
+6. **Re-check.** DataFusion re-applies all filters above the scan.
+
 ```text
 scan(projection, filters, limit):
-  snapshot = engine.snapshot(tenant, signal)        # committed memtable batches + segment handles
-  [lo, hi] = time bounds implied by filters on the signal's time column
-             (=, <, <=, >, >=, BETWEEN on timestamp literals; AND-combined; OR ignored)
-  ids      = trace ids if filters force trace_id ∈ finite literal set (=, IN, AND)
-  segments = { s ∈ snapshot.segments :
-                 [s.min_time, s.max_time] ∩ [lo, hi] ≠ ∅
-                 ∧ (ids = ⊥ ∨ ∃ id ∈ ids : s.trace_filter.may_contain(id)) }
+  # committed memtable batches + segment handles
+  snapshot = engine.snapshot(tenant, signal)
+
+  # Time bounds implied by filters on the signal's time column.
+  # Recognized: =, <, <=, >, >=, BETWEEN on timestamp literals.
+  # AND-combined; OR is ignored. A missing bound means "unbounded".
+  lo, hi = time_bounds(filters)
+
+  # Trace ids, if the filters force trace_id into a finite literal set
+  # (=, IN, AND). Otherwise ids = NONE, meaning "no trace-id constraint".
+  ids = trace_ids(filters)
+
+  segments = []
+  for s in snapshot.segments:
+      # closed intervals [s.min_time, s.max_time] and [lo, hi] overlap
+      overlaps_time = (s.max_time >= lo) and (s.min_time <= hi)
+
+      if ids is NONE:
+          may_have_trace = true
+      else:
+          may_have_trace = false
+          for id in ids:
+              if s.trace_filter.may_contain(id):
+                  may_have_trace = true
+
+      if overlaps_time and may_have_trace:
+          segments.append(s)
+
   plan = Union(
            MemoryScan(snapshot.mem, projection),                     # if any
            ParquetScan(segments, projection, predicate = AND(filters),
                        row-group stats + page index + bloom filters
                        + row-level filter pushdown, limit))         # if any
-  DataFusion re-applies all filters above the scan (pushdown = Inexact)
+
+  # DataFusion re-applies all filters above the scan (pushdown = Inexact)
 ```
 
-**Indexed access vs. scan.** There is no cost-based choice to make yet: the
-pruning steps are each cheap metadata checks that never remove matching data,
-so they always run; whatever survives is scanned with Parquet-level pruning.
-The trace filter probe costs one in-memory hash probe per segment in the time
-range (plus a one-time sidecar load). When the number of segments in range
-grows such that probes dominate (ADR-0004), the planned change is a global
-trace-id index consulted first, with a fallback to filter probes.
+### Pruning pipeline
+
+```mermaid
+flowchart TD
+  F["SQL filters"] --> TB["Time bounds lo, hi<br/>from the time column"]
+  F --> TI["Trace-id set<br/>or none"]
+  SN["Snapshot: memtable batches<br/>+ segment handles"] --> SEG["Segments in snapshot"]
+  SN --> MEM["Committed memtable batches"]
+  SEG --> P1{"Time range overlaps<br/>lo, hi?"}
+  TB --> P1
+  P1 -->|"no"| D1["Skip segment"]
+  P1 -->|"yes"| P2{"Trace ids known?"}
+  TI --> P2
+  P2 -->|"no"| KEEP["Keep segment"]
+  P2 -->|"yes"| P3{"Trace filter may<br/>contain any id?"}
+  P3 -->|"no"| D2["Skip segment"]
+  P3 -->|"yes"| KEEP
+  KEEP --> PQ["ParquetScan: row-group stats,<br/>page index, bloom filters,<br/>row-level filter pushdown"]
+  MEM --> MS["MemoryScan"]
+  PQ --> U["Union"]
+  MS --> U
+  U --> RF["DataFusion re-applies all filters"]
+```
+
+### Indexed access vs. scan
+
+There is no cost-based choice to make yet:
+
+* The pruning steps are each cheap metadata checks that never remove matching data, so
+  they always run.
+* Whatever survives is scanned with Parquet-level pruning.
+* The trace filter probe costs one in-memory hash probe per segment in the time range
+  (plus a one-time sidecar load).
+
+When the number of segments in range grows such that probes dominate (ADR-0004), the
+planned change is a global trace-id index consulted first, with a fallback to filter
+probes.
 
 ## 4. Resource controls
 
 | Control | Mechanism | Failure seen by client |
 |---|---|---|
-| Concurrency | semaphore (`max_concurrent_queries`), non-blocking acquire | 429 / `Overloaded` |
-| Memory | per-query `FairSpillPool(memory_limit_bytes)`; sorts/aggregations spill or fail | 400 "Resources exhausted" |
-| Time | `tokio::time::timeout`; dropping the stream cancels DataFusion tasks | 408 / `Timeout` |
-| Result size | streaming collection aborts after `max_result_rows` | 413 / `TooManyRows` |
+| Concurrency | Semaphore (`max_concurrent_queries`), non-blocking acquire | 429 / `Overloaded` |
+| Memory | Per-query `FairSpillPool(memory_limit_bytes)` (1) | 400 "Resources exhausted" |
+| Time | `tokio::time::timeout` (2) | 408 / `Timeout` |
+| Result size | Streaming collection aborts after `max_result_rows` | 413 / `TooManyRows` |
 
-Memory not covered by the pool: the memtable snapshot (shared, already
-resident) and Parquet decode buffers (RISKS R-06).
+1. Sorts/aggregations spill or fail.
+2. Dropping the stream cancels DataFusion tasks.
+
+Memory not covered by the pool (RISKS R-06):
+
+* the memtable snapshot (shared, already resident),
+* Parquet decode buffers.
 
 ## 5. Example plans
 
-`SELECT * FROM spans WHERE trace_id = '…'` over 5 segments in range: the
-plan contains a `DataSourceExec` listing 1 Parquet file (the others were
-eliminated by their trace filters), with the predicate pushed down
-(test `trace_lookup_finds_spans_in_segments_and_memtable`).
+**Trace lookup.** `SELECT * FROM spans WHERE trace_id = '...'` over 5 segments in
+range:
 
-`SELECT count(*) FROM spans WHERE start_time >= … AND start_time < …`
-covering one hour of four: one file scanned (test
-`time_range_queries_are_correct_and_pruned`, which also checks the count
-against an unprunable formulation of the same predicate).
+* The plan contains a `DataSourceExec` listing 1 Parquet file.
+* The others were eliminated by their trace filters.
+* The predicate is pushed down.
+* Test: `trace_lookup_finds_spans_in_segments_and_memtable`.
+
+**Time range.** `SELECT count(*) FROM spans WHERE start_time >= ... AND start_time < ...`
+covering one hour of four:
+
+* One file is scanned.
+* Test: `time_range_queries_are_correct_and_pruned`. It also checks the count against
+  an unprunable formulation of the same predicate.

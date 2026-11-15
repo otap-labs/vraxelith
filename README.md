@@ -1,71 +1,157 @@
 # Vraxelith
 
-**Vraxelith** (*VRAK-seh-lith*, /ˈvræk.sə.lɪθ/) is a Rust-native database
-for OpenTelemetry logs, traces, and metrics.
+**Vraxelith** (*VRAK-seh-lith*) is a Rust-native database for OpenTelemetry
+logs, traces, and metrics.
 
-**Status: pre-release, not production-ready.** See
-[`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md) for exactly what is
-implemented, tested, and benchmarked.
+> **Status: pre-release, not production-ready.** See
+> [`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md) for exactly what is
+> implemented, tested, and benchmarked.
+
+## Contents
+
+- [What it is](#what-it-is)
+- [Architecture overview](#architecture-overview)
+- [Quick start](#quick-start)
+- [Repository map](#repository-map)
+- [Development](#development)
+- [About the name](#about-the-name)
+- [Licence](#licence)
 
 ## What it is
 
-* **Ingest**: OTLP/gRPC and OTLP/HTTP (protobuf), gzip/zstd, partial success
-  for invalid records, retryable backpressure.
-* **Durability**: checksummed write-ahead log with group commit; by default an
-  OK response means the data was `fsync`ed. Crash recovery is tested with
-  fault injection and repeated `kill -9` under load.
-* **Storage**: per-tenant, per-signal time-partitioned Parquet segments
-  (zstd, page statistics, bloom filters) with size-tiered compaction and
-  retention by whole segments.
-* **Query**: SQL via Apache DataFusion over `logs`, `spans`, `metrics`;
-  segment pruning by time and by per-segment trace-id filters; Parquet
-  predicate pushdown; per-query memory/time/concurrency/result limits.
-* **Security**: TLS, API keys bound to tenants and roles, structural tenant
-  isolation, read-only SQL, audit log.
-* **Operations**: Prometheus metrics, JSON logs, online backup, integrity
-  verification, graceful shutdown, Docker image.
+| Area | What you get |
+|---|---|
+| **Ingest** | OTLP/gRPC and OTLP/HTTP (protobuf), gzip/zstd, partial success for invalid records, retryable backpressure |
+| **Durability** | Checksummed write-ahead log with group commit; by default an OK response means the data was `fsync`ed |
+| **Storage** | Per-tenant, per-signal time-partitioned Parquet segments (zstd, page statistics, bloom filters) |
+| **Query** | SQL via Apache DataFusion over `logs`, `spans`, `metrics` |
+| **Security** | TLS, API keys bound to tenants and roles, structural tenant isolation, read-only SQL, audit log |
+| **Operations** | Prometheus metrics, JSON logs, online backup, integrity verification, graceful shutdown, Docker image |
+
+A few more details:
+
+- **Crash recovery** is tested with fault injection and repeated `kill -9`
+  under load.
+- **Storage maintenance**: size-tiered compaction and retention by whole
+  segments.
+- **Query performance and safety**: segment pruning by time and by per-segment
+  trace-id filters, Parquet predicate pushdown, and per-query
+  memory/time/concurrency/result limits.
+
+## Architecture overview
+
+```mermaid
+flowchart LR
+    otlp["OTLP gRPC / HTTP"] --> auth["Auth<br/>(API key -> tenant, role)"]
+    sql["SQL API"] --> auth
+    auth -->|"ingest"| wal["WAL<br/>(checksums, group commit, fsync)"]
+    wal --> mem["Memtables"]
+    mem -->|"flush"| seg["Parquet segments"]
+    seg -->|"listed in"| man["Manifest"]
+    auth -->|"query"| df["DataFusion"]
+    df -->|"reads snapshot"| mem
+    df -->|"reads snapshot"| seg
+    bg["Background tasks:<br/>compaction, retention"] --> seg
+    bg --> man
+```
+
+- **Write path:** OTLP request -> auth -> WAL (acknowledged after `fsync` by
+  default) -> memtables -> flushed to Parquet segments recorded in the
+  manifest.
+- **Read path:** SQL API -> auth -> DataFusion over a consistent snapshot of
+  memtables and segments.
+- **Background:** compaction merges segments; retention drops whole expired
+  segments.
 
 ## Quick start
 
-```bash
-source scripts/env.sh            # repo-local cargo cache and temp dir
-cargo build --release -p vraxelith-server
-cat > /tmp/vraxelith.toml <<'EOF'
-data_dir = "/tmp/vraxelith-data"
-[auth]
-mode = "none"   # development only
-EOF
-./target/release/vraxelith serve --config /tmp/vraxelith.toml
-# send OTLP to localhost:4317 (gRPC) or localhost:4318 (HTTP), then:
-curl -s -d '{"sql":"SELECT service_name, count(*) FROM spans GROUP BY 1"}' localhost:4318/api/v1/query
-```
+1. Set up the repo-local environment (cargo cache and temp dir):
+
+   ```bash
+   source scripts/env.sh
+   ```
+
+2. Build the server:
+
+   ```bash
+   cargo build --release -p vraxelith-server
+   ```
+
+3. Write a minimal development config:
+
+   ```bash
+   cat > /tmp/vraxelith.toml <<'EOF'
+   data_dir = "/tmp/vraxelith-data"
+   [auth]
+   mode = "none"   # development only
+   EOF
+   ```
+
+4. Start the server:
+
+   ```bash
+   ./target/release/vraxelith serve --config /tmp/vraxelith.toml
+   ```
+
+5. Send OTLP to `localhost:4317` (gRPC) or `localhost:4318` (HTTP).
+
+6. Query it:
+
+   ```bash
+   curl -s -d '{"sql":"SELECT service_name, count(*) FROM spans GROUP BY 1"}' localhost:4318/api/v1/query
+   ```
 
 Production configuration, Docker, backups, and upgrades:
 [`docs/operations.md`](docs/operations.md).
 
 ## Repository map
 
+### Crates
+
 | Path | Contents |
 |---|---|
 | `crates/vraxelith-wal` | Write-ahead log |
-| `crates/vraxelith-model` | Arrow schemas, OTLP→Arrow conversion, synthetic data |
+| `crates/vraxelith-model` | Arrow schemas, OTLP->Arrow conversion, synthetic data |
 | `crates/vraxelith-storage` | Engine: memtables, segments, manifest, flush, compaction, retention, recovery |
 | `crates/vraxelith-query` | DataFusion integration, pruning, query limits |
 | `crates/vraxelith-server` | `vraxelith` binary: OTLP, HTTP API, auth, TLS, admin |
 | `crates/vraxelith-bench` | Benchmark harness |
+
+### Docs and tracking
+
+| Path | Contents |
+|---|---|
 | `docs/research` | Literature review, system comparisons, trade-offs, competitive and licence analysis |
 | `docs/design` | Storage engine, query, data model, OTLP behaviour |
 | `docs/adr` | Architecture decision records |
-| `PLAN.md`, `STATUS.md`, `DECISIONS.md`, `RISKS.md`, `BENCHMARKS.md`, `PRODUCTION_READINESS.md` | Project tracking |
+| `PLAN.md`, `STATUS.md`, `DECISIONS.md` | Project tracking: plan, status, decisions |
+| `RISKS.md`, `BENCHMARKS.md`, `PRODUCTION_READINESS.md` | Project tracking: risks, benchmarks, readiness |
 
 ## Development
 
-```bash
-source scripts/env.sh
-cargo test --workspace            # unit, property, fault-injection, kill -9 tests
-cargo clippy --workspace --all-targets
-cargo run --release -p vraxelith-bench -- --dir /path/on/disk/bench --out bench-results/run.json
-```
+1. Set up the environment:
+
+   ```bash
+   source scripts/env.sh
+   ```
+
+2. Run the tests (unit, property, fault-injection, `kill -9` tests):
+
+   ```bash
+   cargo test --workspace
+   ```
+
+3. Lint:
+
+   ```bash
+   cargo clippy --workspace --all-targets
+   ```
+
+4. Run the benchmarks:
+
+   ```bash
+   cargo run --release -p vraxelith-bench -- --dir /path/on/disk/bench --out bench-results/run.json
+   ```
 
 See [`docs/developer-guide.md`](docs/developer-guide.md).
 
@@ -73,12 +159,16 @@ See [`docs/developer-guide.md`](docs/developer-guide.md).
 
 *Vraxelith* (*VRAK-seh-lith*) is an invented word. The ending *-lith* comes
 from the Greek *lithos*, "stone", as in *monolith*: your telemetry, written in
-stone. Data is stored in immutable segments behind a crash-safe write-ahead
-log, so once Vraxelith acknowledges a write, it stays written.
+stone.
+
+Data is stored in immutable segments behind a crash-safe write-ahead log, so
+once Vraxelith acknowledges a write, it stays written.
 
 ## Licence
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE).
+Licensed under the [Apache License, Version 2.0](LICENSE). See
+[`NOTICE`](NOTICE).
+
 Unless you explicitly state otherwise, any contribution you submit for
 inclusion in this project is licensed under Apache-2.0, without additional
 terms or conditions.

@@ -6,14 +6,14 @@
 //! enqueues a record. The returned [`PendingAppend`] resolves once the record
 //! satisfies the configured [`SyncPolicy`]:
 //!
-//! * [`SyncPolicy::Always`] – the record (and every record with a smaller
+//! * [`SyncPolicy::Always`] - the record (and every record with a smaller
 //!   sequence number) has been written *and* `fdatasync`ed. This is the only
 //!   policy under which an acknowledgement implies durability across an OS
 //!   crash or power loss.
-//! * [`SyncPolicy::Interval`] – the record has been handed to the kernel
+//! * [`SyncPolicy::Interval`] - the record has been handed to the kernel
 //!   (`write(2)` returned). It survives a process crash but may be lost on OS
 //!   crash/power loss if it falls within the last interval.
-//! * [`SyncPolicy::Never`] – as `Interval`, but never synced except on
+//! * [`SyncPolicy::Never`] - as `Interval`, but never synced except on
 //!   segment rotation and shutdown. For tests and benchmarks only.
 //!
 //! The *committed sequence* (see [`Wal::committed_seq`]) is the highest

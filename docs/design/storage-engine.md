@@ -1,66 +1,111 @@
 # Storage Engine Design
 
-This document explains the single-node storage engine: the theory it relies
-on, the on-disk formats, the concurrency model, and the crash-recovery
-protocol, with worked failure scenarios. Code references are to
-`crates/vraxelith-wal` and `crates/vraxelith-storage`.
+This document explains the single-node storage engine:
+
+* the theory it relies on,
+* the on-disk formats,
+* the concurrency model,
+* the crash-recovery protocol, with worked failure scenarios.
+
+Code references are to `crates/vraxelith-wal` and `crates/vraxelith-storage`.
+
+## Summary
+
+* **Write path:** each accepted OTLP request becomes one WAL record (group-committed fsync),
+  then an unsorted append to a per-(tenant, signal) Arrow memtable.
+* **Visibility:** rows become visible to queries exactly when they become durable.
+* **Flush:** frozen memtables are sorted into time-partitioned Parquet segments. The
+  rename of `MANIFEST` is the commit point.
+* **Compaction and retention:** size-tiered merges within a time partition; retention
+  drops whole segments.
+* **Recovery:** load the manifest, delete orphans, replay the WAL above each stream's
+  `flushed_seq`.
+* Every crash point in Section 7 is exercised by a test.
+
+## Contents
+
+1. [Background theory](#1-background-theory)
+2. [Components and data layout](#2-components-and-data-layout)
+3. [Write path](#3-write-path)
+4. [Flush (memtable -> segment)](#4-flush-memtable---segment)
+5. [Compaction and retention](#5-compaction-and-retention)
+6. [Recovery](#6-recovery)
+7. [Worked failure scenarios](#7-worked-failure-scenarios)
+8. [Concurrency model](#8-concurrency-model)
+9. [Memory bounds](#9-memory-bounds)
 
 ## 1. Background theory
 
 ### 1.1 Write-ahead logging
 
-A database must not acknowledge a write until the write would survive a
-crash. Writing every change in place durably is expensive (random I/O,
-several fsyncs). A **write-ahead log** turns this into one sequential append:
-the change is described in a log record, the log is made durable, and the
-"real" data structures are updated later, lazily. After a crash, replaying
-the log reconstructs any in-memory state that was lost.
+A database must not acknowledge a write until the write would survive a crash. Writing
+every change in place durably is expensive (random I/O, several fsyncs).
+
+A **write-ahead log** turns this into one sequential append:
+
+1. The change is described in a log record.
+2. The log is made durable.
+3. The "real" data structures are updated later, lazily.
+
+After a crash, replaying the log reconstructs any in-memory state that was lost.
 
 Two facts about POSIX/Linux durability drive the details:
 
 1. `write(2)` only copies data to the page cache. Data is durable only after
-   `fsync`/`fdatasync` returns successfully on the file **and** — for newly
-   created or renamed files — after the **parent directory** has been
-   fsynced, because the directory entry is separate metadata.
-2. If `fsync` fails, Linux may have already marked the failed pages clean
-   and dropped the error; a second `fsync` can then succeed without the data
-   ever reaching disk (the PostgreSQL "fsyncgate" discovery, 2018). The only
-   safe reaction is to stop trusting in-memory state and recover from what is
-   provably on disk.
+   `fsync`/`fdatasync` returns successfully on the file **and** - for newly created or
+   renamed files - after the **parent directory** has been fsynced, because the
+   directory entry is separate metadata.
+2. If `fsync` fails, Linux may have already marked the failed pages clean and dropped
+   the error. A second `fsync` can then succeed without the data ever reaching disk
+   (the PostgreSQL "fsyncgate" discovery, 2018). The only safe reaction is to stop
+   trusting in-memory state and recover from what is provably on disk.
 
-**Group commit** amortizes the cost of `fsync`: while one fsync is in
-progress, new records queue up; the next fsync covers all of them. Latency
-per request stays ~1 fsync, throughput scales with batch size.
+**Group commit** amortizes the cost of `fsync`. While one fsync is in progress, new
+records queue up; the next fsync covers all of them. Latency per request stays ~1
+fsync, and throughput scales with batch size.
 
 ### 1.2 LSM trees and immutable segments
 
-A log-structured merge tree (O'Neil et al., 1996) buffers writes in memory
-(a *memtable*), periodically writes the buffer out as an immutable sorted
-run, and merges runs in the background. Its costs are expressed as
-amplification:
+A log-structured merge tree (O'Neil et al., 1996):
 
-* **Write amplification** — bytes written to storage per byte ingested.
-  Leveled compaction with fan-out T: ≈ T × levels. Size-tiered: ≈ number of
-  tiers ≈ log_T(N).
-* **Read amplification** — runs consulted per lookup.
-* **Space amplification** — stale/duplicate bytes kept before compaction.
+1. buffers writes in memory (a *memtable*),
+2. periodically writes the buffer out as an immutable sorted run,
+3. merges runs in the background.
 
-Telemetry is unusual: it is append-only (no updates or deletes of
-individual rows), mostly time-ordered, and retained for a fixed period.
-That makes **time-partitioned immutable segments** (Cassandra TWCS, Druid,
-Prometheus blocks) a better fit than a general LSM: compaction only merges
-segments within a time partition (bounded write amplification), and
-retention drops whole partitions instead of writing tombstones.
+Its costs are expressed as amplification:
+
+| Cost | Meaning | Typical value |
+|---|---|---|
+| **Write amplification** | Bytes written to storage per byte ingested | Leveled, fan-out T: ~ T x levels. Size-tiered: ~ number of tiers ~ log_T(N) |
+| **Read amplification** | Runs consulted per lookup | |
+| **Space amplification** | Stale/duplicate bytes kept before compaction | |
+
+Telemetry is unusual:
+
+* it is append-only (no updates or deletes of individual rows),
+* it is mostly time-ordered,
+* it is retained for a fixed period.
+
+That makes **time-partitioned immutable segments** (Cassandra TWCS, Druid, Prometheus
+blocks) a better fit than a general LSM. Compaction only merges segments within a time
+partition (bounded write amplification), and retention drops whole partitions instead
+of writing tombstones.
 
 ### 1.3 Columnar storage
 
-Analytical queries touch few columns and many rows. Storing each column
-contiguously lets a query read only the columns it needs (projection
-pushdown) and lets encoders exploit per-column regularity: dictionary
-encoding for low-cardinality strings (service names, severity), delta
-encoding for sorted timestamps, run-length encoding for sorted keys, and a
-general-purpose compressor (zstd) on top. Per-chunk min/max statistics
-("zone maps") let a scan skip chunks that cannot match a predicate.
+Analytical queries touch few columns and many rows. Storing each column contiguously
+lets a query read only the columns it needs (projection pushdown). It also lets
+encoders exploit per-column regularity:
+
+| Technique | Applies to |
+|---|---|
+| Dictionary encoding | Low-cardinality strings (service names, severity) |
+| Delta encoding | Sorted timestamps |
+| Run-length encoding | Sorted keys |
+| General-purpose compressor (zstd) | On top of the above |
+
+Per-chunk min/max statistics ("zone maps") let a scan skip chunks that cannot match a
+predicate.
 
 ## 2. Components and data layout
 
@@ -76,20 +121,51 @@ general-purpose compressor (zstd) on top. Per-chunk min/max statistics
     0000000000000017.tfilter trace-id filter sidecar (spans, logs)
 ```
 
+Component overview:
+
 ```mermaid
 flowchart LR
-  C[OTLP client] -->|Export| S[Server: auth, decode]
-  S -->|convert + validate| E[Engine.ingest]
-  E -->|1 record| W[(WAL)]
-  E -->|Arrow batch| M[Active memtable per tenant+signal]
-  M -->|freeze| F[Frozen memtables]
-  F -->|sort, partition, encode| P[(Parquet segments)]
-  P -->|publish| MF[(MANIFEST)]
-  P -->|merge| K[Compaction]
-  Q[Query: DataFusion] --> M
+  C["OTLP client"] -->|"Export"| S["Server: auth, decode"]
+  S -->|"convert + validate"| E["Engine.ingest"]
+  E -->|"1 record"| W[("WAL")]
+  E -->|"Arrow batch"| M["Active memtable<br/>per tenant+signal"]
+  M -->|"freeze"| F["Frozen memtables"]
+  F -->|"sort, partition, encode"| P[("Parquet segments")]
+  P -->|"publish"| MF[("MANIFEST")]
+  P -->|"merge"| K["Compaction"]
+  Q["Query: DataFusion"] --> M
   Q --> F
   Q --> P
 ```
+
+### WAL file format
+
+Defined in `crates/vraxelith-wal/src/format.rs`. All integers are little-endian.
+
+Segment header (32 bytes, once per WAL file):
+
+| Bytes | Field | Type | Meaning |
+|---|---|---|---|
+| 0..8 | magic | [u8; 8] | `"VRXWAL\0\x01"` |
+| 8..12 | format_version | u32 | `1` |
+| 12..20 | base_seq | u64 | Sequence number of the first record |
+| 20..28 | created_ms | u64 | Informational |
+| 28..32 | header_crc | u32 | CRC32C of the preceding 28 bytes |
+
+Record (24-byte header, then payload):
+
+| Bytes | Field | Type | Meaning |
+|---|---|---|---|
+| 0..4 | crc | u32 | CRC32C of header bytes [4..24) followed by the payload |
+| 4..8 | len | u32 | Payload length |
+| 8..16 | seq | u64 | Sequence number |
+| 16 | kind | u8 | Record kind |
+| 17 | flags | u8 | Must be 0 in format v1 |
+| 18..24 | reserved | [u8; 6] | Must be 0 |
+| 24.. | payload | [u8; len] | Re-encoded OTLP request + tenant + ingest timestamp |
+
+The checksum covers the length field, so a torn or zero-filled header is detected
+rather than interpreted as a valid zero-length record.
 
 ## 3. Write path
 
@@ -106,25 +182,55 @@ ingest(tenant, request):
   return OK(+ partial-success(rejected))
 ```
 
-**Why the `ingest_order` lock?** It makes two invariants hold at all times:
+```mermaid
+sequenceDiagram
+  participant H as Request handler
+  participant L as ingest_order lock
+  participant W as WAL writer thread
+  participant M as Memtable
+  H->>H: convert + validate (no I/O)
+  H->>L: acquire
+  H->>W: submit(payload), assigns seq
+  H->>M: push(seq, rows), unsorted
+  H->>L: release
+  W->>W: batch queued records, one write + fsync
+  W-->>H: committed (group commit)
+  H-->>H: reply OK (+ partial success)
+```
 
-* *I1 (per-stream order):* within one stream's memtables, entries appear in
-  increasing sequence order. Hence a frozen memtable is a contiguous *prefix*
-  of the stream's unflushed records.
-* *I2 (no record in limbo):* while the lock is held, every sequence number
-  that has been assigned is in some memtable. WAL truncation computes its
-  safe point under the same lock, so it can never delete the only copy of a
-  record that was assigned but not yet inserted.
+### Why the `ingest_order` lock?
 
-The lock covers a channel send and a vector push — no I/O — so it is not a
-throughput bottleneck at the rates measured so far (see `BENCHMARKS.md`).
+It makes two invariants hold at all times:
 
-**Visibility.** Memtable entries carry their sequence number; a query
-snapshot includes only entries with `seq <= wal.committed_seq()`. Rows become
-visible exactly when they become durable, so a query can never observe data
-that a crash would take away (no dirty reads).
+* **I1 (per-stream order):** within one stream's memtables, entries appear in
+  increasing sequence order. Hence a frozen memtable is a contiguous *prefix* of the
+  stream's unflushed records.
+* **I2 (no record in limbo):** while the lock is held, every sequence number that has
+  been assigned is in some memtable. WAL truncation computes its safe point under the
+  same lock, so it can never delete the only copy of a record that was assigned but not
+  yet inserted.
 
-## 4. Flush (memtable → segment)
+The lock covers a channel send and a vector push - no I/O. So it is not a throughput
+bottleneck at the rates measured so far (see `BENCHMARKS.md`).
+
+### Visibility (read path)
+
+Memtable entries carry their sequence number. A query snapshot includes only entries
+with `seq <= wal.committed_seq()`.
+
+Rows become visible exactly when they become durable, so a query can never observe
+data that a crash would take away (no dirty reads).
+
+```mermaid
+flowchart LR
+  Q["Query"] --> S["Snapshot of the stream"]
+  S --> MB["Memtable batches<br/>committed entries only"]
+  S --> SH["Segment handles<br/>from the manifest"]
+  MB --> DF["DataFusion scan"]
+  SH --> DF
+```
+
+## 4. Flush (memtable -> segment)
 
 ```text
 flush_memtable(stream, frozen):
@@ -132,39 +238,85 @@ flush_memtable(stream, frozen):
   rows = concat(frozen.batches)
   for (partition, part) in split_by_time(rows, partition_duration):
       part = sort(part, signal.sort_key)
-      write part.parquet.tmp; fsync; rename → part.parquet; fsync(dir)
+      write part.parquet.tmp; fsync; rename -> part.parquet; fsync(dir)
       write part.tfilter.tmp; fsync; rename; fsync(dir)
   manifest' = manifest + segments, flushed_seq[stream] = frozen.max_seq
-  write MANIFEST.tmp; fsync; rename → MANIFEST; fsync(dir)     # commit point
+  write MANIFEST.tmp; fsync; rename -> MANIFEST; fsync(dir)     # commit point
   in memory: add segment handles, remove frozen memtable       # atomically
   truncate_wal()
 ```
 
-The **commit point** is the rename of the manifest. Before it, the new
-segment files are orphans that recovery deletes; after it, the segments are
-live and replay skips their records.
+```mermaid
+sequenceDiagram
+  participant F as Flush task
+  participant W as WAL
+  participant D as Disk
+  participant S as Engine state
+  F->>W: wait until committed_seq reaches frozen.max_seq
+  loop each time partition
+    F->>F: sort by signal sort key
+    F->>D: write part.parquet.tmp, fsync
+    F->>D: rename to part.parquet, fsync(dir)
+    F->>D: write part.tfilter.tmp, fsync, rename, fsync(dir)
+  end
+  F->>D: write MANIFEST.tmp (new segments, flushed_seq), fsync
+  F->>D: rename to MANIFEST, fsync(dir)
+  Note over D: commit point
+  F->>S: add segment handles, remove frozen memtable (atomic)
+  F->>W: truncate_wal()
+```
 
-**WAL truncation** (`truncate_wal`): under `ingest_order`, compute
-`floor = min(seq of every entry in every memtable)`; delete WAL files whose
-records are all `< floor`. The active WAL file is never deleted.
+The **commit point** is the rename of the manifest:
+
+* Before it, the new segment files are orphans that recovery deletes.
+* After it, the segments are live and replay skips their records.
+
+**WAL truncation** (`truncate_wal`):
+
+1. Under `ingest_order`, compute `floor = min(seq of every entry in every memtable)`.
+2. Delete WAL files whose records are all `< floor`.
+
+The active WAL file is never deleted.
 
 ## 5. Compaction and retention
 
 Segments are grouped by `(stream, partition_start, level)`. When a group has
-`min_segments` members (default 4), up to `max_input_bytes` of the oldest are
-merged into one segment at `level + 1`: read, concatenate, sort, write, then
-publish a manifest that adds the output and removes the inputs in one
-rename. This is size-tiered compaction within a time partition, so each row
-is rewritten about `log_min_segments(segments per partition)` times.
+`min_segments` members (default 4), up to `max_input_bytes` of the oldest are merged
+into one segment at `level + 1`:
+
+1. read,
+2. concatenate,
+3. sort,
+4. write,
+5. publish a manifest that adds the output and removes the inputs in one rename.
+
+This is size-tiered compaction within a time partition, so each row is rewritten about
+`log_min_segments(segments per partition)` times.
 
 Retention publishes a manifest without segments whose `max_time` is older than
-`now − retention(signal)`.
+`now - retention(signal)`.
 
-**Safe reclamation.** Segments removed from the manifest are marked
-*obsolete*; their files are deleted when the last `Arc<SegmentHandle>` is
-dropped. A running query holds handles from its snapshot, so files it is
-reading are never deleted underneath it. If the process dies first, the files
-are unreferenced by the manifest and recovery deletes them.
+### Safe reclamation
+
+* Segments removed from the manifest are marked *obsolete*.
+* Their files are deleted when the last `Arc<SegmentHandle>` is dropped.
+* A running query holds handles from its snapshot, so files it is reading are never
+  deleted underneath it.
+* If the process dies first, the files are unreferenced by the manifest and recovery
+  deletes them.
+
+### Segment lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Unpublished: flush or compaction writes files
+  Unpublished --> Live: MANIFEST rename (commit point)
+  Unpublished --> Deleted: crash, recovery deletes orphan
+  Live --> Obsolete: compaction or retention publishes a manifest without it
+  Obsolete --> Deleted: last SegmentHandle dropped
+  Obsolete --> Deleted: crash, recovery deletes unreferenced file
+  Deleted --> [*]
+```
 
 ## 6. Recovery
 
@@ -177,58 +329,100 @@ open(data_dir):
   check every referenced segment exists with recorded size
   wal.open(min_next_seq = manifest.max_seq + 1):
       scan all WAL files: CRC, length bounds, sequence continuity
-      invalid suffix of LAST file → truncate (torn, never acknowledged)
-      invalid data elsewhere / gaps → refuse to start (corruption)
+      invalid suffix of LAST file -> truncate (torn, never acknowledged)
+      invalid data elsewhere / gaps -> refuse to start (corruption)
   for record in wal (in seq order):
       if record.seq <= manifest.flushed_seq[record.stream]: skip   # already in segments
       else: convert(record) and push into memtable (flushing if memory is high)
   wal.sync()                                # make replayed tail durable before serving
 ```
 
-**Why per-stream `flushed_seq` rather than one global checkpoint?** Streams
-flush independently. With a single checkpoint we would have to keep the
-minimum across streams, and replay would re-insert records of streams that
-had already flushed — producing duplicates. Invariant I1 makes "all records
-of stream s with seq ≤ flushed_seq[s] are in segments" true, so skipping by
-per-stream watermark is exact.
+```mermaid
+flowchart TD
+  A["flock(LOCK)"] -->|"already locked"| X1["fail"]
+  A --> B["delete MANIFEST.tmp"]
+  B --> C["load MANIFEST, verify CRC32C<br/>or create empty"]
+  C --> D["delete unreferenced files<br/>under segments/"]
+  D --> E["check referenced segments exist<br/>with recorded size"]
+  E --> F["wal.open: check CRC, length bounds,<br/>sequence continuity"]
+  F -->|"invalid suffix of last file"| G["truncate torn tail"]
+  F -->|"invalid data elsewhere or gaps"| X2["refuse to start: corruption"]
+  F -->|"valid"| R["replay records in seq order"]
+  G --> R
+  R -->|"seq within flushed_seq of its stream"| SK["skip"]
+  R -->|"otherwise"| IN["convert, push into memtable<br/>flush if memory is high"]
+  SK --> SY["wal.sync()"]
+  IN --> SY
+  SY --> SV["serve"]
+```
+
+### Why per-stream `flushed_seq` rather than one global checkpoint?
+
+Streams flush independently. With a single checkpoint we would have to keep the
+minimum across streams. Replay would then re-insert records of streams that had
+already flushed - producing duplicates.
+
+Invariant I1 makes "all records of stream s with seq <= flushed_seq[s] are in segments"
+true, so skipping by per-stream watermark is exact.
 
 ## 7. Worked failure scenarios
 
 Each scenario below is exercised by a test (`crates/*/tests`).
 
-| # | Crash point | State on disk | Recovery result | Test |
-|---|---|---|---|---|
-| F1 | Before WAL fsync completes | Record possibly partially written | Torn tail truncated; request was never acknowledged; client retries | `vraxelith-wal` `arbitrary_truncation_recovers_a_prefix`, `io_failures_poison...` |
-| F2 | After WAL fsync, before reply | Record durable | Replayed; client may retry → duplicate rows (at-least-once, see R-04) | `kill9` |
-| F3 | During segment write (before rename) | `*.parquet.tmp` | Orphan deleted; records replayed from WAL | `crash.rs` `segment-before-sync` |
-| F4 | After segment rename, before manifest rename | Unreferenced `.parquet` | Orphan deleted; records replayed | `crash.rs` `manifest-before-rename` |
-| F5 | After manifest rename, before memtable release | New manifest live | Replay skips records ≤ flushed_seq; no duplicates | `crash.rs` `manifest-after-rename` |
-| F6 | During compaction before publish | Output orphan, inputs live | Orphan deleted; inputs intact | `crash.rs` `compaction-before-write` |
-| F7 | After compaction publish, before input deletion | Inputs unreferenced | Inputs deleted as orphans | `crash.rs` (compaction, `manifest-after-rename`) |
-| F8 | `fsync` returns EIO | Unknown | WAL poisoned → engine read-only, readiness fails; restart recovers from disk | `wal_fsync_failure_makes_engine_read_only_and_recovers` |
-| F9 | SIGKILL at arbitrary times under concurrent load | Any of the above | All acknowledged traces present exactly once | `vraxelith-server/tests/kill9.rs` |
-| F10 | Bit flip in a segment | Corrupt file | Detected by `verify` (CRC + decode) | `corrupt_segment_is_detected_by_verify` |
-| F11 | Bit flip in a sealed WAL segment | Corrupt record | Startup refuses with corruption error | `corruption_in_sealed_segment_is_an_error` |
+| # | Crash point | State on disk | Recovery result |
+|---|---|---|---|
+| F1 | Before WAL fsync completes | Record possibly partially written | Torn tail truncated; request never acknowledged; client retries |
+| F2 | After WAL fsync, before reply | Record durable | Replayed; client may retry -> duplicate rows (at-least-once, see R-04) |
+| F3 | During segment write (before rename) | `*.parquet.tmp` | Orphan deleted; records replayed from WAL |
+| F4 | After segment rename, before manifest rename | Unreferenced `.parquet` | Orphan deleted; records replayed |
+| F5 | After manifest rename, before memtable release | New manifest live | Replay skips records <= flushed_seq; no duplicates |
+| F6 | During compaction before publish | Output orphan, inputs live | Orphan deleted; inputs intact |
+| F7 | After compaction publish, before input deletion | Inputs unreferenced | Inputs deleted as orphans |
+| F8 | `fsync` returns EIO | Unknown | WAL poisoned -> engine read-only, readiness fails (1) |
+| F9 | SIGKILL at arbitrary times under concurrent load | Any of the above | All acknowledged traces present exactly once |
+| F10 | Bit flip in a segment | Corrupt file | Detected by `verify` (CRC + decode) |
+| F11 | Bit flip in a sealed WAL segment | Corrupt record | Startup refuses with corruption error |
+
+(1) Restart recovers from disk.
+
+Tests per scenario:
+
+| # | Test |
+|---|---|
+| F1 | `vraxelith-wal` `arbitrary_truncation_recovers_a_prefix`, `io_failures_poison...` |
+| F2 | `kill9` |
+| F3 | `crash.rs` `segment-before-sync` |
+| F4 | `crash.rs` `manifest-before-rename` |
+| F5 | `crash.rs` `manifest-after-rename` |
+| F6 | `crash.rs` `compaction-before-write` |
+| F7 | `crash.rs` (compaction, `manifest-after-rename`) |
+| F8 | `wal_fsync_failure_makes_engine_read_only_and_recovers` |
+| F9 | `vraxelith-server/tests/kill9.rs` |
+| F10 | `corrupt_segment_is_detected_by_verify` |
+| F11 | `corruption_in_sealed_segment_is_an_error` |
 
 ## 8. Concurrency model
 
-* **WAL writer**: one OS thread; producers are async and bounded by an
-  in-flight byte semaphore.
-* **Engine state**: a `parking_lot::RwLock` over memtables and segment lists,
-  held only for in-memory updates (never across I/O).
-* **Maintenance**: flush, compaction, retention, and backup are serialized by
-  the async manifest mutex; their I/O runs on Tokio's blocking pool.
-* **Queries**: take a snapshot (memtable batches are `Arc`-shared Arrow
-  arrays, segments are `Arc` handles) and never block ingestion.
+| Component | Model |
+|---|---|
+| **WAL writer** | One OS thread; producers are async and bounded by an in-flight byte semaphore |
+| **Engine state** | A `parking_lot::RwLock` over memtables and segment lists (1) |
+| **Maintenance** | Flush, compaction, retention, and backup serialized by the async manifest mutex (2) |
+| **Queries** | Take a snapshot and never block ingestion (3) |
+
+1. Held only for in-memory updates (never across I/O).
+2. Their I/O runs on Tokio's blocking pool.
+3. Memtable batches are `Arc`-shared Arrow arrays; segments are `Arc` handles.
 
 ## 9. Memory bounds
 
 | Consumer | Bound | Config |
 |---|---|---|
 | WAL queue | `max(256 MiB, max_record)` bytes in flight | derived |
-| Memtables | hard limit → retryable `RESOURCE_EXHAUSTED`; freeze at `memtable_flush_bytes` or `memtable_max_age` | `storage.*` |
-| Query operators | per-query `FairSpillPool` | `query.memory_limit_bytes` |
-| Concurrent queries | semaphore | `query.max_concurrent_queries` |
-| Request size | decoded size limit (gRPC and HTTP, post-decompression) | `server.max_request_bytes` |
-| Trace filters | one per segment, loaded lazily, **not evicted** | RISKS R-09 |
+| Memtables (hard limit) | Exceeding it -> retryable `RESOURCE_EXHAUSTED` | `storage.*` |
+| Memtables (freeze) | Freeze at `memtable_flush_bytes` or `memtable_max_age` | `storage.*` |
+| Query operators | Per-query `FairSpillPool` | `query.memory_limit_bytes` |
+| Concurrent queries | Semaphore | `query.max_concurrent_queries` |
+| Request size | Decoded size limit (gRPC and HTTP, post-decompression) | `server.max_request_bytes` |
+| Trace filters | One per segment, loaded lazily, **not evicted** | RISKS R-09 |
 | Compaction | `max_input_bytes` of inputs read into memory | `storage.compaction_max_input_bytes` |

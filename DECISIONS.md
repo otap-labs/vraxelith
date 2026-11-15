@@ -1,7 +1,11 @@
 # Architecture Decisions
 
-Index of Architecture Decision Records. Each ADR states context, decision,
-alternatives, and consequences.
+Index of Architecture Decision Records. Each ADR states:
+
+- context,
+- decision,
+- alternatives,
+- consequences.
 
 | ADR | Title | Status |
 |---|---|---|
@@ -13,11 +17,20 @@ alternatives, and consequences.
 | [0006](docs/adr/0006-tenancy-and-auth.md) | Tenancy as a storage dimension; API keys bound to tenants | Accepted |
 | [0007](docs/adr/0007-query-engine.md) | Apache DataFusion as query engine | Accepted |
 
-Supporting analysis: [`docs/architecture-evaluation.md`](docs/architecture-evaluation.md),
-[`docs/requirements.md`](docs/requirements.md), [`docs/research/`](docs/research/).
+Supporting analysis:
+
+- [`docs/architecture-evaluation.md`](docs/architecture-evaluation.md)
+- [`docs/requirements.md`](docs/requirements.md)
+- [`docs/research/`](docs/research/)
 
 ## Project licence
 
-Apache-2.0 (decided 2026-11-14 by the project owner). Rationale: same licence
-as Arrow, Parquet, and DataFusion; patent grant; permits embedding/OEM use.
+**Apache-2.0** (decided 2026-11-14 by the project owner).
+
+Rationale:
+
+- same licence as Arrow, Parquet, and DataFusion;
+- patent grant;
+- permits embedding/OEM use.
+
 See `LICENSE` and `NOTICE`.

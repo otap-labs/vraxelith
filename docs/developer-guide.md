@@ -2,23 +2,42 @@
 
 ## Workspace layout and dependency direction
 
-```text
-vraxelith-wal      (no internal deps)        WAL: framing, group commit, recovery
-vraxelith-model    (no internal deps)        Arrow schemas, OTLP→Arrow, synthetic data
-vraxelith-storage  → vraxelith-wal, vraxelith-model      Engine: memtables, segments, manifest, maintenance
-vraxelith-query    → vraxelith-storage, vraxelith-model  DataFusion TableProvider, pruning, limits
-vraxelith-server   → storage, query, model   Binary `vraxelith`: OTLP gRPC/HTTP, HTTP API, auth, TLS
-vraxelith-bench    → storage, query, model   Benchmark harness
+Internal crate dependencies (verified against `crates/*/Cargo.toml`):
+
+```mermaid
+flowchart TD
+  server["vraxelith-server"] --> query["vraxelith-query"]
+  server --> storage["vraxelith-storage"]
+  server --> model["vraxelith-model"]
+  bench["vraxelith-bench"] --> query
+  bench --> storage
+  bench --> model
+  query --> storage
+  query --> model
+  storage --> wal["vraxelith-wal"]
+  storage --> model
 ```
+
+| Crate | Internal deps | Contents |
+|---|---|---|
+| `vraxelith-wal` | none | WAL: framing, group commit, recovery |
+| `vraxelith-model` | none | Arrow schemas, OTLP->Arrow, synthetic data |
+| `vraxelith-storage` | wal, model | Engine: memtables, segments, manifest, maintenance |
+| `vraxelith-query` | storage, model | DataFusion TableProvider, pruning, limits |
+| `vraxelith-server` | storage, query, model | Binary `vraxelith`: OTLP gRPC/HTTP, HTTP API, auth, TLS |
+| `vraxelith-bench` | storage, query, model | Benchmark harness |
 
 Keep the direction acyclic: storage must not depend on query or server.
 
 ## Building and testing
 
+Always run `source scripts/env.sh` first in each new shell. It keeps
+caches/temp inside the repo.
+
 ```bash
 source scripts/env.sh                  # always: keeps caches/temp inside the repo
 cargo build --workspace
-cargo test --workspace                 # ~2–3 min after the first build
+cargo test --workspace                 # ~2-3 min after the first build
 cargo test -p vraxelith-storage --test crash # fault injection only
 cargo test -p vraxelith-server --test kill9 -- --nocapture
 cargo clippy --workspace --all-targets
@@ -29,7 +48,7 @@ cargo fmt --all
 
 ## Invariants to preserve (read before changing storage code)
 
-1. **Ack ⇒ durable per policy.** `Engine::ingest` returns only after the WAL
+1. **Ack => durable per policy.** `Engine::ingest` returns only after the WAL
    commit for its sequence number.
 2. **Visibility = durability.** Snapshots include memtable entries only with
    `seq <= wal.committed_seq()`.
@@ -49,21 +68,44 @@ cargo fmt --all
    identical `(request, ingest_ns)`; changing rules requires bumping
    `CONVERTER_VERSION` and keeping old behaviour for replay.
 
+Invariants 5 and 6 as an ordering:
+
+```mermaid
+flowchart LR
+  w["Write segment and<br/>filter files"] --> f["fsync + rename<br/>+ dir fsync"]
+  f --> pub["Publish manifest<br/>referencing them"]
+  pub --> chk{"Unreferenced by published manifest<br/>and held by no snapshot?"}
+  chk -->|"yes"| del["Delete old files"]
+```
+
 ## Adding things
 
-* **A column**: add it to `schema.rs`, populate it in `convert.rs` for every
-  row (builders must stay aligned), bump `CONVERTER_VERSION` if replayed rows
-  change, and handle old segments without the column (DataFusion schema
-  adaptation; add a test with an old-format file).
-* **A failpoint**: `crate::failpoint!("name")` in a function returning
-  `Result`; tests enable it with `fail::cfg("name", "return")` inside a
-  `FailScenario` in a dedicated test binary.
-* **An index**: build it at segment write (`write_segment`), record its path
-  and checksum in `SegmentMeta`, include it in orphan cleanup, `verify`,
-  `backup`, and retention, and consult it in `TelemetryTable::scan` only as a
-  pruning step that can never drop matching data.
-* **An HTTP endpoint**: authorize first with the narrowest role, emit an
-  `audit!` event for state-changing or data-reading operations.
+### A column
+
+1. Add it to `schema.rs`.
+2. Populate it in `convert.rs` for every row (builders must stay aligned).
+3. Bump `CONVERTER_VERSION` if replayed rows change.
+4. Handle old segments without the column (DataFusion schema adaptation).
+   Add a test with an old-format file.
+
+### A failpoint
+
+1. Add `crate::failpoint!("name")` in a function returning `Result`.
+2. In tests, enable it with `fail::cfg("name", "return")` inside a
+   `FailScenario`, in a dedicated test binary.
+
+### An index
+
+1. Build it at segment write (`write_segment`).
+2. Record its path and checksum in `SegmentMeta`.
+3. Include it in orphan cleanup, `verify`, `backup`, and retention.
+4. Consult it in `TelemetryTable::scan` only as a pruning step that can
+   never drop matching data.
+
+### An HTTP endpoint
+
+1. Authorize first with the narrowest role.
+2. Emit an `audit!` event for state-changing or data-reading operations.
 
 ## Formats and versions
 
