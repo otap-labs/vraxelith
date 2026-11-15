@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use vraxelith_wal::{SyncPolicy, Wal, WalConfig, WalError, segment_file_name};
+use vraxelith_wal::{SyncPolicy, WATERMARK_FILE, Wal, WalConfig, WalError, segment_file_name};
 
 fn cfg(dir: &Path) -> WalConfig {
     let mut c = WalConfig::new(dir);
@@ -268,46 +268,136 @@ fn interval_policy_acks_and_syncs() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Truncating the log at any byte offset (a crash that lost an arbitrary
-    /// unsynced suffix) recovers exactly the records fully inside the prefix.
+    /// A crash loses an arbitrary suffix that the synced watermark does not
+    /// cover: recovery returns exactly the records fully inside the prefix.
+    /// Losing bytes the watermark covers (acknowledged records) is reported
+    /// as corruption instead of being silently truncated (R-02).
     #[test]
-    fn arbitrary_truncation_recovers_a_prefix(n in 1u64..60, cut_frac in 0.0f64..1.0) {
+    fn truncation_is_recovered_above_the_watermark_and_reported_below(
+        n in 2u64..60, k_frac in 0.0f64..1.0, cut_frac in 0.0f64..1.0,
+    ) {
         let d = tempfile::tempdir().unwrap();
-        write_n(big_cfg(d.path()), n, SyncPolicy::Never);
+        let k = 1 + ((n - 1) as f64 * k_frac) as u64;
+        let (wal, _) = Wal::open(big_cfg(d.path())).unwrap();
+        let wm_path = d.path().join(WATERMARK_FILE);
+        rt().block_on(async {
+            for i in 0..n {
+                wal.append(1, payload(i)).await.unwrap();
+                if i + 1 == k {
+                    snapshot_watermark(&wm_path);
+                }
+            }
+        });
+        wal.close().unwrap();
+        drop(wal);
+        // As if the process died right after record k: later syncs never
+        // reached the watermark.
+        fs::write(&wm_path, fs::read(d.path().join("wm.snapshot")).unwrap()).unwrap();
+        let wm = vraxelith_wal::watermark::read(d.path()).unwrap().unwrap();
+        prop_assert_eq!(wm.last_seq, k);
+
         let seg = d.path().join(segment_file_name(1));
         let len = fs::metadata(&seg).unwrap().len();
         let header = vraxelith_wal::format::SEGMENT_HEADER_LEN as u64;
         let cut = header + ((len - header) as f64 * cut_frac) as u64;
         OpenOptions::new().write(true).open(&seg).unwrap().set_len(cut).unwrap();
-        let (wal, rep) = Wal::open(big_cfg(d.path())).unwrap();
-        let got = collect(&wal, 1);
-        prop_assert_eq!(got.len() as u64, rep.records);
-        for (i, (seq, p)) in got.iter().enumerate() {
-            prop_assert_eq!(*seq, i as u64 + 1);
-            prop_assert_eq!(p, &payload(i as u64));
+        match Wal::open(big_cfg(d.path())) {
+            Ok((wal, rep)) => {
+                prop_assert!(cut >= wm.offset, "cut {} below watermark {} accepted", cut, wm.offset);
+                let got = collect(&wal, 1);
+                prop_assert_eq!(got.len() as u64, rep.records);
+                prop_assert!(rep.records >= k);
+                for (i, (seq, p)) in got.iter().enumerate() {
+                    prop_assert_eq!(*seq, i as u64 + 1);
+                    prop_assert_eq!(p, &payload(i as u64));
+                }
+                let next = rt().block_on(wal.append(1, Bytes::from_static(b"z"))).unwrap();
+                prop_assert_eq!(next, got.len() as u64 + 1);
+            }
+            Err(WalError::Corruption { .. }) => prop_assert!(cut < wm.offset),
+            Err(e) => prop_assert!(false, "unexpected error {}", e),
         }
-        let next = rt().block_on(wal.append(1, Bytes::from_static(b"z"))).unwrap();
-        prop_assert_eq!(next, got.len() as u64 + 1);
     }
 
-    /// A flipped bit in the tail segment never yields corrupted records:
-    /// recovery returns an exact prefix of what was written.
+    /// A flipped bit anywhere in an acknowledged record of the active segment
+    /// is reported as corruption; recovery never truncates it away (R-02).
     #[test]
-    fn bit_flip_in_tail_segment_yields_exact_prefix(n in 1u64..40, pos_frac in 0.0f64..1.0, bit in 0u8..8) {
+    fn bit_flip_in_acknowledged_records_is_reported(
+        n in 1u64..40, pos_frac in 0.0f64..1.0, bit in 0u8..8,
+    ) {
         let d = tempfile::tempdir().unwrap();
-        write_n(big_cfg(d.path()), n, SyncPolicy::Never);
+        write_n(big_cfg(d.path()), n, SyncPolicy::Always);
         let seg = d.path().join(segment_file_name(1));
         let mut bytes = fs::read(&seg).unwrap();
         let header = vraxelith_wal::format::SEGMENT_HEADER_LEN;
         let pos = header + ((bytes.len() - header - 1) as f64 * pos_frac) as usize;
         bytes[pos] ^= 1 << bit;
         fs::write(&seg, &bytes).unwrap();
-        let (wal, _) = Wal::open(big_cfg(d.path())).unwrap();
-        let got = collect(&wal, 1);
-        prop_assert!((got.len() as u64) < n);
-        for (i, (seq, p)) in got.iter().enumerate() {
-            prop_assert_eq!(*seq, i as u64 + 1);
-            prop_assert_eq!(p, &payload(i as u64));
-        }
+        let reported = matches!(Wal::open(big_cfg(d.path())), Err(WalError::Corruption { .. }));
+        prop_assert!(reported, "flip at {} not reported", pos);
     }
+}
+
+/// Copy the watermark file to `wm.snapshot` next to it.
+fn snapshot_watermark(wm_path: &Path) {
+    let snap = wm_path.with_file_name("wm.snapshot");
+    fs::copy(wm_path, snap).unwrap();
+}
+
+#[test]
+fn corrupt_last_acknowledged_record_in_active_segment_is_an_error() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(big_cfg(d.path()), 20, SyncPolicy::Always);
+    let seg = d.path().join(segment_file_name(1));
+    let mut bytes = fs::read(&seg).unwrap();
+    let last = bytes.len() - 1; // last payload byte of the last acknowledged record
+    bytes[last] ^= 0x01;
+    fs::write(&seg, &bytes).unwrap();
+    match Wal::open(big_cfg(d.path())) {
+        Err(WalError::Corruption { reason, .. }) => {
+            assert!(reason.contains("acknowledged"), "{reason}")
+        }
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("damaged acknowledged record was silently truncated"),
+    }
+}
+
+#[test]
+fn watermark_pointing_at_a_missing_segment_is_an_error() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(cfg(d.path()), 300, SyncPolicy::Always);
+    let mut bases: Vec<_> = fs::read_dir(d.path())
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().to_string();
+            n.strip_suffix(".wal").map(|b| b.parse::<u64>().unwrap())
+        })
+        .collect();
+    bases.sort();
+    fs::remove_file(d.path().join(segment_file_name(*bases.last().unwrap()))).unwrap();
+    assert!(matches!(
+        Wal::open(cfg(d.path())),
+        Err(WalError::Corruption { .. })
+    ));
+}
+
+#[test]
+fn wal_without_watermark_file_falls_back_to_tail_truncation() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(big_cfg(d.path()), 10, SyncPolicy::Always);
+    fs::remove_file(d.path().join(WATERMARK_FILE)).unwrap();
+    let seg = d.path().join(segment_file_name(1));
+    let len = fs::metadata(&seg).unwrap().len();
+    OpenOptions::new()
+        .write(true)
+        .open(&seg)
+        .unwrap()
+        .set_len(len - 3)
+        .unwrap();
+    let (wal, rep) = Wal::open(big_cfg(d.path())).unwrap();
+    assert!(rep.watermark.is_none());
+    assert_eq!(collect(&wal, 1).len(), 9);
+    drop(wal);
+    // The file is recreated, so the next recovery is protected again.
+    assert!(vraxelith_wal::watermark::read(d.path()).unwrap().is_some());
 }

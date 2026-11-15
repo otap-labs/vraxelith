@@ -29,15 +29,25 @@
 //! # Recovery
 //!
 //! On open, every segment is scanned. Records are validated by CRC32C,
-//! length bounds, and sequence continuity. An invalid suffix of the *last*
-//! segment is a torn write of never-acknowledged data (records are only
-//! acknowledged after the bytes preceding them were synced) and is truncated.
-//! Invalid data in any other segment is reported as corruption because
-//! segments are synced before rotation.
+//! length bounds, and sequence continuity. Invalid data in any segment but
+//! the last is reported as corruption because segments are synced before
+//! rotation. In the last segment, the durable *synced watermark*
+//! ([`watermark`]) separates acknowledged bytes from a possible torn tail:
+//!
+//! * an invalid record, or a file shorter than the watermark, *below* the
+//!   watermark is damage to synced (under `Always`: acknowledged) data and is
+//!   reported as [`WalError::Corruption`];
+//! * an invalid suffix *above* the watermark is a torn write of
+//!   never-acknowledged data and is truncated.
+//!
+//! A WAL directory without a watermark file (created by an older build)
+//! falls back to truncating any invalid suffix of the last segment, with a
+//! warning; the file is created on open.
 
 mod error;
 pub mod format;
 mod reader;
+pub mod watermark;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -55,6 +65,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 pub use error::{Result, WalError};
 use format::{RECORD_HEADER_LEN, SegmentHeader, encode_record};
 pub use reader::{Record, ScanEnd, SegmentScan, scan_segment};
+use watermark::WatermarkFile;
+pub use watermark::{WATERMARK_FILE, Watermark};
 
 /// When acknowledged records are made durable. See the crate docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +144,9 @@ pub struct RecoveryReport {
     pub truncated_bytes: u64,
     pub truncation_reason: Option<String>,
     pub next_seq: u64,
+    /// Synced watermark found on disk (`None`: never written, or no
+    /// watermark file existed).
+    pub watermark: Option<Watermark>,
 }
 
 enum Cmd {
@@ -294,8 +309,29 @@ impl Wal {
         }
 
         let mut bases = list_segments(&dir)?;
+        let (mut wm_file, wm, wm_existed) = WatermarkFile::open(&dir)?;
+        if !wm_existed && !bases.is_empty() {
+            tracing::warn!(
+                dir = %dir.display(),
+                "WAL has no synced watermark (older format): an invalid tail of the \
+                 last segment will be truncated without proof that it was unacknowledged"
+            );
+        }
+        if let Some(w) = wm
+            && bases.last().is_none_or(|&last| w.segment_base > last)
+        {
+            return Err(WalError::Corruption {
+                path: wm_file.path().to_owned(),
+                offset: 0,
+                reason: format!(
+                    "synced watermark refers to WAL segment {} which does not exist",
+                    w.segment_base
+                ),
+            });
+        }
         let mut report = RecoveryReport {
             segments: bases.len(),
+            watermark: wm,
             ..Default::default()
         };
         let mut prev_end: Option<u64> = None; // next expected base
@@ -323,6 +359,34 @@ impl Wal {
                     offset: 0,
                     reason: format!("gap between segments: expected base {expected}, found {base}"),
                 });
+            }
+            if let Some(w) = wm
+                && w.segment_base == base
+            {
+                if let ScanEnd::Invalid { offset, reason } = &scan.end
+                    && *offset < w.offset
+                {
+                    return Err(WalError::Corruption {
+                        path,
+                        offset: *offset,
+                        reason: format!(
+                            "{reason}, inside the synced region (synced through offset {} \
+                             and sequence {}): acknowledged records are damaged",
+                            w.offset, w.last_seq
+                        ),
+                    });
+                }
+                if scan.valid_len < w.offset && scan.end == ScanEnd::Clean {
+                    return Err(WalError::Corruption {
+                        path,
+                        offset: scan.valid_len,
+                        reason: format!(
+                            "segment ends at {} but was synced through offset {} (sequence {}): \
+                             acknowledged records are missing",
+                            scan.valid_len, w.offset, w.last_seq
+                        ),
+                    });
+                }
             }
             if let ScanEnd::Invalid { offset, reason } = &scan.end {
                 if i + 1 < n {
@@ -382,6 +446,23 @@ impl Wal {
             f
         };
         let active_len = active.metadata().map_err(|e| WalError::io(&dir, e))?.len();
+        // Every earlier segment is now sealed; make sure its bytes (possibly
+        // only in the page cache after a process crash) are durable before the
+        // watermark moves past it.
+        if bases.len() >= 2 {
+            let prev = dir.join(segment_file_name(bases[bases.len() - 2]));
+            File::open(&prev)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| WalError::io(&prev, e))?;
+        }
+        let active_base = *bases.last().expect("active segment");
+        wm_file
+            .store(&Watermark {
+                segment_base: active_base,
+                offset: active_len,
+                last_seq: next_seq - 1,
+            })
+            .map_err(|e| WalError::io(wm_file.path(), e))?;
 
         let (committed_tx, _) = watch::channel(next_seq - 1);
         let shared = Arc::new(Shared {
@@ -402,6 +483,7 @@ impl Wal {
             max_batch_bytes: config.max_batch_bytes,
             sync: config.sync,
             buf: Vec::with_capacity(1 << 20),
+            watermark: wm_file,
         };
         let handle = std::thread::Builder::new()
             .name("vraxelith-wal-writer".into())
@@ -596,6 +678,7 @@ struct Writer {
     max_batch_bytes: usize,
     sync: SyncPolicy,
     buf: Vec<u8>,
+    watermark: WatermarkFile,
 }
 
 #[cfg(feature = "failpoints")]
@@ -695,9 +778,17 @@ impl Writer {
         self.file.write_all(&self.buf)
     }
 
+    /// Sync the active segment, then durably advance the synced watermark
+    /// to its current end (see `watermark` for the ordering argument).
     fn do_sync(&mut self) -> std::io::Result<()> {
         failpoint!("wal-sync");
-        self.file.sync_data()
+        self.file.sync_data()?;
+        let base = *self.shared.segments.lock().last().expect("active segment");
+        self.watermark.store(&Watermark {
+            segment_base: base,
+            offset: self.file_len,
+            last_seq: self.written_seq,
+        })
     }
 
     fn fail_batch(batch: &mut Vec<Cmd>, err: impl Fn() -> WalError) {
@@ -790,6 +881,13 @@ impl Writer {
         self.shared.segments.lock().push(base);
         self.file = file;
         self.file_len = format::SEGMENT_HEADER_LEN as u64;
+        self.watermark
+            .store(&Watermark {
+                segment_base: base,
+                offset: self.file_len,
+                last_seq: self.written_seq,
+            })
+            .map_err(|e| WalError::io(self.watermark.path(), e))?;
         tracing::debug!(base, "rotated WAL segment");
         Ok(())
     }

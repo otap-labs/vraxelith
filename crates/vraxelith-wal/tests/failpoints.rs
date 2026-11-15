@@ -39,7 +39,12 @@ fn collect(wal: &Wal, from: u64) -> Vec<(u64, Bytes)> {
 #[test]
 fn io_failures_poison_the_wal_and_recovery_keeps_acked_records() {
     let scenario = fail::FailScenario::setup();
-    for fp in ["wal-sync", "wal-write", "wal-partial-write"] {
+    for fp in [
+        "wal-sync",
+        "wal-watermark-sync",
+        "wal-write",
+        "wal-partial-write",
+    ] {
         let d = tempfile::tempdir().unwrap();
         let c = big_cfg(d.path());
         let (wal, _) = Wal::open(c.clone()).unwrap();
