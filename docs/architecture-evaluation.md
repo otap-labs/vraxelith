@@ -187,10 +187,11 @@ flowchart LR
    No global inverted index yet.
 5. **Metrics:** same engine, with a `series_id` column (hash of
    resource+scope+name+attributes) and sort key (metric, series, time), so
-   per-series data is contiguous and delta/dictionary encodings apply.
+   per-series data is contiguous and dictionary/RLE encoding plus zstd
+   compress it well (delta encodings not enabled yet).
    Specialized layout deferred until benchmarks show the gap (ADR-0005).
 6. **Tiering/objects:** immutable segments + atomic manifest are designed to
-   move to object storage unchanged (ADR-0006, Phase 8).
+   move to object storage unchanged (Phase 8, PLAN step 17).
 
 ## 3. Scoring
 

@@ -10,6 +10,7 @@ logs, traces, and metrics.
 ## Contents
 
 - [What it is](#what-it-is)
+- [Why another telemetry database?](#why-another-telemetry-database)
 - [Architecture overview](#architecture-overview)
 - [Quick start](#quick-start)
 - [Repository map](#repository-map)
@@ -38,6 +39,32 @@ A few more details:
   trace-id filters, Parquet predicate pushdown, and per-query
   memory/time/concurrency/result limits.
 
+## Why another telemetry database?
+
+Most observability backends were built for one signal (Prometheus for
+metrics, Loki for logs, Tempo for traces) or are general databases with an
+OpenTelemetry schema layered on top. Vraxelith starts from OpenTelemetry
+instead:
+
+- **OTel-native data model.** Logs, traces and metrics keep OTLP semantics
+  (temporality, exemplars, histograms, resource/scope) instead of being
+  flattened to fit another system's model.
+- **One engine, all three signals.** One storage format, one SQL query
+  layer, one operational model.
+- **Fast trace-by-id on cheap storage.** Per-segment trace filters avoid a
+  separate trace index service.
+- **Durable by default.** Data is acknowledged only after `fsync`; crash
+  recovery is tested with fault injection and `kill -9`.
+- **Open formats.** Data is stored as standard Parquet, readable by DuckDB,
+  Spark or pyarrow.
+- **Rust, single binary.** Predictable memory use and simple deployment.
+
+> **Status:** pre-release. These are design goals; see
+> [`BENCHMARKS.md`](BENCHMARKS.md) for what has been measured so far and
+> [`RISKS.md`](RISKS.md) for known gaps (for example, attribute values are
+> currently stored as strings, R-07). No competitor benchmarks yet.
+> Background: [`docs/research/competitive-analysis.md`](docs/research/competitive-analysis.md).
+
 ## Architecture overview
 
 ```mermaid
@@ -62,6 +89,10 @@ flowchart LR
   memtables and segments.
 - **Background:** compaction merges segments; retention drops whole expired
   segments.
+
+For the detailed architecture (components, write and read paths, storage
+layout, recovery, security, and diagrams for each project phase), see
+[docs/architecture.md](docs/architecture.md).
 
 ## Quick start
 
@@ -121,6 +152,7 @@ Production configuration, Docker, backups, and upgrades:
 
 | Path | Contents |
 |---|---|
+| [`docs/architecture.md`](docs/architecture.md) | In-depth architecture: components, write/read paths, storage layout, recovery, security, per-phase diagrams |
 | `docs/research` | Literature review, system comparisons, trade-offs, competitive and licence analysis |
 | `docs/design` | Storage engine, query, data model, OTLP behaviour |
 | `docs/adr` | Architecture decision records |

@@ -15,7 +15,8 @@ Metric data points are rows in a `metrics` table, one row per data point:
   * metric name, type, unit,
   * point attributes.
 * Segments are sorted by `(metric_name, series_id, timestamp)`. So each series is
-  contiguous, and Parquet's dictionary/RLE and delta encodings apply.
+  contiguous and Parquet's dictionary/RLE encoding and zstd compress it well.
+  (Delta encodings are not enabled; the writer uses Parquet defaults.)
 
 Column details: `docs/design/data-model.md`.
 
