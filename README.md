@@ -48,12 +48,15 @@ instead:
 
 - **Goal: lossless OTel semantics.** Keep OTLP semantics (temporality,
   exemplars, histograms, resource/scope) instead of flattening them to fit
-  another system's model. This is not complete yet: see
-  [what is preserved today](docs/design/otlp-preservation.md). Main gaps,
-  being fixed in milestone 3B:
-  - attribute values and log bodies are stored as strings (type lost);
-  - scope attributes are not stored for spans and metrics;
-  - resource and scope `schema_url` are not stored.
+  another system's model. Since milestone 3B:
+  - attribute values and log bodies keep their OTel type (lossless text plus
+    a type-code map, [ADR-0008](docs/adr/0008-typed-attributes.md));
+  - scope attributes are stored on all three tables;
+  - resource and scope `schema_url` and dropped counts are stored.
+
+  Remaining gaps (for example `Resource.entity_refs`, metric query
+  semantics, OTLP/HTTP JSON) are listed in the
+  [preservation matrix](docs/design/otlp-preservation.md).
 - **One engine, all three signals.** One storage format, one SQL query
   layer, one operational model.
 - **Fast trace-by-id on cheap storage.** Per-segment trace filters avoid a
@@ -68,8 +71,8 @@ instead:
 
 > **Status:** pre-release. These are design goals; see
 > [`BENCHMARKS.md`](BENCHMARKS.md) for what has been measured so far and
-> [`RISKS.md`](RISKS.md) for known gaps (for example, attribute values are
-> currently stored as strings, R-07). No competitor benchmarks yet.
+> [`RISKS.md`](RISKS.md) for known gaps (for example, metric query
+> semantics are not defined yet, R-08). No competitor benchmarks yet.
 > Priorities are in [`PLAN.md`](PLAN.md).
 > Background: [`docs/research/competitive-analysis.md`](docs/research/competitive-analysis.md).
 

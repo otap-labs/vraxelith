@@ -31,8 +31,9 @@ Per-signal sort keys, also recorded as Parquet `sorting_columns`:
 
 ### Attributes
 
-Attributes are `Map<Utf8,Utf8>` columns. Non-string values are rendered as canonical
-strings / JSON (`crates/vraxelith-model/src/anyvalue.rs`).
+Attributes are `Map<Utf8,Utf8>` columns holding each value as lossless text, plus a
+sibling `Map<Utf8,UInt8>` type map for non-string values
+(`crates/vraxelith-model/src/anyvalue.rs`; [ADR-0008](0008-typed-attributes.md)).
 
 ## Why Parquet rather than a custom format?
 
@@ -47,6 +48,7 @@ format to put all metadata in one read. We compensate by keeping per-segment met
 
 ## Consequences
 
-* Typed attribute values are not preserved (RISKS R-07).
+* Typed attribute values are preserved through the type maps of ADR-0008 (RISKS R-07,
+  resolved in table schema version 2).
 * Logs sorted by service then time means a time-range query across services touches
   every row group's statistics; acceptable while partitions are 1 h.

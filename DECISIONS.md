@@ -16,6 +16,7 @@ Index of Architecture Decision Records. Each ADR states:
 | [0005](docs/adr/0005-metrics-layout.md) | Metrics in the columnar engine with series ids | Accepted (revisit after benchmarks) |
 | [0006](docs/adr/0006-tenancy-and-auth.md) | Tenancy as a storage dimension; API keys bound to tenants | Accepted |
 | [0007](docs/adr/0007-query-engine.md) | Apache DataFusion as query engine | Accepted |
+| [0008](docs/adr/0008-typed-attributes.md) | Typed attribute values as sibling type-code maps | Accepted |
 
 Supporting analysis:
 

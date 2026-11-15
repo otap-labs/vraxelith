@@ -1,0 +1,151 @@
+{
+  "args": {
+    "dir": ".tmp/bench/d-base-50-2",
+    "traces": 25000,
+    "spans_per_trace": 8,
+    "logs": 250000,
+    "metric_series": 500,
+    "metric_points": 60,
+    "batch": 50,
+    "concurrency": 8,
+    "sync": "always",
+    "hours": 6,
+    "queries": 10,
+    "out": ".tmp/bench/base-50-2.json"
+  },
+  "environment": {
+    "cpus": 16,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "mem_total_kb": 32841584,
+    "git_commit": "4f3fb7b",
+    "profile": "release"
+  },
+  "ingest": [
+    {
+      "signal": "spans",
+      "records": 200016,
+      "requests": 4167,
+      "otlp_bytes": 32029241,
+      "wall_seconds": 2.292458686,
+      "records_per_second": 87249.55490866369,
+      "otlp_mb_per_second": 13.971567381171118,
+      "cpu_seconds": 2.854977,
+      "cpu_seconds_per_million_records": 14.273743100551956,
+      "request_latency_ms_p50": 3.818633,
+      "request_latency_ms_p99": 11.731300000000001
+    },
+    {
+      "signal": "logs",
+      "records": 250000,
+      "requests": 5000,
+      "otlp_bytes": 44908237,
+      "wall_seconds": 2.817481072,
+      "records_per_second": 88731.74073270225,
+      "otlp_mb_per_second": 15.939144168986985,
+      "cpu_seconds": 2.5306489999999995,
+      "cpu_seconds_per_million_records": 10.122595999999998,
+      "request_latency_ms_p50": 4.020234,
+      "request_latency_ms_p99": 10.903993
+    },
+    {
+      "signal": "metrics",
+      "records": 150000,
+      "requests": 500,
+      "otlp_bytes": 14434079,
+      "wall_seconds": 0.31140236,
+      "records_per_second": 481691.9178133396,
+      "otlp_mb_per_second": 46.35186130252834,
+      "cpu_seconds": 0.6961839999999997,
+      "cpu_seconds_per_million_records": 4.641226666666665,
+      "request_latency_ms_p50": 4.457438,
+      "request_latency_ms_p99": 11.6935
+    }
+  ],
+  "recovery": {
+    "memtable_bytes_at_crash": 160227080,
+    "wal_records_replayed": 683,
+    "wal_records_skipped": 8984,
+    "open_seconds": 0.202123227
+  },
+  "storage": {
+    "flush_seconds": 0.388598515,
+    "compaction_seconds": 0.000022,
+    "compaction_merges": 0,
+    "segments": 54,
+    "segment_bytes": 22480452,
+    "trace_filter_bytes": 276064,
+    "bytes_per_span": 48.391363690904726,
+    "bytes_per_log": 48.883656,
+    "bytes_per_metric_point": 4.263253333333333,
+    "otlp_bytes_total": 91371557,
+    "compression_ratio_vs_otlp": 4.064489317207679,
+    "wal_payload_bytes_written": 91545563,
+    "segment_bytes_written_flush": 22480452,
+    "segment_bytes_written_compaction": 0,
+    "write_amplification_vs_otlp": 1.2479377471919406,
+    "peak_rss_mb": 512.5546875
+  },
+  "queries": [
+    {
+      "name": "trace_by_id",
+      "sql_example": "SELECT * FROM spans WHERE trace_id = 'f465b9a16a9e786e4f450980185dc406' ORDER BY start_time",
+      "runs": 10,
+      "p50_ms": 6.744257,
+      "p95_ms": 16.043837,
+      "p99_ms": 16.043837,
+      "max_ms": 16.043837,
+      "rows_last": 8
+    },
+    {
+      "name": "logs_15min_one_service_count",
+      "sql_example": "SELECT count(*) FROM logs WHERE service_name = 'checkout' AND timestamp >= to_timestamp_nanos(1700000000000000000) AND timestamp < to_timestamp_nanos(1700000900000000000)",
+      "runs": 10,
+      "p50_ms": 7.2413620000000005,
+      "p95_ms": 8.285170999999998,
+      "p99_ms": 8.285170999999998,
+      "max_ms": 8.285170999999998,
+      "rows_last": 1
+    },
+    {
+      "name": "logs_errors_by_service_all_time",
+      "sql_example": "SELECT service_name, count(*) AS n FROM logs WHERE severity_number >= 17 GROUP BY service_name ORDER BY n DESC",
+      "runs": 10,
+      "p50_ms": 16.344839999999998,
+      "p95_ms": 26.630326999999998,
+      "p99_ms": 26.630326999999998,
+      "max_ms": 26.630326999999998,
+      "rows_last": 8
+    },
+    {
+      "name": "spans_p99_duration_by_service_1h",
+      "sql_example": "SELECT service_name, approx_percentile_cont(duration_ns, 0.99) AS p99 FROM spans WHERE start_time >= to_timestamp_nanos(1700000000000000000) AND start_time < to_timestamp_nanos(1700003600000000000) GROUP BY service_name",
+      "runs": 10,
+      "p50_ms": 11.7179,
+      "p95_ms": 12.767409,
+      "p99_ms": 12.767409,
+      "max_ms": 12.767409,
+      "rows_last": 8
+    },
+    {
+      "name": "logs_needle_user_id_all_time",
+      "sql_example": "SELECT count(*) FROM logs WHERE attributes['user.id'] = 'u0'",
+      "runs": 10,
+      "p50_ms": 17.050045,
+      "p95_ms": 19.328664999999997,
+      "p99_ms": 19.328664999999997,
+      "max_ms": 19.328664999999997,
+      "rows_last": 1
+    },
+    {
+      "name": "metrics_one_metric_by_series",
+      "sql_example": "SELECT series_id, max(value_double) FROM metrics WHERE metric_name = 'system.cpu.utilization' AND attributes['shard'] = '0' GROUP BY series_id",
+      "runs": 10,
+      "p50_ms": 17.958153,
+      "p95_ms": 20.323173,
+      "p99_ms": 20.323173,
+      "max_ms": 20.323173,
+      "rows_last": 8
+    }
+  ]
+}

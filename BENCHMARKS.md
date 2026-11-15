@@ -25,6 +25,7 @@ reproducible from the raw JSON/logs in `bench-results/`.
   - [Storage](#storage)
   - [Recovery](#recovery)
   - [Queries](#queries-warm-after-compaction-24-m-rows-total)
+- [Milestone 3B + WAL watermark: before/after](#milestone-3b--wal-watermark-beforeafter-2026-11-14)
 - [Not yet measured](#not-yet-measured)
 - [Reproduce](#reproduce)
 
@@ -182,6 +183,59 @@ Observations:
   footer reads, not data volume.
 - How trace-by-id scales with 10^3-10^4 segments is the open question for
   ADR-0004.
+
+## Milestone 3B + WAL watermark: before/after (2026-11-14)
+
+Same machine, same harness, release builds of the code before (`base`,
+commit `4f3fb7b`) and after (`new`, uncommitted 3B + 3A changes) these
+changes, run alternately. `sync=always`, 8 tasks, reduced dataset
+(`--traces 25000 --logs 250000 --metric-series 500 --metric-points 60
+--queries 10`), two runs each. Raw files: `bench-results/2026-11-14-3b-*.json`.
+
+The `new` build combines three changes, so the effects below are **not
+attributed** to any one of them:
+
+1. typed attribute maps, complete resource/scope columns, `series_id` v2;
+2. the synced watermark (one extra small `fdatasync` per group commit);
+3. the memory-accounting fix (memtables now freeze at their configured
+   size in real bytes, so they hold up to ~15x more rows before flushing).
+
+Mean of two runs:
+
+| Batch | Signal | base rec/s | new rec/s | Change | base CPU s / M rec | new CPU s / M rec |
+|---|---|---|---|---|---|---|
+| 500 | spans | 513k | 398k | -22% | 6.46 | 6.85 |
+| 500 | logs | 611k | 507k | -17% | 5.49 | 6.52 |
+| 500 | metrics | 468k | 225k | -52% | 6.83 | 9.22 |
+| 50 | spans | 74k | 61k | -18% | 14.87 | 22.10 |
+| 50 | logs | 74k | 69k | -7% | 10.88 | 13.56 |
+| 50 | metrics | 469k | 392k | -16% | 4.79 | 4.27 |
+
+| Storage and memory | base | new |
+|---|---|---|
+| Bytes per span (batch 500) | 48.33 | 48.68 (+0.7%) |
+| Bytes per log (batch 500) | 47.35 | 47.38 |
+| Peak RSS, batch 500 | 768-847 MB | 676-741 MB |
+| Peak RSS, batch 50 | 501-513 MB | 1,604-1,731 MB (1) |
+
+Notes:
+
+1. Expected after the accounting fix: before it, a 50-record batch was
+   accounted at ~40x its real size, so memtables froze after ~1.6 MiB of
+   real data. They now fill to `memtable_flush_bytes` (64 MiB per stream)
+   as configured. Accounting is still ~1.3-1.6x below real allocations for
+   50-row batches (per-batch fixed overhead; RISKS R-28).
+
+Interpretation:
+
+- **Storage cost of typed values and the new columns is negligible** on
+  this data (+0.7% bytes per span).
+- **Ingest throughput dropped 7-52% and CPU per record rose up to ~50%.**
+  Each ingest phase lasts only 0.3-0.7 s, so these runs cannot separate
+  conversion cost, the extra `fdatasync`, and larger flushes overlapping the
+  next phase (metrics runs last). This is a measured regression with an
+  open follow-up: longer runs, a profile of the converter, and a run with
+  the watermark disabled in a test build (PLAN milestone 4).
 
 ## Not yet measured
 

@@ -20,10 +20,10 @@ Contents:
 
 | Status | Risks |
 |---|---|
-| Open | R-01, R-02, R-05, R-06, R-07, R-08, R-09, R-10, R-12, R-13, R-14, R-20, R-25, R-26, R-27, R-28, R-29, R-30, R-31 |
-| Mitigated | R-03, R-15 |
+| Open | R-01, R-05, R-06, R-08, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33 |
+| Mitigated | R-03, R-15, R-30 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
-| Resolved | R-18 |
+| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29 |
 
 ## Risk register
 
@@ -34,12 +34,12 @@ Short form. Full description and mitigation for each risk are in
 | ID | Risk | Impact | Status |
 |---|---|---|---|
 | [R-01](#r-01) | Power-loss durability untested on real hardware | Acknowledged data loss on power failure would go unnoticed | Open (PLAN step 27) |
-| [R-02](#r-02) | Corruption in synced region of last WAL segment is truncated | Silent loss of acknowledged records after media corruption | Open (PLAN step 1) |
+| [R-02](#r-02) | Corruption in synced region of last WAL segment is truncated | Silent loss of acknowledged records after media corruption | **Resolved** (PLAN step 1) |
 | [R-03](#r-03) | WAL replay re-runs the OTLP->Arrow converter | Rows after crash differ from rows acknowledged | Mitigated |
 | [R-04](#r-04) | At-least-once delivery: client retries after our fsync | Duplicate rows | Accepted |
 | [R-05](#r-05) | Ingest conversion runs on async worker threads | Latency spikes | Open (PLAN step 14) |
 | [R-06](#r-06) | DataFusion memory pool misses snapshots and decode buffers | Query memory can exceed `memory_limit_bytes` | Open (PLAN step 14) |
-| [R-07](#r-07) | Attribute values stored as strings | Lossy round-trip for typed attributes; numeric comparisons need casts | Open (PLAN step 6) |
+| [R-07](#r-07) | Attribute values stored as strings | Lossy round-trip for typed attributes; numeric comparisons need casts | **Resolved** (PLAN step 6) |
 | [R-08](#r-08) | Metric temporality stored but not normalized; other metric semantics undefined | Incorrect query results if users mix temporalities | Open (PLAN steps 10, 23) |
 | [R-09](#r-09) | Trace filters loaded lazily, never evicted | Memory grows with retained segment count (~1.1 bytes/span) | Open (PLAN step 16) |
 | [R-10](#r-10) | No per-tenant ingest quotas or fair scheduling | Noisy neighbour causes retryable rejections for others | Open (PLAN step 13) |
@@ -57,14 +57,15 @@ Short form. Full description and mitigation for each risk are in
 | [R-22](#r-22) | No profiles signal | OTel profiles cannot be stored | Accepted (PLAN step 34) |
 | [R-23](#r-23) | No semantic-convention awareness beyond `service.name` | Filters on common attributes (`http.*`, `db.*`) scan map columns | Accepted (PLAN step 35) |
 | [R-24](#r-24) | SQL is the only query interface | No PromQL/TraceQL/LogQL; Grafana and existing dashboards need SQL | Accepted (PLAN step 36) |
-| [R-25](#r-25) | Metric series identity incomplete and untyped | Distinct metric streams can share a `series_id` | Open (PLAN step 8) |
-| [R-26](#r-26) | Scope attributes missing on spans/metrics; `schema_url` and dropped counts omitted | Irreversible loss of OTLP fields once the WAL is reclaimed | Open (PLAN step 7) |
-| [R-27](#r-27) | Number points with the no-recorded-value flag are rejected | Valid OTLP staleness markers are lost and counted as rejected | Open (PLAN step 9) |
+| [R-25](#r-25) | Metric series identity incomplete and untyped | Distinct metric streams can share a `series_id` | **Resolved** (PLAN step 8) |
+| [R-26](#r-26) | Scope attributes missing on spans/metrics; `schema_url` and dropped counts omitted | Irreversible loss of OTLP fields once the WAL is reclaimed | **Resolved** (PLAN step 7) |
+| [R-27](#r-27) | Number points with the no-recorded-value flag are rejected | Valid OTLP staleness markers are lost and counted as rejected | **Resolved** (PLAN step 9) |
 | [R-28](#r-28) | No process-wide memory budget | Process RSS is not bounded under mixed load; risk of OOM | Open (PLAN step 13) |
-| [R-29](#r-29) | OTLP/HTTP error bodies are not `google.rpc.Status` | Violates an OTLP spec MUST; clients cannot parse error details | Open (PLAN step 11) |
-| [R-30](#r-30) | No explicit schema/format version contract | Upgrades and rollbacks have no defined reader rules | Open (PLAN step 4) |
+| [R-29](#r-29) | OTLP/HTTP error bodies are not `google.rpc.Status` | Violates an OTLP spec MUST; clients cannot parse error details | **Resolved** (PLAN step 11) |
+| [R-30](#r-30) | No explicit schema/format version contract | Upgrades and rollbacks have no defined reader rules | Mitigated (PLAN step 4: migrations, fixtures, rollback tests open) |
 | [R-31](#r-31) | Query snapshots are taken per table scan | A cross-table query may see tables at different points | Open (PLAN step 22) |
 | [R-32](#r-32) | `wal_sync = interval` makes unsynced data visible | Queries can return rows that an OS crash or power loss removes | Accepted (documented) |
+| [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 
 ## Details
 
@@ -79,16 +80,34 @@ Short form. Full description and mitigation for each risk are in
 
 - **Risk:** corruption inside the synced region of the **last** WAL segment
   is treated as a torn tail and truncated, not reported.
-- **Mitigation / next step:** PLAN step 1 (milestone 3A, before flush
-  parallelization).
-  - Persist a synced watermark and refuse to truncate below it.
-  - A sidecar updated only at rotation/checkpoint is **insufficient**:
-    records acknowledged after the last update would sit outside the
-    persisted watermark, so their corruption would still be truncated.
-  - The fix must specify crash ordering between WAL data and the synced
-    watermark, including watermark corruption, a failed sync, and rotation.
-  - Acceptance test: corrupt an acknowledged record in the **active** WAL
-    segment; recovery must fail explicitly.
+- **Original plan:** PLAN step 1 (milestone 3A). A sidecar updated only at
+  rotation/checkpoint is **insufficient**: records acknowledged after the
+  last update would sit outside the persisted watermark. The fix had to
+  specify crash ordering, watermark corruption, a failed sync, and rotation.
+- **Resolution:** a durable synced watermark, `wal/SYNCED`
+  (`crates/vraxelith-wal/src/watermark.rs`; ADR-0002;
+  `docs/design/storage-engine.md`):
+  - two checksummed slots in separate 4 KiB blocks, updated alternately;
+  - per group commit: write records, `fdatasync` segment, write slot,
+    `fdatasync` watermark, then acknowledge;
+  - recovery reports an invalid record or missing bytes below the watermark
+    as `WalError::Corruption` and truncates only above it;
+  - a failed watermark write/sync poisons the WAL;
+  - a WAL without `SYNCED` (older build) falls back to tail truncation with
+    a warning.
+- **Tests:**
+  - `corrupt_last_acknowledged_record_in_active_segment_is_an_error` (the
+    acceptance test);
+  - property tests `truncation_is_recovered_above_the_watermark_and_reported_below`
+    and `bit_flip_in_acknowledged_records_is_reported`;
+  - `watermark_pointing_at_a_missing_segment_is_an_error`,
+    `wal_without_watermark_file_falls_back_to_tail_truncation`;
+  - unit tests for slot alternation and torn-slot fallback;
+  - failpoint `wal-watermark-sync` in
+    `io_failures_poison_the_wal_and_recovery_keeps_acked_records`.
+- **Residual:** one extra small `fdatasync` per group commit. (benchmark of
+  the watermark cost: see BENCHMARKS.md) Power loss on real hardware is
+  still untested (R-01).
 
 ### R-03
 
@@ -97,6 +116,12 @@ Short form. Full description and mitigation for each risk are in
 - **Mitigation:** `converter_version` in payload; replay refuses unknown
   versions. Converter changes must bump the version and keep old logic for
   replay.
+- **Milestone 3B:** `CONVERTER_VERSION` is now 2. Version-1 payloads are
+  replayed with the version-2 converter on purpose: their rows can only be
+  stored in table schema version 2, and version 2 keeps every field version
+  1 kept. This only happens when an engine upgrades a data directory that
+  has no segments (`check_schema_version`); unknown versions are still
+  refused (test `converter_versions_on_replay`).
 
 ### R-04
 
@@ -125,9 +150,16 @@ Short form. Full description and mitigation for each risk are in
 
 - **Risk:** attribute values are stored as strings (`Map<Utf8,Utf8>`);
   original OTel types (int/double/bool/bytes) are not recoverable.
-- **Mitigation / next step:** PLAN step 6 (milestone 3B): typed attribute
-  columns or a variant encoding, also for log bodies, under the explicit
-  format versioning of PLAN step 4. Exact current behaviour:
+- **Resolution:** PLAN step 6, table schema version 2
+  ([ADR-0008](docs/adr/0008-typed-attributes.md)). Every attribute map has a
+  sibling `Map<Utf8,UInt8>` type map holding only non-string entries; logs
+  have `body_type`. Values are stored as lossless text, nested values as
+  OTLP/JSON. Numeric comparisons still need casts on the text value.
+  Tests: `logs_preserve_types_body_and_resource_scope`,
+  `spans_preserve_types_and_resource_scope`,
+  `metrics_preserve_types_metadata_and_resource_scope`, and
+  `typed_and_complete_rows_survive_flush_compaction_and_recovery`.
+  Field list:
   [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md).
 
 ### R-08
@@ -265,8 +297,14 @@ Short form. Full description and mitigation for each risk are in
   - Attribute values are hashed as rendered strings, so int `1` and string
     `"1"` are indistinguishable.
   - Distinct metric streams can therefore receive the same `series_id`.
-- **Mitigation / next step:** PLAN step 8: a versioned, typed canonical
-  identity, retaining enough information to resolve hash collisions.
+- **Resolution:** PLAN step 8, `series_id` v2 (table schema version 2): a
+  typed hash over resource attributes and schema URL, scope name, version,
+  attributes and schema URL, metric name, point type, unit, temporality,
+  monotonicity and point attributes (attribute sets as unordered sets).
+  Description and metadata are not identifying. All inputs are stored as
+  columns, so a collision can be resolved by grouping on them.
+  Definition: [`docs/design/data-model.md`](docs/design/data-model.md#series-id).
+  Test: `series_id_covers_every_identifying_property`.
 
 ### R-26
 
@@ -276,8 +314,13 @@ Short form. Full description and mitigation for each risk are in
   - resource and scope `dropped_attributes_count` are not stored.
 
   Once the WAL is reclaimed, a later schema upgrade cannot reconstruct them.
-- **Mitigation / next step:** PLAN step 7, verified by the conformance
-  fixtures of PLAN step 5. Field list:
+- **Resolution:** PLAN step 7, table schema version 2. Every table ends
+  with the same resource and scope columns: attributes (typed), dropped
+  counts, schema URLs, scope name and version. Metrics also store
+  `Metric.metadata`. Still omitted: `Resource.entity_refs` (development
+  status in OTel). Verified through flush, compaction and recovery by
+  `typed_and_complete_rows_survive_flush_compaction_and_recovery`
+  (PLAN step 5). Field list:
   [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md).
 
 ### R-27
@@ -285,7 +328,11 @@ Short form. Full description and mitigation for each risk are in
 - **Risk:** the number-point converter rejects points with no value without
   checking the no-recorded-value flag, so valid OTLP points (for example
   staleness markers) are counted as rejected and lost.
-- **Mitigation / next step:** PLAN step 9.
+- **Resolution:** PLAN step 9. Points with the no-recorded-value flag are
+  stored for all point types, with all value fields null; histogram bucket
+  validation is skipped for them; `flags` and exemplars are kept. Test:
+  `no_recorded_value_points_are_stored_not_rejected`. Query semantics for
+  staleness remain part of R-08 (PLAN step 10).
 
 ### R-28
 
@@ -297,15 +344,32 @@ Short form. Full description and mitigation for each risk are in
   admission control and tenant allocations underneath (with R-10); measure
   decoded compaction memory; release gate on bounded RSS under concurrent
   ingestion, queries, compaction and backup.
+- **Related fix (does not resolve R-28):** converted batches kept the
+  Arrow builders' pre-allocated buffers (~1024 slots), so a 10-row OTLP
+  request pinned ~100-340 KB in the memtable for ~4-5 KB of data (~40x).
+  The converter now calls `shrink_to_fit` on every column; accounted memory
+  per 10-row request dropped from 175-336 KB to 9-15 KB. Found when
+  `concurrent_ingest_and_snapshots_are_consistent` exceeded its memtable
+  budget.
+- **Remaining gap:** a counting allocator shows real allocations are still
+  ~1.3-1.6x the accounted size for ~50-row batches (per-batch fixed
+  overhead: array metadata and nested field types). Memtables now fill to
+  `memtable_flush_bytes` in (accounted) real bytes, so peak RSS can be
+  higher than before the fix (BENCHMARKS.md, batch-50 runs).
 
 ### R-29
 
 - **Risk:** OTLP/HTTP error responses use a custom JSON body
   (`{"error": "..."}`), but the OTLP spec says servers MUST return a
   protobuf `google.rpc.Status`.
-- **Mitigation / next step:** PLAN step 11 (milestone 3B, mandatory
-  protobuf-path conformance), with tests for errors from auth, body limits,
-  decompression, decoding and overload.
+- **Resolution:** PLAN step 11. Every 4xx/5xx response of `/v1/logs`,
+  `/v1/traces` and `/v1/metrics` is a protobuf `google.rpc.Status`
+  (`application/x-protobuf`), including framework errors (413 body limit,
+  405). Status code and headers (`Retry-After`) are kept. Code mapping:
+  [`docs/design/otlp.md`](docs/design/otlp.md). Test:
+  `otlp_http_errors_are_google_rpc_status` (missing key, wrong role, JSON
+  content type, bad protobuf, bad gzip, raw and decompressed body over
+  limit, overload 503 + `Retry-After`, GET 405).
 
 ### R-30
 
@@ -313,8 +377,19 @@ Short form. Full description and mitigation for each risk are in
   versioned headers (WAL, manifest, trace filter) protect individual files,
   but Parquet `created_by` is only a producer string, and there are no
   supported-reader rules, migration fixtures or rollback tests.
-- **Mitigation / next step:** PLAN step 4 (milestone 3A, before 3B changes
-  stored columns).
+- **Mitigation (done):** PLAN step 4, partially.
+  - Version contract: `vraxelith_model::SCHEMA_VERSION = 2`; the manifest
+    records `table_schema_version`, each segment entry `schema_version`
+    (both absent => 1), and Parquet files carry `vraxelith.schema_version`
+    metadata.
+  - Reader rule: a build opens a data directory only if its
+    `table_schema_version` equals `SCHEMA_VERSION`; a directory without
+    segments is upgraded in place; otherwise open fails with
+    `IncompatibleSchema`. Tests: `data_directory_with_another_schema_version_is_refused`
+    (older and newer), `empty_data_directory_with_old_schema_version_is_upgraded`.
+- **Residual / next step:** no migrations, migration fixtures or rollback
+  tests yet; version-1 data directories with segments cannot be opened by
+  this build. Parquet `created_by` remains informational.
 
 ### R-31
 
@@ -334,3 +409,15 @@ Short form. Full description and mitigation for each risk are in
 - **Mitigation:** documented in `docs/design/storage-engine.md`,
   `docs/architecture.md` and `docs/operations.md`; `always` is the
   default.
+
+### R-33
+
+- **Risk:** after milestone 3B (typed attributes, complete resource/scope
+  columns, `series_id` v2), the synced watermark, and the memory-accounting
+  fix, short in-process runs show ingest throughput 7-52% lower and CPU per
+  record up to ~50% higher (BENCHMARKS.md, "Milestone 3B + WAL watermark").
+  The runs are too short (0.3-0.7 s per phase) to attribute the cost.
+- **Mitigation / next step:** PLAN step 12: longer runs, a converter
+  profile, and a test build without the watermark to split the cost; then
+  optimize the dominant part. Storage cost is unaffected (+0.7% bytes per
+  span).

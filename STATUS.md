@@ -10,8 +10,8 @@ review):
 | Milestone | State | Notes |
 |---|---|---|
 | 0-2 Research, requirements, vertical slice | Complete | |
-| 3A Storage correctness | In progress | Crash safety, recovery, compaction, retention built; WAL watermark (R-02), disk-full, fuzzing, schema versions open |
-| 3B OTel correctness | In progress | Coverage per field in the preservation matrix; typed values, scope/schema_url, series identity, no-recorded-value, HTTP error bodies open |
+| 3A Storage correctness | In progress | Done: crash safety, recovery, compaction, retention, WAL synced watermark (R-02, step 1). Partial: schema versions (version contract + reader rule; no migrations, step 4). Open: disk-full/EIO, fuzzing |
+| 3B OTel correctness | In progress | Done: conformance fixtures, typed values, scope/resource/schema_url, series identity, no-recorded-value, HTTP error bodies (steps 5-9, 11). Open: metrics correctness semantics (step 10) |
 | 4 Resource safety and performance | Started | Time pruning, trace filters, Parquet pushdown, per-component limits; no global budget |
 | 5 Signal usability | Not started | SQL and trace-by-id only |
 | 6 Operational release | Partial | TLS, API keys, tenancy, audit log, metrics, backup, verify; no soak, power-loss, runbooks |
@@ -28,14 +28,19 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | All suites pass (~ 60 tests, see below) |
-| `cargo clippy --workspace --all-targets` | No warnings |
+| `cargo test --workspace --all-features` | 77 tests pass (see below) |
+| `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
-The ~ 60 tests include:
+The 77 tests include:
 
-- property tests,
-- fault injection at 11 points,
+- property tests (including WAL truncation and bit flips against the synced
+  watermark),
+- fault injection at 11 points, plus the `wal-watermark-sync` failpoint,
+- OTLP fidelity fixtures through flush, compaction and recovery
+  (`vraxelith-storage/tests/fidelity.rs`),
+- schema-version reader-rule tests,
+- `google.rpc.Status` bodies for every OTLP/HTTP error,
 - a reference-model test across 6 crash/restart cycles,
 - a `kill -9` test of the real binary that passed 4 separate runs.
 
@@ -48,24 +53,35 @@ The ~ 60 tests include:
    - Found by the benchmark harness.
 2. **Failpoint tests leaked into parallel tests.**
    - Fix: isolated into their own test binaries.
+3. **Converted batches pinned ~40x their size in memtables.**
+   - Arrow builders pre-allocate ~1024 slots and the batches kept those
+     buffers: a 10-row OTLP request pinned ~100-340 KB for ~4-5 KB of data.
+   - Fix: the converter calls `shrink_to_fit` on every column; accounted
+     memory per 10-row request dropped from 175-336 KB to 9-15 KB.
+   - Found because the new 3B columns pushed
+     `concurrent_ingest_and_snapshots_are_consistent` over its memtable
+     budget. Relates to R-28 (not resolved by this).
 
 ## Most important next steps
 
 In `PLAN.md` order:
 
-1. **3A, PLAN step 1:** R-02 WAL synced watermark, with crash ordering for
-   watermark corruption, failed sync and rotation, so corruption of
-   acknowledged records is reported.
-2. **3A, PLAN steps 2-4:** disk-full / EIO tests, fuzzing, explicit schema
-   versions (release gates).
-3. **3B, PLAN steps 5-11:** OTLP fidelity: conformance fixtures, typed
-   attributes, scope/resource/schema_url, series identity,
-   no-recorded-value, metrics semantics, `google.rpc.Status` HTTP errors.
-4. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
+1. **3A, PLAN step 2:** disk-full / EIO tests (ENOSPC and EIO at WAL
+   write, segment write, manifest publication).
+2. **3A, PLAN step 3:** fuzzing of the WAL reader, manifest loader,
+   trace-filter loader and OTLP decode.
+3. **3A, PLAN step 4 (rest):** migrations, migration fixtures and rollback
+   tests for schema versions (R-30).
+4. **3B, PLAN step 10:** metrics correctness semantics (R-08): counter
+   resets, gaps, overlapping writers, duplicate timestamps, out-of-order
+   points, staleness, histogram aggregation, mixed temporalities.
+5. **4, PLAN step 12 first:** attribute and reduce the post-3B ingest
+   regression (R-33: 7-52% lower in-process throughput).
+6. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
    then flush parallelization (bottleneck above ~250k records/s;
    BENCHMARKS.md) and trace-by-id scaling at 10^3-10^4 segments (ADR-0004
    revisit).
-5. Make the repository public once ready (licence: Apache-2.0).
+7. Make the repository public once ready (licence: Apache-2.0).
 
 ## How to resume
 

@@ -178,6 +178,7 @@ sequenceDiagram
     E->>W: submit(payload), assigns seq
     E->>T: push(seq, rows)
     W->>W: batch queued records, write + fsync
+    W->>W: advance synced watermark (wal/SYNCED), fsync
     W-->>E: committed
     E-->>S: ok
     S-->>C: success (or partial success with rejected count)
@@ -187,7 +188,7 @@ Key properties:
 
 | Property | How it is achieved |
 |---|---|
-| Durable acknowledgement | Reply only after the WAL record is fsynced (`wal_sync = always`, the default) |
+| Durable acknowledgement | Reply only after the WAL record is fsynced and covered by the synced watermark (`wal_sync = always`, the default) |
 | Throughput | Group commit: one fsync covers many concurrent requests |
 | No dirty reads (default) | Queries only see memtable entries with `seq <= committed_seq`; see note below |
 | Ordering | A short `ingest_order` lock assigns the sequence number and inserts into the memtable together |
@@ -307,6 +308,7 @@ flowchart TD
     root --> wal["wal/"]
     root --> seg["segments/"]
     wal --> wf["00000000000000000001.wal<br/>named by first sequence number"]
+    wal --> sy["SYNCED<br/>synced watermark, 2 slots"]
     seg --> ten["tenant/"]
     ten --> sig["signal/"]
     sig --> pq["0000000000000017.parquet<br/>immutable segment"]
@@ -316,13 +318,20 @@ flowchart TD
 | File | Format | Mutable? |
 |---|---|---|
 | WAL files | Custom: 32-byte header (`VRXWAL`), records with CRC32C | Append-only, deleted when fully flushed |
+| `wal/SYNCED` | Custom: two 44-byte slots (`VRXSYNC1`) with CRC32C, 8 KiB | Slots overwritten alternately |
 | Segments | Standard Apache Parquet | Immutable |
 | Trace filters | Custom binary (`VRXTFLT1`), binary fuse filter | Immutable |
 | MANIFEST | Checksummed JSON, replaced via tmp + fsync + rename | Replaced atomically |
 | LOCK | Empty file held with `flock` | - |
 
 Segments are plain Parquet, so external tools (DuckDB, Spark, pyarrow) can
-read them. Only files listed in the MANIFEST are live.
+read them. Only files listed in the MANIFEST are live. Each segment carries
+its table schema version (`vraxelith.schema_version` metadata; currently 2).
+
+The synced watermark records how far the active WAL segment is known to be
+fsynced. Recovery uses it to tell a torn tail (truncated) from damage to
+acknowledged records (reported). Details: `docs/design/storage-engine.md`
+and ADR-0002.
 
 ### Segment life cycle
 
@@ -376,17 +385,19 @@ flowchart TD
     a["flock LOCK"] -->|"held by another process"| x1["fail"]
     a --> b["delete MANIFEST.tmp"]
     b --> c["load MANIFEST (verify CRC32C)"]
+    c -->|"segments with another<br/>schema version"| x3["refuse to start:<br/>IncompatibleSchema"]
     c --> d["delete segment files not in MANIFEST"]
-    d --> e["scan WAL: CRC, lengths, sequence continuity"]
-    e -->|"torn tail of last file"| t["truncate tail<br/>(never acknowledged)"]
-    e -->|"corruption elsewhere"| x2["refuse to start"]
+    d --> e["scan WAL: CRC, lengths, sequence continuity,<br/>synced watermark"]
+    e -->|"torn tail of last file<br/>above the watermark"| t["truncate tail<br/>(never acknowledged)"]
+    e -->|"damage below the watermark<br/>or corruption elsewhere"| x2["refuse to start"]
     e --> r["replay records with<br/>seq > flushed_seq of their stream"]
     t --> r
     r --> s["fsync WAL, start serving"]
 ```
 
 The guarantee: every acknowledged record is present exactly once after
-restart (process crash). Power-loss durability is not yet verified (RISKS
+restart (process crash), or recovery fails with an explicit corruption
+error if acknowledged WAL records were damaged. Power-loss durability is not yet verified (RISKS
 R-01).
 
 ---
@@ -478,8 +489,8 @@ flowchart LR
 | 0 | Done | Research on papers, existing systems, storage engines |
 | 1 | Done | Requirements; Candidate D selected |
 | 2 | Done | End-to-end slice: OTLP -> WAL -> memtable -> Parquet -> SQL |
-| 3A | In progress | Built: manifest commit point, recovery, compaction, retention. Next: WAL synced watermark, disk-full, explicit format versions |
-| 3B | In progress | Built: `logs`, `spans`, `metrics` tables (coverage: preservation matrix). Next: typed values, scope/resource `schema_url`, series identity |
+| 3A | In progress | Built: manifest commit point, recovery, compaction, retention, WAL synced watermark, table schema version + reader rule. Next: disk-full/EIO, fuzzing, migrations |
+| 3B | In progress | Built: typed attributes, complete resource/scope mapping, `series_id` v2, no-recorded-value points, `google.rpc.Status` HTTP errors (coverage: preservation matrix). Next: metrics correctness semantics |
 | 4 | Started | Built: time pruning, trace-id filters, Parquet pushdown. Next: global memory budget, parallel flush |
 | 5 | Not started | Shared query snapshot, metric functions, cross-signal workflows |
 | 6 | Partial | Built: TLS, API keys, tenancy, audit, metrics, backup, verify. Next: soak, power loss, runbooks |
@@ -574,9 +585,9 @@ flowchart LR
 
 Column-level detail: `docs/design/data-model.md`. Exactly which OTLP fields
 are preserved, transformed, rejected or omitted:
-[`docs/design/otlp-preservation.md`](design/otlp-preservation.md). The main
-gaps (typed attributes, scope attributes on spans and metrics, `schema_url`)
-are milestone 3B.
+[`docs/design/otlp-preservation.md`](design/otlp-preservation.md). Typed
+attributes, scope attributes on all tables and `schema_url` are stored since
+milestone 3B ([ADR-0008](adr/0008-typed-attributes.md)).
 
 ### Phase 6: security and operations (now milestones 4 and 6)
 

@@ -17,6 +17,8 @@ This file is the **single authoritative priority order** for Vraxelith.
   [Step renumbering](#step-renumbering).
 - Benchmarking runs throughout. Competitor comparisons are product evidence,
   not release gates.
+- Progress: **3A** step 1 done, step 4 partial, steps 2-3 open. **3B** steps
+  5-9 and 11 done; step 10 (metrics correctness semantics) open.
 
 ## Contents
 
@@ -50,8 +52,8 @@ A milestone is complete only when:
 
 ```mermaid
 flowchart LR
-    done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness"]
-    m3a --> m3b["3B OTel<br/>correctness"]
+    done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness<br/>In progress"]
+    m3a --> m3b["3B OTel<br/>correctness<br/>In progress"]
     m3b --> m4["4 Resource safety<br/>and performance"]
     m4 --> m5["5 Signal<br/>usability"]
     m5 --> m6["6 Operational<br/>release"]
@@ -61,16 +63,16 @@ flowchart LR
     bench -.-> m7
 ```
 
-| Milestone | Scope | Steps | Exit evidence |
-|---|---|---|---|
-| 0-2 | Research, requirements, vertical slice | - | Done (history below) |
-| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | Fault tests preserve acknowledged records or report corruption |
-| 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | Version-pinned conformance fixtures survive storage and recovery |
-| 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Sustained mixed workload meets a selected profile |
-| 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | End-to-end queries return documented expected results |
-| 6 | Restore drills, upgrades, packaging/CI, security review, soak, power loss | 26-29 | Reproducible release checklist |
-| 7 | Matched durability, hardware, datasets, query semantics | 30 | Published reproducible comparisons |
-| 8+ | Object storage, replication/sharding, optional transports and signals | 31-36 | Separate ADRs and failure-model tests |
+| Milestone | Scope | Steps | Status | Exit evidence |
+|---|---|---|---|---|
+| 0-2 | Research, requirements, vertical slice | - | Done | Done (history below) |
+| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | In progress: 1 done, 4 partial | Fault tests preserve acknowledged records or report corruption |
+| 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | In progress: 5-9, 11 done; 10 open | Version-pinned conformance fixtures survive storage and recovery |
+| 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Started (see [Built so far](#built-so-far)) | Sustained mixed workload meets a selected profile |
+| 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | Not started | End-to-end queries return documented expected results |
+| 6 | Restore drills, upgrades, packaging/CI, security review, soak, power loss | 26-29 | Partial (see [Built so far](#built-so-far)) | Reproducible release checklist |
+| 7 | Matched durability, hardware, datasets, query semantics | 30 | Not started | Published reproducible comparisons |
+| 8+ | Object storage, replication/sharding, optional transports and signals | 31-36 | Not started | Separate ADRs and failure-model tests |
 
 ## Done: phases 0-2 (history)
 
@@ -101,7 +103,13 @@ What remains of it is now scheduled in the milestones below.
 corrupt, under media corruption, disk-full and I/O errors; and fix the
 format-version contract before 3B changes the stored schema.
 
-1. **WAL synced watermark (R-02).**
+1. **WAL synced watermark (R-02).** **Done.**
+   - Done: `wal/SYNCED` with two checksummed slots; ordering write ->
+     fdatasync segment -> write slot -> fdatasync watermark -> acknowledge;
+     corruption below the watermark is reported; watermark failures poison
+     the WAL. Acceptance test
+     `corrupt_last_acknowledged_record_in_active_segment_is_an_error` passes.
+     Details: ADR-0002, `docs/design/storage-engine.md`.
    - Persist how far the WAL is known to be synced, so corruption inside
      synced data is reported, not truncated.
    - Specify crash ordering between WAL data and the synced watermark,
@@ -120,7 +128,12 @@ format-version contract before 3B changes the stored schema.
    - manifest loader
    - trace-filter loader
    - OTLP decode
-4. **Explicit schema and format versions** (R-30).
+4. **Explicit schema and format versions** (R-30). **Partial.**
+   - Done: `SCHEMA_VERSION = 2` recorded in the manifest, per segment and in
+     Parquet metadata; reader rule (open only the same version; upgrade a
+     directory without segments; otherwise `IncompatibleSchema`), tested in
+     both directions. Not done: migrations, migration fixtures, rollback
+     tests.
    - A schema version per table plus documented supported-reader rules
      (which binary versions read which formats).
    - Migration fixtures: data directories written by each released format
@@ -140,28 +153,39 @@ open under the versioning rules.
 Once the WAL is reclaimed, a later schema upgrade cannot reconstruct
 discarded information. Converter changes bump `converter_version` (R-03).
 
-5. **OTLP preservation matrix and conformance fixtures.**
+5. **OTLP preservation matrix and conformance fixtures.** **Done.**
+   - Done: matrix updated to schema version 2;
+     `crates/vraxelith-storage/tests/fidelity.rs` checks rows column for
+     column after memtable, flush, compaction, WAL replay and reopen.
+     Metric fixtures through storage use gauge points (other point types
+     are covered at conversion).
    - Keep [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md)
      (preserved / transformed / rejected / omitted, per field) current.
    - Version-pinned OTLP fixtures for every signal and point type, checked
      after conversion, flush, compaction, and recovery.
-6. **Typed attribute values and log bodies** (R-07).
+6. **Typed attribute values and log bodies** (R-07). **Done.**
+   - Done: sibling `*_types` maps, `body_type`, lossless text, OTLP/JSON for
+     nested values (ADR-0008).
    - Keep the OTel `AnyValue` type (string, int, double, bool, bytes, array,
      kvlist) for attributes and log bodies instead of rendered strings.
-7. **Scope, resource and schema_url completeness** (R-26).
+7. **Scope, resource and schema_url completeness** (R-26). **Done.**
+   - Done: the same resource/scope columns on every table, plus
+     `Metric.metadata`. `Resource.entity_refs` stays omitted.
    - Scope attributes on spans and metrics (logs already have them).
    - Resource and scope `schema_url`.
    - Resource and scope `dropped_attributes_count`.
-8. **Metric series identity** (R-25).
+8. **Metric series identity** (R-25). **Done.**
+   - Done: `series_id` v2 (typed; all identity inputs stored as columns).
    - A versioned, typed canonical identity: includes scope attributes,
      schema URL, temporality and monotonicity; int `1` and string `"1"`
      differ.
    - Retain enough information to detect and resolve hash collisions.
-9. **No-recorded-value points** (R-27).
+9. **No-recorded-value points** (R-27). **Done.**
+   - Done: stored for all point types with null values; flag kept.
    - Accept number points that set the no-recorded-value flag
      (`DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`) instead of rejecting them
      for a missing value; keep the flag queryable.
-10. **Metrics correctness semantics** (R-08).
+10. **Metrics correctness semantics** (R-08). **Not done.**
     - Define supported query semantics, with documented expected results
       and test fixtures, for:
       - counter resets
@@ -173,7 +197,9 @@ discarded information. Converter changes bump `converter_version` (R-03).
       - histogram aggregation
       - incompatible temporalities (delta and cumulative mixed)
     - Full PromQL can wait; trustworthy metric calculations cannot.
-11. **OTLP/HTTP error bodies** (R-29).
+11. **OTLP/HTTP error bodies** (R-29). **Done.**
+    - Done: every OTLP/HTTP 4xx/5xx is a protobuf `google.rpc.Status`; test
+      `otlp_http_errors_are_google_rpc_status`.
     - Return protobuf `google.rpc.Status` for HTTP errors (spec: MUST).
     - Exercise errors from auth, body limits, decompression, decoding, and
       overload.
@@ -199,6 +225,8 @@ improve throughput. Starts after 3A.
       metadata, before using the 4-byte target to trigger a storage
       redesign.
     - Real public datasets where licences allow.
+    - Attribute the post-3B ingest regression (R-33): longer runs, a
+      converter profile, and a build without the watermark.
 13. **Global memory budget and tenant admission** (R-28, R-10).
     - One process-wide budget with admission control, and per-tenant
       allocations under it (per-tenant memory accounting, token buckets).

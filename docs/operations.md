@@ -11,11 +11,14 @@
   offline `vraxelith verify`.
 * Alert on `vraxelith_engine_fatal == 1`: the engine is read-only after an
   I/O error.
+* This build reads only table schema version 2: a version-1 data directory
+  that has segments cannot be opened (see [Upgrades](#upgrades)).
 
 ## Contents
 
 * [Install](#install)
 * [Configuration](#configuration)
+* [Data layout](#data-layout)
 * [Sending data](#sending-data)
 * [Querying](#querying)
 * [Monitoring](#monitoring)
@@ -145,6 +148,30 @@ echo -n "$KEY" | vraxelith hash-key    # sha256 of an existing key
 * The tenant is bound to the key; an `x-tenant-id` header that disagrees is
   rejected.
 
+## Data layout
+
+```text
+<data_dir>/
+  LOCK                exclusive lock held by the running server
+  MANIFEST            checksummed JSON: live segments, table schema version
+  wal/
+    <seq>.wal         WAL segments, named by their first sequence number
+    SYNCED            synced watermark (8 KiB)
+  segments/<tenant>/<signal>/
+    <id>.parquet      immutable segments
+    <id>.tfilter      trace-id filter sidecars (spans, logs)
+```
+
+* `wal/SYNCED` records how far the active WAL segment is known to be fsynced.
+  On startup it separates a torn tail of never-acknowledged writes (truncated)
+  from damage to acknowledged records (startup refused).
+* Without `SYNCED` (deleted, or a WAL from an older build), startup falls back to
+  the old behaviour: an invalid tail of the last WAL file is truncated with a
+  warning, without proof that it was unacknowledged. The file is recreated on
+  open.
+
+Details: `docs/design/storage-engine.md` Section 2.
+
 ## Sending data
 
 Any OTLP exporter works. OpenTelemetry Collector example:
@@ -211,8 +238,8 @@ Audit events are logged on the `audit` target:
 ## Upgrades
 
 1. Read the release notes for format changes. The custom on-disk files
-   carry version headers (see below); a binary refuses to open newer
-   versions of those files.
+   carry version headers, and the data directory carries a table schema
+   version (see below); a binary refuses to open versions it cannot read.
 2. Take a backup (see [Backup and restore](#backup-and-restore)).
 3. `SIGTERM` the old process and wait for exit. It flushes memtables and
    closes the WAL, so the new version has nothing to replay.
@@ -221,23 +248,46 @@ Audit events are logged on the `audit` target:
 **Rollback:** restore the backup taken in step 2 if the new version wrote
 newer formats.
 
+### Table schema version
+
+This build uses table schema version **2** (`SCHEMA_VERSION`). Version 2
+added typed attributes, complete resource/scope columns, metric metadata
+and `series_id` v2 (`docs/design/data-model.md`, "Schema version").
+
+Reader rule, applied when the server opens `data_dir`:
+
+| Data directory | Result |
+|---|---|
+| Same schema version | Opens |
+| Other version, **no segments** | Upgraded in place; WAL records (raw OTLP) are reconverted on replay |
+| Other version (older or newer), **with segments** | Startup fails with `IncompatibleSchema` |
+
+* **A version-1 data directory with segments cannot be opened by this
+  build.** No migration exists yet.
+* To upgrade anyway: start this build on an empty data directory, or keep
+  running the build that wrote the data.
+* The upgrade procedure above flushes memtables on shutdown (step 3), so a
+  version-1 directory that has received data normally has segments.
+
 ### Format versioning: current state
 
 | Structure | Version marker | Enforced on open? |
 |---|---|---|
 | WAL segment header and payload | Header version, `converter_version` in payload | Yes (newer/unknown rejected; tested for WAL) |
+| WAL synced watermark (`wal/SYNCED`) | Magic `VRXSYNC1` per slot | Yes (both slots invalid -> refused) |
 | Manifest envelope | `format_version` | Yes (newer rejected) |
+| Table schema (manifest) | `table_schema_version` (absent => 1) | Yes (reader rule above) |
+| Segment entries (manifest) | `schema_version` (absent => 1) | Recorded |
 | Trace filter | Magic `VRXTFLT1` | Yes (mismatch rejected) |
-| Parquet segments | `created_by` | No (1) |
+| Parquet segments | `created_by`, `vraxelith.schema_version` metadata | No (1) |
 
 1. Parquet `created_by` is a **producer string**, not a compatibility
-   contract. Nothing yet says which table schema a segment uses or which
-   binaries may read it.
+   contract; `vraxelith.schema_version` is informational for external
+   readers. The manifest's `table_schema_version` is what the server checks.
 
-What is missing, and scheduled in milestone 3A as PLAN step 4 (RISKS R-30):
+Still missing (milestone 3A, PLAN step 4, RISKS R-30):
 
-* an explicit schema version per table,
-* documented supported-reader rules,
+* migrations between schema versions,
 * migration fixtures (data directories from each released format),
 * rollback tests.
 
@@ -305,6 +355,11 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 |---|---|---|
 | `data directory ... is in use by another process` | Another `vraxelith` holds the lock | Stop the other process |
 | Startup error `WAL corruption ... in <file>` (not the last file) | Media corruption in a sealed WAL segment | See (1) |
+| Startup error `WAL corruption in <last .wal file> ...: ... inside the synced region ...: acknowledged records are damaged` (or `... are missing`) | Acknowledged records in the last WAL file are damaged or truncated | See (4) |
+| Startup error `WAL corruption in .../wal/SYNCED ...: synced watermark refers to WAL segment N which does not exist` | The newest WAL file was deleted or lost | See (4) |
+| Startup error `WAL corruption in .../wal/SYNCED ...: both slots of the synced watermark are invalid ...` (or `... has the wrong length`) | Damaged `SYNCED` file | See (5) |
+| Startup warning `WAL has no synced watermark (older format)` | WAL written by an older build | None; `SYNCED` is created on open |
+| Startup error `incompatible data directory: ... table schema version X, but this build reads only version Y` | Data written by a build with another schema version | See (6) |
 | Startup warning `truncating torn tail` | Crash during a WAL write | See (3) |
 | `segment ... has N bytes, manifest says M` | Segment file damaged or replaced | Restore that file from backup; `vraxelith verify` |
 | 503 with `Retry-After` on ingest | Memory budget exceeded or engine read-only | See (2) |
@@ -314,8 +369,15 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 1. Restore from backup, or (accepting loss) move the damaged WAL file and
    later ones aside.
 2. Check `/health/ready`, disk, `vraxelith_engine_memtable_bytes`.
-3. Normally none: with `wal_sync = "always"`, a torn tail was never
-   acknowledged. Two exceptions: media corruption inside the synced region
-   of the last WAL file is currently also truncated (RISKS R-02, PLAN
-   step 1); and with `interval`, an OS crash can tear records that were
-   already acknowledged (R-32).
+3. Normally none: with `wal_sync = "always"`, a torn tail is above the
+   synced watermark and was never acknowledged. Exception: with `interval`,
+   an OS crash can tear records that were already acknowledged (R-32).
+4. Acknowledged data is damaged; the server refuses to start rather than
+   silently drop it. Investigate the media (`dmesg`, SMART, filesystem
+   errors), then restore from backup. Accepting loss instead (moving WAL
+   files aside) loses acknowledged records.
+5. The extent of acknowledged WAL data is unknown. Investigate the media and
+   restore from backup.
+6. Run the build that wrote the data, or start this build from an empty data
+   directory (see [Table schema version](#table-schema-version)). No
+   migration exists yet.

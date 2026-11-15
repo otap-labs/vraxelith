@@ -115,8 +115,13 @@ flowchart LR
 |---|---|---|
 | WAL segment | magic `VRXWAL\0\x01` + `FORMAT_VERSION` | `vraxelith-wal/src/format.rs` |
 | WAL payload | `PAYLOAD_VERSION`, `CONVERTER_VERSION` | `vraxelith-storage/src/payload.rs` |
+| WAL synced watermark | magic `VRXSYNC1` per slot | `vraxelith-wal/src/watermark.rs` |
 | Manifest | envelope magic + `format_version` | `vraxelith-storage/src/manifest.rs` |
-| Segment | Parquet + `created_by = vraxelith <ver>` + embedded Arrow schema | `segment.rs` |
+| Table schemas, `series_id` | `SCHEMA_VERSION` (manifest `table_schema_version`, segment `schema_version`) | `vraxelith-model/src/lib.rs` |
+| Segment | Parquet + `created_by = vraxelith <ver>` + `vraxelith.schema_version` metadata + embedded Arrow schema | `segment.rs` |
 | Trace filter | magic `VRXTFLT1` | `segment.rs` |
 
-Readers must reject versions newer than they understand.
+Readers must reject versions newer than they understand. Bump
+`SCHEMA_VERSION` whenever a stored column is added, removed, retyped, or
+changes meaning; the engine opens only data directories of its own schema
+version (`docs/design/data-model.md`, "Schema version").

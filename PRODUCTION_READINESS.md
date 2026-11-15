@@ -5,11 +5,12 @@
 The single-node engine is implemented and tested for its core durability and
 isolation guarantees, but several release gates are open:
 
-- WAL synced-region corruption reporting (R-02),
 - disk-full handling,
 - fuzzing,
-- explicit schema versions with upgrade/rollback tests,
-- OTLP preservation conformance fixtures,
+- schema migrations with upgrade/rollback tests (the version contract and
+  reader rule exist),
+- OTLP conformance fixtures for histogram, exponential histogram and
+  summary points through storage (logs, spans and gauge points are done),
 - bounded RSS under mixed load, and per-tenant limits,
 - soak testing,
 - power-loss validation on real hardware.
@@ -61,15 +62,23 @@ Benchmarks are split in two columns:
 |---|---|---|---|---|---|
 | OTLP/gRPC ingest (logs, traces, metrics; gzip/zstd) | Yes | Yes | Yes | No | `vraxelith-server/tests/server.rs`, `BENCHMARKS.md` |
 | OTLP/HTTP protobuf ingest | Yes | Yes | No | No | `server.rs` (gzip, 415, bad protobuf) |
-| OTLP field preservation | Partial | Partial (conversion only) | - | - | See note 1 |
-| OTLP/HTTP error bodies as `google.rpc.Status` (spec MUST) | No | - | - | - | R-29, PLAN step 11 |
-| OTLP/HTTP JSON (optional) | No | - | - | - | R-16, PLAN step 32 |
+| OTLP field preservation | Yes (except `Resource.entity_refs`) | Yes (conversion; storage round trip, note 2) | - | - | See note 1 |
+| OTLP/HTTP error bodies as `google.rpc.Status` (spec MUST) | Yes | Yes | - | - | `otlp_http_errors_are_google_rpc_status` (R-29) |
+| OTLP/HTTP JSON (optional) | No (415 with `google.rpc.Status` body) | - | - | - | R-16, PLAN step 32 |
 | Partial success for invalid records | Yes | Yes | - | - | `server.rs`, `vraxelith-model/tests/convert.rs` |
 
 1. What is stored per OTLP field (preserved, transformed, rejected,
    omitted): [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md).
-   No conformance fixtures through flush, compaction and recovery yet
-   (PLAN step 5).
+   Conversion tests: `logs_preserve_types_body_and_resource_scope`,
+   `spans_preserve_types_and_resource_scope`,
+   `metrics_preserve_types_metadata_and_resource_scope`,
+   `series_id_covers_every_identifying_property`,
+   `no_recorded_value_points_are_stored_not_rejected`.
+2. `typed_and_complete_rows_survive_flush_compaction_and_recovery`
+   (`vraxelith-storage/tests/fidelity.rs`): logs, spans and gauge points
+   (incl. staleness markers) read back identical from memtable, after
+   flush, compaction, WAL replay and reopen. Histogram, exponential
+   histogram and summary points are not yet in the storage fixtures.
 
 ### Durability and recovery
 
@@ -77,7 +86,7 @@ Benchmarks are split in two columns:
 |---|---|---|---|---|---|
 | Durable ack (fsync + group commit) | Yes | Yes (process crash) | Yes (latency) | No | See note 1 |
 | Torn-write detection and truncation | Yes | Yes (property tests) | - | - | See note 2 |
-| Corruption in synced WAL region reported | No | - | - | - | R-02, PLAN step 1 |
+| Corruption in synced WAL region reported | Yes (synced watermark) | Yes (property + acceptance tests) | No (note 3) | - | See note 3 |
 | fsync failure handling (poison, read-only) | Yes | Yes (fault injection) | - | - | `failpoints.rs`, `crash.rs` |
 | Crash during flush / compaction / manifest publication | Yes | Yes (8 injection points) | - | - | `vraxelith-storage/tests/crash.rs` |
 | SIGKILL under concurrent load | Yes | Yes (5 kills/run, repeated 4 runs) | - | - | `vraxelith-server/tests/kill9.rs` |
@@ -87,21 +96,28 @@ Benchmarks are split in two columns:
 1. `vraxelith-wal/tests`, `kill9.rs`; power loss **unverified** (R-01).
    With `wal_sync = "interval"`, queries can see acknowledged but not yet
    fsynced records (R-32).
-2. `arbitrary_truncation_recovers_a_prefix`, `bit_flip_in_tail_segment...`.
+2. `truncation_is_recovered_above_the_watermark_and_reported_below`,
+   `torn_tail_is_truncated_and_acked_records_survive`.
+3. R-02 resolved: `corrupt_last_acknowledged_record_in_active_segment_is_an_error`,
+   `bit_flip_in_acknowledged_records_is_reported`,
+   `watermark_pointing_at_a_missing_segment_is_an_error`,
+   `wal_without_watermark_file_falls_back_to_tail_truncation`, failpoint
+   `wal-watermark-sync`. Cost: see BENCHMARKS.md, "Milestone 3B + WAL
+   watermark" (not yet attributed; RISKS R-33).
 
 ### Storage and resources
 
 | Capability | Implemented | Tested | Engine bench | Transport bench | Evidence |
 |---|---|---|---|---|---|
-| Concurrent reads and writes | Yes | Yes | Yes (concurrent ingest) | No | See note 3 |
-| Bounded memory per component (memtables, WAL queue, queries, requests) | Yes | Yes (note 4) | Partial (peak RSS reported) | No | R-06, R-09 residual |
+| Concurrent reads and writes | Yes | Yes | Yes (concurrent ingest) | No | See note 4 |
+| Bounded memory per component (memtables, WAL queue, queries, requests) | Yes | Yes (note 5) | Partial (peak RSS reported) | No | R-06, R-09 residual |
 | Process-wide memory budget | No | - | - | - | R-28, PLAN step 13 |
 | Retention + safe reclamation with live readers | Yes | Yes | No (cost not measured) | - | `retention_drops_expired_segments_and_files` |
 | Compaction (size-tiered) | Yes | Yes | Yes (time and bytes) | - | `BENCHMARKS.md` |
 
-3. `concurrent_ingest_and_snapshots_are_consistent`, query tests during
+4. `concurrent_ingest_and_snapshots_are_consistent`, query tests during
    compaction. Queries during peak ingest are not benchmarked yet.
-4. Memtable backpressure, query limits.
+5. Memtable backpressure, query limits.
 
 ### Query
 
@@ -129,19 +145,23 @@ Benchmarks are split in two columns:
 |---|---|---|---|---|---|
 | Operational metrics (Prometheus text) | Yes | Yes | - | - | `server.rs` |
 | Structured logging (JSON) | Yes | No | - | - | `init_logging` |
-| Graceful shutdown (SIGTERM -> drain -> flush) | Yes | Yes | - | - | See note 5 |
+| Graceful shutdown (SIGTERM -> drain -> flush) | Yes | Yes | - | - | See note 6 |
 | Config validation | Yes | Yes | - | - | `config.rs` tests |
 | Backup / restore | Yes | Yes | No | - | `backup_is_a_consistent_openable_copy`, `server.rs` |
 | Integrity checks (online/offline) | Yes | Yes | - | - | `corrupt_segment_is_detected_by_verify` |
-| Versioned file headers | Yes | Partial (note 6) | - | - | WAL/manifest/payload/filter headers |
-| Explicit schema version + reader rules | No | - | - | - | R-30, PLAN step 4 |
-| Upgrade/migration procedure | Documented | No (only one version exists) | - | - | `docs/operations.md` |
+| Versioned file headers | Yes | Partial (note 7) | - | - | WAL/manifest/payload/filter headers |
+| Explicit schema version + reader rules | Yes (`SCHEMA_VERSION = 2`) | Yes (note 8) | - | - | R-30, PLAN step 4 |
+| Upgrade/migration procedure | Documented; no migrations | No | - | - | `docs/operations.md` |
 | Runbooks with acceptance criteria | No | - | - | - | PLAN step 28 |
 | Docker packaging | Yes | No (image not built in CI) | - | - | `Dockerfile`, `deploy/` |
 
-5. `kill9.rs` final SIGTERM, restart replays 0 records.
-6. Version rejection tested for WAL. Parquet `created_by` is a producer
-   string, not a compatibility contract.
+6. `kill9.rs` final SIGTERM, restart replays 0 records.
+7. Version rejection tested for WAL. Parquet `created_by` is a producer
+   string, not a compatibility contract; segments also carry
+   `vraxelith.schema_version` metadata.
+8. `data_directory_with_another_schema_version_is_refused` (older and
+   newer), `empty_data_directory_with_old_schema_version_is_upgraded`.
+   No migration fixtures or rollback tests.
 
 ### Not yet done
 
@@ -149,7 +169,7 @@ Benchmarks are split in two columns:
 |---|---|---|---|---|---|
 | Disk-full handling | Partial (generic I/O error path) | No | - | - | PLAN step 2 |
 | Fuzzing | No | - | - | - | PLAN step 3 |
-| OTLP conformance fixtures | No | - | - | - | PLAN step 5 |
+| OTLP conformance fixtures for histogram, exp. histogram, summary through storage | No | - | - | - | Note 2 of [Ingest](#ingest) |
 | Soak testing | No | - | - | - | PLAN step 26 |
 | Distributed operation | No | - | - | - | Milestone 8+, PLAN step 31 |
 
@@ -159,20 +179,33 @@ Grouped by the `PLAN.md` milestone that closes them.
 
 ### Milestone 3A: storage correctness
 
-- [ ] **Gate 1:** WAL synced-region corruption is reported, not truncated
+- [x] **Gate 1:** WAL synced-region corruption is reported, not truncated
   (R-02): an acknowledged record corrupted in the active WAL makes recovery
-  fail explicitly.
+  fail explicitly. Evidence:
+  `corrupt_last_acknowledged_record_in_active_segment_is_an_error`,
+  `bit_flip_in_acknowledged_records_is_reported`.
 - [ ] **Gate 2:** Disk-full tests pass.
 - [ ] **Gate 3:** Fuzzing of all on-disk decoders and OTLP decode for >= 1
   CPU-day, no crashes.
 - [ ] **Gate 4:** Explicit schema version with reader rules; upgrade and
-  rollback tests pass on migration fixtures (R-30).
+  rollback tests pass on migration fixtures (R-30). Partial: version and
+  reader rule done (`data_directory_with_another_schema_version_is_refused`);
+  no migrations, migration fixtures or rollback tests.
 
 ### Milestone 3B: OTel correctness
 
-- [ ] **Gate 5:** OTLP preservation conformance fixtures (all signals and
+- [x] **Gate 5:** OTLP preservation conformance fixtures (all signals and
   point types) survive flush, compaction and recovery, matching
   [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md).
+  Evidence: `crates/vraxelith-storage/tests/fidelity.rs`
+  (`typed_and_complete_rows_survive_flush_compaction_and_recovery`): logs,
+  spans with events and links, and gauge, sum, histogram, exponential
+  histogram and summary points with exemplars and no-recorded-value
+  markers read back column-for-column identical from memtables, after
+  flush, after compaction, after WAL replay and after reopen.
+- [x] **OTLP/HTTP error bodies (spec MUST; not a numbered gate):** errors carry a protobuf
+  `google.rpc.Status` body (R-29). Evidence:
+  `otlp_http_errors_are_google_rpc_status`.
 
 ### Milestone 4: resource safety
 

@@ -21,8 +21,11 @@ Code references are to `crates/vraxelith-wal` and `crates/vraxelith-storage`.
   rename of `MANIFEST` is the commit point.
 * **Compaction and retention:** size-tiered merges within a time partition; retention
   drops whole segments.
-* **Recovery:** load the manifest, delete orphans, replay the WAL above each stream's
-  `flushed_seq`.
+* **Synced watermark:** `wal/SYNCED` durably records how far the active WAL segment is
+  synced. Recovery truncates a torn tail only above it; damage below it is reported as
+  corruption (RISKS R-02, resolved).
+* **Recovery:** check the table schema version, load the manifest, delete orphans,
+  replay the WAL above each stream's `flushed_seq`.
 * Every crash point in Section 7 is exercised by a test.
 
 ## Contents
@@ -119,6 +122,7 @@ predicate.
   wal/
     00000000000000000001.wal WAL segment, named by its first sequence number
     00000000000000004711.wal
+    SYNCED                   synced watermark (8 KiB, two checksummed slots)
   segments/<tenant>/<signal>/
     0000000000000017.parquet immutable segment
     0000000000000017.tfilter trace-id filter sidecar (spans, logs)
@@ -170,6 +174,31 @@ Record (24-byte header, then payload):
 The checksum covers the length field, so a torn or zero-filled header is detected
 rather than interpreted as a valid zero-length record.
 
+### Synced watermark file format
+
+Defined in `crates/vraxelith-wal/src/watermark.rs`. `wal/SYNCED` is 8 KiB and holds two
+44-byte slots, at offsets 0 and 4096. They sit in separate 4 KiB blocks so one torn
+write cannot damage both. Each slot (little-endian):
+
+| Bytes | Field | Meaning |
+|---|---|---|
+| 0..8 | magic | `VRXSYNC1` |
+| 8..16 | counter | Incremented on every update |
+| 16..24 | segment base | Base sequence number of the segment the watermark names |
+| 24..32 | synced offset | Bytes of that segment known to be synced |
+| 32..40 | last synced seq | Last record inside the synced range |
+| 40..44 | crc | CRC32C of bytes 0..40 |
+
+* Updates alternate slots (`counter % 2`).
+* Readers take the valid slot with the highest counter.
+* A file of all zeros means "never written".
+* Everything up to the offset of the named segment, and every earlier segment, was
+  synced.
+
+The data directory layout and the table schema version are otherwise unchanged; Parquet
+segments carry `vraxelith.schema_version` key-value metadata
+(`docs/design/data-model.md`, "Schema version").
+
 ## 3. Write path
 
 ```text
@@ -200,6 +229,63 @@ sequenceDiagram
   W-->>H: committed (group commit)
   H-->>H: reply OK (+ partial success)
 ```
+
+### Group commit and the synced watermark
+
+Each group commit of the WAL writer thread runs five steps:
+
+1. write the queued records to the active segment;
+2. `fdatasync` the segment;
+3. write the next watermark slot;
+4. `fdatasync` the `SYNCED` file;
+5. publish the committed sequence number (acknowledge).
+
+```mermaid
+sequenceDiagram
+  participant P as Producers
+  participant W as WAL writer thread
+  participant S as Active segment
+  participant M as SYNCED file
+  P->>W: submit records (queued)
+  W->>S: 1. write records
+  W->>S: 2. fdatasync
+  W->>M: 3. write next slot (counter + 1)
+  W->>M: 4. fdatasync
+  W-->>P: 5. publish committed seq (acknowledge)
+```
+
+Why this order is safe:
+
+* The watermark never claims non-durable bytes: it is written only after step 2
+  returned.
+* Under `SyncPolicy::Always`, no record is acknowledged before a durable watermark
+  covers it.
+
+Crash cases:
+
+| Crash point | Watermark in force | Recovery |
+|---|---|---|
+| During steps 1-2 | Previous slot | Invalid suffix is above it: truncated (never acknowledged) |
+| Between steps 2 and 4 (slot not written, torn or not synced) | Previous slot | Newer records are synced but were never acknowledged: treated as tail (safe) |
+| After step 4, before step 5 | New slot | Records kept and replayed; not acknowledged, so the client may retry (R-04) |
+
+Failures: a failed write or `fdatasync` in step 3 or 4 **poisons** the WAL exactly like
+a failed data `fsync` (failpoint `wal-watermark-sync`).
+
+Rotation:
+
+1. The old segment is synced and the watermark advanced.
+2. The new segment is created.
+3. The watermark moves to the new segment's start.
+
+Sync policies: `Interval` and `Never` also advance the watermark on every sync, so
+damage below it is detected. Acknowledgements do not wait for it (RISKS R-32
+unchanged).
+
+Cost: one extra small `fdatasync` per group commit.
+Measured together with the 3B changes, ingest throughput fell 7-52% in short
+in-process runs; the share due to the watermark is not yet attributed (see
+BENCHMARKS.md, "Milestone 3B + WAL watermark", and RISKS R-33).
 
 ### Why the `ingest_order` lock?
 
@@ -339,12 +425,17 @@ open(data_dir):
   flock(LOCK) or fail                       # one process per directory
   delete MANIFEST.tmp
   manifest = load(MANIFEST) (verify CRC32C) or create empty
+  check table_schema_version == SCHEMA_VERSION
+      (no segments: upgrade in place; otherwise fail: IncompatibleSchema)
   delete files under segments/ not referenced by manifest   # orphans, *.tmp
   check every referenced segment exists with recorded size
   wal.open(min_next_seq = manifest.max_seq + 1):
+      read wal/SYNCED (create if missing; warn if segments exist)
       scan all WAL files: CRC, length bounds, sequence continuity
-      invalid suffix of LAST file -> truncate (torn, never acknowledged)
+      LAST file: damage below the watermark -> refuse to start (corruption)
+                 invalid suffix above it -> truncate (torn, never acknowledged)
       invalid data elsewhere / gaps -> refuse to start (corruption)
+      fsync the previous last segment, move the watermark to the active segment
   for record in wal (in seq order):
       if record.seq <= manifest.flushed_seq[record.stream]: skip   # already in segments
       else: convert(record) and push into memtable (flushing if memory is high)
@@ -358,9 +449,10 @@ flowchart TD
   B --> C["load MANIFEST, verify CRC32C<br/>or create empty"]
   C --> D["delete unreferenced files<br/>under segments/"]
   D --> E["check referenced segments exist<br/>with recorded size"]
-  E --> F["wal.open: check CRC, length bounds,<br/>sequence continuity"]
-  F -->|"invalid suffix of last file"| G["truncate torn tail"]
-  F -->|"invalid data elsewhere or gaps"| X2["refuse to start: corruption"]
+  C -->|"segments with another<br/>schema version"| X3["fail: IncompatibleSchema"]
+  E --> F["wal.open: check CRC, length bounds,<br/>sequence continuity, watermark"]
+  F -->|"invalid suffix of last file<br/>above the watermark"| G["truncate torn tail"]
+  F -->|"damage below the watermark,<br/>invalid data elsewhere or gaps"| X2["refuse to start: corruption"]
   F -->|"valid"| R["replay records in seq order"]
   G --> R
   R -->|"seq within flushed_seq of its stream"| SK["skip"]
@@ -369,6 +461,40 @@ flowchart TD
   IN --> SY
   SY --> SV["serve"]
 ```
+
+### Last WAL segment: truncate or refuse?
+
+Rules, applied to the segment the watermark names (the last one):
+
+* An invalid record, or a file shorter than the watermark offset, **below** the
+  watermark -> `WalError::Corruption` ("... inside the synced region ...: acknowledged
+  records are damaged" / "... acknowledged records are missing").
+* An invalid suffix **above** the watermark -> torn tail, truncated.
+* A watermark naming a segment newer than the last one on disk -> `WalError::Corruption`.
+* Both slots invalid in a non-zero file -> `WalError::Corruption` (the extent of
+  acknowledged data is unknown).
+* No `SYNCED` file (WAL written by an older build) -> old behaviour: truncate the
+  invalid tail, with a warning. The file is recreated on open, so the next recovery is
+  protected again.
+
+```mermaid
+flowchart TD
+  A["scan last WAL segment"] --> B{"SYNCED file exists?"}
+  B -->|"no (older build)"| L["warn, truncate invalid tail"]
+  B -->|"yes"| C{"a valid slot?"}
+  C -->|"no, file not all zero"| X["refuse: corruption"]
+  C -->|"never written"| T["truncate invalid suffix"]
+  C -->|"yes"| D{"names a segment newer<br/>than the last on disk?"}
+  D -->|"yes"| X
+  D -->|"no"| E{"damage or missing bytes<br/>below the watermark?"}
+  E -->|"yes"| X
+  E -->|"no"| T
+  T --> OK["continue recovery"]
+  L --> OK
+```
+
+On open, after the scan, the previous last segment is fsynced before the watermark
+moves past it, and the watermark is set to the new active segment.
 
 ### Why per-stream `flushed_seq` rather than one global checkpoint?
 
@@ -385,7 +511,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 
 | # | Crash point | State on disk | Recovery result |
 |---|---|---|---|
-| F1 | Before WAL fsync completes | Record possibly partially written | Torn tail truncated; request never acknowledged; client retries |
+| F1 | Before WAL fsync completes | Record possibly partially written | Torn tail above the watermark truncated; request never acknowledged; client retries |
 | F2 | After WAL fsync, before reply | Record durable | Replayed; client may retry -> duplicate rows (at-least-once, see R-04) |
 | F3 | During segment write (before rename) | `*.parquet.tmp` | Orphan deleted; records replayed from WAL |
 | F4 | After segment rename, before manifest rename | Unreferenced `.parquet` | Orphan deleted; records replayed |
@@ -396,6 +522,9 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F9 | SIGKILL at arbitrary times under concurrent load | Any of the above | All acknowledged traces present exactly once |
 | F10 | Bit flip in a segment | Corrupt file | Detected by `verify` (CRC + decode) |
 | F11 | Bit flip in a sealed WAL segment | Corrupt record | Startup refuses with corruption error |
+| F12 | Corruption of an acknowledged record in the active WAL segment | Damage below the watermark | Startup refuses with corruption error (not truncated) |
+| F13 | Between data fsync and watermark fsync | Records synced, watermark not advanced | Previous slot in force; tail treated as unacknowledged (it was never acknowledged) |
+| F14 | Watermark write or fsync fails | Unknown | WAL poisoned -> engine read-only, as F8 (1) |
 
 (1) Restart recovers from disk.
 
@@ -403,7 +532,7 @@ Tests per scenario:
 
 | # | Test |
 |---|---|
-| F1 | `vraxelith-wal` `arbitrary_truncation_recovers_a_prefix`, `io_failures_poison...` |
+| F1 | `vraxelith-wal` `truncation_is_recovered_above_the_watermark_and_reported_below`, `io_failures_poison...` |
 | F2 | `kill9` |
 | F3 | `crash.rs` `segment-before-sync` |
 | F4 | `crash.rs` `manifest-before-rename` |
@@ -414,6 +543,9 @@ Tests per scenario:
 | F9 | `vraxelith-server/tests/kill9.rs` |
 | F10 | `corrupt_segment_is_detected_by_verify` |
 | F11 | `corruption_in_sealed_segment_is_an_error` |
+| F12 | `corrupt_last_acknowledged_record_in_active_segment_is_an_error`, `bit_flip_in_acknowledged_records_is_reported` |
+| F13 | `truncation_is_recovered_above_the_watermark_and_reported_below`, `torn_newest_slot_falls_back_to_previous` |
+| F14 | `io_failures_poison_the_wal_and_recovery_keeps_acked_records` (failpoint `wal-watermark-sync`) |
 
 ## 8. Concurrency model
 
