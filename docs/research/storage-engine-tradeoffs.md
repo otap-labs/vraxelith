@@ -197,6 +197,7 @@ useful for two things:
 ### Implication for our design
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   otlp["OTLP records<br/>(row-shaped)"] --> mem["Per-shard memtable<br/>Arrow RecordBatches"]
   wal["WAL"] -.->|"backs"| mem
@@ -267,6 +268,7 @@ components [E1].
 The structural difference, as described above:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   subgraph leveled["Leveling: one sorted<br/>run per level"]
     lm["memtable"] --> l0["L0"] --> l1["L1"] --> l2["L2 = L1 x T"] --> l3["L3 = L2 x T"]
@@ -415,6 +417,7 @@ in one memtable "comingles" windows [E51]. Mitigations:
 - Send records later than a grace bound to a separate "late" partition.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   rec["Incoming record"] --> route{"Event time within<br/>grace bound?"}
   route -->|"yes"| win["Per-window memtable<br/>(tenant, signal,<br/>time_window)"]
@@ -551,6 +554,7 @@ Notes:
 6. Inverted index over the tail. Pinot JSON index pattern [E94]; Variant shredding [E75].
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   q{"Column class?"} -->|"sort key"| sparse["Sparse primary index<br/>sort order + min/max"]
   q -->|"low/medium cardinality"| bm["Dictionary + Roaring<br/>bitmap"]
@@ -931,6 +935,7 @@ sequenceDiagram
 File creation and visibility (item 6):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   a["1. write to temp<br/>name"] --> b["2. fsync file"]
   b --> c["3. rename to final<br/>name<br/>(RENAME_NOREPLACE)"]
@@ -941,6 +946,7 @@ flowchart LR
 Recovery decision (item 8):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   s["Scan segments in<br/>order"] --> bad{"Bad CRC or<br/>short frame?"}
   bad -->|"no"| s
@@ -1390,6 +1396,7 @@ This is an isolation anti-pattern for multi-tenant use.
    `TableProvider` before execution using manifest statistics.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   req["Tenant request"] --> adm["1. Admission<br/>token buckets, 429<br/>on excess"]
   adm --> plc["3. Placement<br/>shuffle sharding +<br/>rendezvous hashing"]
@@ -1425,6 +1432,7 @@ flowchart TD
 tracked by DataFusion's cancellation benchmark [E82].
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   df["DataFusion planner"] -->|"scan(projection, filters, limit)"| tp["TableProvider<br/>(tenant, signal)"]
   tp -->|"prune via manifest,<br/>zone maps, filters, bitmaps"| sse["SegmentScanExec"]

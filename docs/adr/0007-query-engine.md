@@ -18,6 +18,7 @@ We implement a `TableProvider` per (tenant, signal) that:
    * late materialization.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   SQL["SQL"] --> DF["DataFusion:<br/>parse, plan"]
   DF --> TP["TableProvider<br/>per tenant, signal"]

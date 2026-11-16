@@ -5,6 +5,7 @@
 Internal crate dependencies (verified against `crates/*/Cargo.toml`):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   server["vraxelith-server"] --> query["vraxelith-query"]
   server --> storage["vraxelith-storage"]
@@ -75,6 +76,7 @@ cargo fmt --all
 Invariants 5 and 6 as an ordering:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   w["Write segment and<br/>filter files"] --> f["fsync + rename<br/>+ dir fsync"]
   f --> pub["Publish manifest<br/>referencing them"]

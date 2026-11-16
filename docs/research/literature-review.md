@@ -54,6 +54,7 @@ Status: Phase 0 (research). Compiled 2026-11-13/14. The bibliography is in
   The database is single-node first and must handle logs, traces and metrics.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   otlp["OTLP ingest"] --> wal["WAL"]
   wal --> hot["Hot tier<br/>mutable, in memory"]
@@ -131,6 +132,7 @@ Notes:
 The diagram mirrors the section structure of this review.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   root["Papers reviewed"] --> prim["Section 2: primary<br/>papers<br/>P1-P6"]
   root --> lsm["3.1 LSM tuning, KV<br/>separation<br/>P7-P9"]
@@ -221,6 +223,7 @@ persistent storage:
      the previous entry for the same source.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   src["Sources<br/>perf, eBPF, app<br/>events, HW counters"] --> w["Single writer"]
   w -->|"append record"| rl["Record log<br/>64 KiB chunks"]
@@ -339,6 +342,7 @@ memory**:
 How `indexed_scan` narrows the data it reads:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   q["indexed_scan"] --> ti["Timestamp index<br/>t_range"]
   ti --> cs["Chunk summaries<br/>v_range vs bins"]
@@ -521,6 +525,7 @@ FST- or SSTable-based term dictionaries do not support infix search efficiently.
      newest unindexed data directly.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   ing["Ingestion"] -->|"Parquet"| s3[("Object storage")]
   s3 --> isvc["Indexing service"]
@@ -535,6 +540,7 @@ flowchart LR
 One FM-index rank query, step by step:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   rq["Rank query"] --> get["One GET of a<br/>zstd BWT chunk"]
   get --> pre["Chunk prefix:<br/>cumulative ranks"]
@@ -621,6 +627,7 @@ queries, and availability that does not depend on its own storage dependencies.
 How the FHI prunes a regex query (fanout reductions are from the results below):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   re["Regex predicate"] -->|"RE2"| tri["Trigram set algebra"]
   tri --> root["Root: global query<br/>plane"]
@@ -710,6 +717,7 @@ keeping 26 hours in memory was impractical.
 - Integers compress especially well because their trailing-zero alignment is stable.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   v["Next value"] --> x{"XOR with previous<br/>is 0?"}
   x -->|"yes"| z["Write 0<br/>1 bit"]
@@ -738,6 +746,7 @@ flowchart TD
   guarantees.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   pts["Incoming points"] --> slog["Per-shard<br/>append-only log<br/>64 kB buffer, not a<br/>WAL"]
   slog -->|"every 2 hours"| blk["Block file<br/>64 kB slabs +<br/>series ID to block<br/>pointer table"]
@@ -826,6 +835,7 @@ segments:
    comes "for free" from the segment lifecycle, exactly as NEXT argues for SSTs.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   q["Attribute lookup"] --> dir["In-memory global<br/>directory<br/>filters, ranges or<br/>trigram FHI"]
   dir -->|"candidate segments"| sidx["Per-segment<br/>secondary index<br/>dictionary or<br/>Roaring postings"]
@@ -847,6 +857,7 @@ writes large sequential runs. Index maintenance is amortized and deferred, at th
 lookups that may consult several components.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   ins["Inserts"] --> c0["C0<br/>memory"]
   c0 -->|"rolling merge"| c1["C1<br/>disk"]
@@ -1113,6 +1124,7 @@ bytes dominate. This needs validation with Phase 1 benchmarks on OTLP data.
     decompress only the candidate segments.
 
   ```mermaid
+  %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
   flowchart LR
     msg["Log message"] --> lt["Log type<br/>template"]
     msg --> dv["Dictionary variables"]
@@ -1204,6 +1216,7 @@ bytes dominate. This needs validation with Phase 1 benchmarks on OTLP data.
   **Header/footer caching** is required for the object-storage tier.
 
   ```mermaid
+  %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
   flowchart LR
     ing["Ingestion server"] -->|"append"| wal["WAL on Colossus"]
     ing -->|"in parallel"| buf["Data server memory<br/>buffers<br/>queryable, dirty<br/>reads"]
@@ -1245,6 +1258,7 @@ abstract and excerpt level only.
   historical nodes) is a proven pattern for our hot -> sealed -> object-store tiers.
 
   ```mermaid
+  %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
   flowchart LR
     buf["Buffer rows<br/>real-time node"] --> per["Persist immutable<br/>column indexes"]
     per --> mrg["Merge into<br/>time-span segments"]
@@ -1325,6 +1339,7 @@ abstract and excerpt level only.
 How the techniques reviewed above map onto our target architecture (details in 4.1-4.5):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   otlp["OTLP ingest<br/>sharded single<br/>writers<br/>P1, P3"] --> wal["WAL<br/>fsync policy knob<br/>P1, P3, P4, P31"]
   otlp --> hot["Hot tier<br/>chunks + summaries<br/>Gorilla codec, P1,<br/>P4"]
@@ -1370,6 +1385,7 @@ flowchart LR
 The resulting ingest path (items 1, 2 and 5):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   dec["Decode OTLP"] --> wal["Append to WAL"]
   dec --> chunk["Append to active<br/>chunk"]
@@ -1430,6 +1446,7 @@ Key principles:
   -> data, with the unsealed tail always scanned [P1, P2, P31].
 
   ```mermaid
+  %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
   flowchart LR
     cat["Segment catalog"] --> tix["Time index"]
     tix --> cs["Chunk summaries"]

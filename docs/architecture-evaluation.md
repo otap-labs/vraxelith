@@ -53,6 +53,7 @@ See literature review: Loom, SOSP 2025.
 * No compression; no per-field indexes.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   rec["Record"] --> blk["In-memory block<br/>(arrival order)"]
   rec --> sum["Per-chunk summary<br/>count/min/max/histogram<br/>bins"]
@@ -86,6 +87,7 @@ P4/P5 and for trace-by-id over days.
 * Predicate/projection pushdown, vectorized execution (DataFusion).
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   ing["Ingest"] --> mt["Memtable"]
   mt -->|"flush: sort + encode"| seg["Immutable Parquet<br/>segments<br/>time partitioned,<br/>sorted per signal"]
@@ -117,6 +119,7 @@ flowchart LR
 * Unified planner over tiers.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   ing["Ingest"] --> hot["Hot tier<br/>append + selective<br/>indexes"]
   ing --> met["Specialized metrics<br/>engine"]
@@ -149,6 +152,7 @@ Candidate B, but:
 * the hybrid elements of C are deferred until measured to be necessary.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   req["OTLP request"] --> val["Validate"]
   val --> wal["WAL append<br/>(one per request,<br/>group commit)"]

@@ -54,6 +54,7 @@ The image:
 ### Deployment topology
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   otel["OTLP exporters /<br/>OTel Collector"] -->|"OTLP/gRPC :4317"| srv["vraxelith"]
   otel -->|"OTLP/HTTP :4318"| srv

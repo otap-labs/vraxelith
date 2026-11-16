@@ -412,6 +412,7 @@ Parts are stored in one of two formats, selected by `min_bytes_for_wide_part` /
 - `Compact`: all columns in one file.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   ins["INSERT"] --> buf["Async insert buffer<br/>(optional)"]
   ins --> sortb["Sort block by ORDER<br/>BY"]
@@ -519,6 +520,7 @@ Other lifecycle rules:
 #### Query execution
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   pp["Partition pruning"] --> pk["Primary-index<br/>granule selection"]
   pk --> skip["Skip-index granule<br/>elimination"]
@@ -635,6 +637,7 @@ Apache-2.0 [S89].
 Classic write path [S20][S25]:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   cl["Client push"] --> dist["Distributor"]
   dist -->|"hash stream via ring"| ing["Ingesters (RF 3<br/>default)"]
@@ -699,6 +702,7 @@ Whether WAL appends are fsynced per write is not stated **[U]**.
 #### Query execution
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   fe["Query frontend<br/>(split/shard)"] --> sch["Scheduler"]
   sch --> q["Queriers"]
@@ -819,6 +823,7 @@ replicated" [S32].
 #### Head block, WAL, checkpoints
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   app["Append samples"] --> wal["WAL (128 MiB<br/>segments, 32 KiB<br/>pages)"]
   app --> head["In-memory head"]
@@ -938,6 +943,7 @@ Single-node binary, or a "shared nothing" cluster [S42]:
 vminsert re-routes when a storage node is unavailable [S42].
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   w["Writes"] --> vmi["vminsert (stateless)"]
   vmi -->|"hash of name + labels"| s1["vmstorage 1"]
@@ -950,6 +956,7 @@ flowchart LR
 #### Write path & storage
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   buf["In-memory buffer (up<br/>to 1 s)"] --> mem["In-memory parts<br/>(searchable)"]
   mem -->|"every 5 s"| disk["On-disk parts"]
@@ -1036,6 +1043,7 @@ Cluster tenants `accountID[:projectID]`; single-node has none [S42].
   - queried first to bound the time range.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   id["Trace ID"] -->|"xxhash % 1024"| idx["trace_id_idx_stream<br/>partition"]
   idx -->|"start_time, end_time"| rng["Bounded time range"]
@@ -1086,6 +1094,7 @@ Microservices in one binary. Two supported architectures in 3.x [S54][S56]:
 #### Write path & durability
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   dist["Distributor"] -->|"shard series, ack after replicated + persisted"| kafka["Kafka partitions"]
   kafka --> z1["Ingester, zone 1"]
@@ -1155,6 +1164,7 @@ AGPL-3.0-only [S90].
 #### Architecture (3.x)
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   dist["Distributor (shard<br/>by trace ID)"] -->|"ack, RF1"| kafka["Kafka"]
   kafka --> live["Live-stores (recent<br/>data)"]
@@ -1214,6 +1224,7 @@ Schema [S61][S62]:
   S62/S63]**:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   id["Trace ID"] --> bloom["Per-block sharded<br/>bloom test"]
   bloom -->|"maybe present"| idx["Trace ID -><br/>row-group index"]
@@ -1268,6 +1279,7 @@ AGPL-3.0-only; `pkg/tempopb` Apache-2.0 [S92].
 #### Mito engine
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   wal["WAL"] --> mt["Memtables (routed by<br/>time index)"]
   mt --> imm["Immutable memtables"]
@@ -1383,6 +1395,7 @@ Apache-2.0 [S89].
 #### Write path
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   rt["Router"] --> parse["Parse + optional<br/>ingest functions"]
   parse --> norm["Timestamp<br/>normalization"]
@@ -1432,6 +1445,7 @@ Steps [S80]:
 #### Query execution
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   lead["Receiving querier =<br/>leader"] --> fl["Resolve file list by<br/>time range"]
   fl --> part["Partition files<br/>across queriers"]
@@ -1517,6 +1531,7 @@ design choice is *global* (sorted side table / LSM) vs *per-file* (bloom + sorte
 the answer from the field is "both":
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   q["Trace-ID query"] --> g["Global: sorted side<br/>table / LSM<br/>trace_id -> time<br/>bounds"]
   g -->|"bounded time range"| f["Per-file: bloom +<br/>rows sorted by trace<br/>ID"]
@@ -1526,6 +1541,7 @@ flowchart LR
 ### 4.2 Durability spectrum (default ack)
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   m["Memory only"] --> lf["Local file, not<br/>fsynced per ack"]
   lf --> rq["Replicated<br/>in-memory/WAL quorum"]

@@ -79,6 +79,7 @@ instead:
 ## Architecture overview
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     otlp["OTLP gRPC / HTTP"] --> auth["Auth<br/>API key to<br/>tenant and role"]
     sql["SQL API"] --> auth

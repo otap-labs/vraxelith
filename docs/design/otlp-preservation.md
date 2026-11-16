@@ -76,6 +76,7 @@ responses are in [otlp.md](otlp.md). The typed-attribute design is
 ## Where information can be lost
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     req["OTLP request"] --> wal["WAL record<br/>(original request)"]
     req --> conv["Converter<br/>(convert.rs)"]

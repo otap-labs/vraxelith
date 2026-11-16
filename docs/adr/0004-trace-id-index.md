@@ -21,6 +21,7 @@ Lookup:
    narrow to row groups/pages.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   Q["Trace-id lookup"] --> T["Segments within<br/>the time range"]
   T --> F{"Binary fuse filter:<br/>may contain id?"}

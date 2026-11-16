@@ -51,6 +51,7 @@ Caveats:
 ## Method
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     gen["1 Generate data<br/>(untimed)"] --> ing["2 Ingest<br/>N tasks"]
     ing --> crash["3 Simulate crash,<br/>time recovery"]

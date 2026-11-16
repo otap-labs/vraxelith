@@ -89,6 +89,7 @@ scan(projection, filters, limit):
 ### Pruning pipeline
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   F["SQL filters"] --> TB["Time bounds lo, hi<br/>from the time column"]
   F --> TI["Trace-id set<br/>or none"]

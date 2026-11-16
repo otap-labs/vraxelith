@@ -23,6 +23,7 @@
 * The tenant is taken from the key; a conflicting `x-tenant-id` is rejected.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   R["Request + API key"] --> K["Key gives tenant +<br/>roles"]
   K --> H{"Conflicting<br/>x-tenant-id?"}

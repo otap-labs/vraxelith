@@ -20,6 +20,7 @@ Background work:
 No per-record index maintenance on the ingest path.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   W[("WAL")] --> M["Unsorted per-stream<br/>Arrow memtables"]
   M -->|"flush: sort, partition"| S[("Immutable Parquet<br/>segments<br/>time-partitioned")]

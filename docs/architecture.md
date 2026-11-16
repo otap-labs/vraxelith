@@ -46,6 +46,7 @@ and the ADRs in `docs/adr/`. For byte-level and algorithm detail, see
 Who talks to Vraxelith and what it depends on.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     sdk["OTel SDKs /<br/>OTel Collector"] -->|"OTLP gRPC :4317<br/>OTLP HTTP :4318"| vx["vraxelith server"]
     user["Users, dashboards,<br/>scripts"] -->|"SQL, trace-by-id<br/>(HTTP)"| vx
@@ -71,6 +72,7 @@ CLI subcommands of the `vraxelith` binary: `serve`, `check-config`, `verify`,
 Everything inside one process, and how data moves between the parts.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TB
     subgraph api["API layer<br/>(vraxelith-server)"]
         grpc["OTLP gRPC<br/>(tonic)"]
@@ -132,6 +134,7 @@ flowchart TB
 ## 3. Crates
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     server["vraxelith-server<br/>(binary: vraxelith)"] --> query["vraxelith-query"]
     server --> storage["vraxelith-storage"]
@@ -217,6 +220,7 @@ moment it is committed (durable, with the default policy).
 ### 4.3 Flush: memtable -> Parquet segment
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     fz["Frozen memtable"] --> cat["Concatenate<br/>Arrow batches"]
     cat --> split["Split by<br/>time partition"]
@@ -278,6 +282,7 @@ cross-table queries should share one snapshot is PLAN step 22 (RISKS R-31).
 ### 5.2 Pruning pipeline
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     all["All segments of<br/>(tenant, table)"] -->|"time bounds<br/>from WHERE"| t["Segments overlapping<br/>the time range"]
     t -->|"trace_id = / IN<br/>(filter probe)"| f["Segments that may<br/>contain the trace"]
@@ -302,6 +307,7 @@ even when pruning is imperfect.
 ## 6. Storage layout
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     root["data_dir/"] --> lock["LOCK<br/>exclusive flock"]
     root --> man["MANIFEST<br/>checksummed JSON:<br/>live segments,<br/>flushed_seq per<br/>stream"]
@@ -355,6 +361,7 @@ One maintenance task runs per engine. It wakes on a timer or when ingest
 signals that a memtable should be flushed.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     wake["Wake: timer tick or<br/>flush_needed signal"] --> stop{"closing or<br/>fatal error?"}
     stop -->|"yes"| exit["exit loop"]
@@ -383,6 +390,7 @@ so each publishes a consistent manifest.
 What happens at startup, including after a crash or `kill -9`.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     a["flock LOCK"] -->|"held by another process"| x1["fail"]
     a --> c["load MANIFEST<br/>(verify CRC32C)"]
@@ -413,6 +421,7 @@ data directory unchanged (the lock file aside), so the previous build can still 
 ## 9. Tenancy and security
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     req["Request<br/>Authorization:<br/>Bearer key<br/>x-tenant-id<br/>(optional)"] --> tls["TLS<br/>(if configured)"]
     tls --> keys{"API keys<br/>configured?"}
@@ -443,6 +452,7 @@ delegate to volume encryption).
 ## 10. Runtime model
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     subgraph tokio["Tokio runtime"]
         g["gRPC server task"]
@@ -480,6 +490,7 @@ How the architecture was built up, and what comes next, following
   milestones 3A-8+. Milestone 8+ is the planned distributed design.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     p0["0 Research"] --> p1["1 Requirements +<br/>architecture choice"]
     p1 --> p2["2 Vertical slice"]
@@ -522,6 +533,7 @@ Old phase -> milestone, for the diagrams below:
 ### Phase 0-1: from research to Candidate D
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     res["Research<br/>papers, systems,<br/>storage engines"] --> req["Requirements<br/>workloads, SLOs"]
     req --> a["A: Loom-style<br/>append-only<br/>2.80"]
@@ -538,6 +550,7 @@ and filters once, at flush time. Details: `docs/architecture-evaluation.md`.
 The smallest end-to-end path that survives a restart.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     otlp["OTLP"] --> wal["WAL"] --> mem["Memtable"] --> pq["Parquet<br/>segment"] --> sql["SQL<br/>(DataFusion)"]
     mem --> sql
@@ -548,6 +561,7 @@ flowchart LR
 Adds the pieces that make crashes safe and keep disk use bounded.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     mem["Memtables"] --> fl["Flush"]
     fl --> seg["Segments"]
@@ -567,6 +581,7 @@ load (`docs/design/storage-engine.md` Section 7).
 ### Phase 4: indexing and query pruning (now milestone 4)
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     fl["Flush"] --> stats["Parquet stats +<br/>page index"]
     fl --> bloom["Parquet bloom<br/>filters<br/>trace_id, span_id"]
@@ -585,6 +600,7 @@ range; a global trace-id index is the planned fallback.
 ### Phase 5: signals and tables (now milestones 3B and 5)
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     l["OTLP LogRecord"] --> logs[("logs<br/>1 row per log record")]
     s["OTLP Span"] --> spans[("spans<br/>1 row per span,<br/>events + links<br/>nested")]
@@ -600,6 +616,7 @@ milestone 3B ([ADR-0008](adr/0008-typed-attributes.md)).
 ### Phase 6: security and operations (now milestones 4 and 6)
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     subgraph sec["Security"]
         tls["TLS"]
@@ -622,6 +639,7 @@ flowchart LR
 ### Phase 7: benchmarking (now milestones 4 and 7)
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     gen["Synthetic generator<br/>(vraxelith-model<br/>synth)"] --> h["vraxelith-bench<br/>harness"]
     h -->|"Engine::ingest<br/>(in-process)"| e["Storage engine"]
@@ -640,6 +658,7 @@ The intended direction from `PLAN.md` step 31. This diagram is a plan, not
 the current system.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     c["OTLP clients"] --> ing["Ingesters<br/>WAL + memtables"]
     ing -->|"flush"| obj[("Object storage<br/>Parquet segments")]

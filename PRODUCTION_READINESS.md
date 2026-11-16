@@ -27,6 +27,7 @@ remaining work is in `PLAN.md`.
 ## Evidence levels
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     impl["Implemented"] --> tested["Tested"]
     tested --> bench["Benchmark-validated"]

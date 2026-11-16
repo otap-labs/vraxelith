@@ -51,6 +51,7 @@ A milestone is complete only when:
 ## Milestones
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness<br/>In progress"]
     m3a --> m3b["3B OTel<br/>correctness<br/>In progress"]

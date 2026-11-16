@@ -93,6 +93,7 @@ Notes:
 ### Landscape by license
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     perm["Permissive<br/>(Apache-2.0 / MIT)"]
     agpl["AGPL-3.0"]
@@ -116,6 +117,7 @@ flowchart LR
 Shared engines and forks named in Part 1:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     ch["ClickHouse"]
     clickstack["ClickStack"]
@@ -195,6 +197,7 @@ Each entry follows the same template:
   - Exporter stability: traces/logs **beta**, metrics **alpha**, profiles **development** [C25].
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     otel["OpenTelemetry<br/>Collector<br/>(ingestion)"] --> ch["ClickHouse<br/>(storage / query)"]
     ui["HyperDX UI"] -->|"queries"| ch
@@ -294,6 +297,7 @@ flowchart LR
   - Monolithic mode skips Kafka and pushes in-process [C33].
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     dist["Distributors"] --> kafka["Kafka-compatible log<br/>(durable WAL)"]
     kafka --> bb["block-builders"]
@@ -488,6 +492,7 @@ flowchart LR
     early prototype ... not a supported 0.9.0 feature" [C65].
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     src["Kafka / Pulsar /<br/>Kinesis<br/>(exactly-once)"] --> idx["Indexers"]
     idx -->|"upload splits"| obj["Object storage<br/>(tantivy index +<br/>hotcache)"]
@@ -1055,6 +1060,7 @@ The diagram below illustrates how the options in this section relate to a primar
 map of the options, not a recommendation.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     goal{"Primary goal?"}
     perm["Apache-2.0 or MIT"]
@@ -1267,6 +1273,7 @@ How the obligations in A-C combine for one export request (gRPC and HTTP status 
 side):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     req["Export request<br/>(gRPC :4317 or HTTP<br/>:4318)"] --> dec["Decompress<br/>(none or gzip)"]
     dec --> size{"Over size limit<br/>after decompression?"}
@@ -1285,6 +1292,7 @@ flowchart TD
 Partial-success responses must also fit the response size limit (A9):
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
     resp["Partial-success<br/>response"] --> fits{"Within 4 MiB<br/>(RECOMMENDED limit)?"}
     fits -->|"yes"| send["Send response"]

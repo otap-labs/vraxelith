@@ -138,6 +138,7 @@ predicate.
 Component overview:
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   C["OTLP client"] -->|"Export"| S["Server: auth, decode"]
   S -->|"convert + validate"| E["Engine.ingest"]
@@ -347,6 +348,7 @@ a join of `spans` and `logs`) gets one snapshot per table, not one consistent sn
 for the whole query (RISKS R-31, PLAN step 22).
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   Q["Query"] --> S["Snapshot of the<br/>stream"]
   S --> MB["Memtable batches<br/>committed entries<br/>only"]
@@ -480,6 +482,7 @@ open(data_dir):
 ```
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   A["flock(LOCK)"] -->|"already locked"| X1["fail"]
   A --> C["load MANIFEST,<br/>verify CRC32C"]
@@ -572,6 +575,7 @@ Missing vs legacy:
   warning. `SYNCED` is then created, so the next recovery is protected again.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
   A["read SYNCED"] --> B{"state?"}
   B -->|"missing or<br/>never written"| V{"v2 segment<br/>with data?"}

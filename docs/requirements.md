@@ -128,6 +128,7 @@ WAL policy:
 1. Assuming the storage device honours flushes.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
   req["OTLP request"] --> wal["WAL append"]
   wal --> pol{"wal_sync"}
