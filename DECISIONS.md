@@ -17,6 +17,7 @@ Index of Architecture Decision Records. Each ADR states:
 | [0006](docs/adr/0006-tenancy-and-auth.md) | Tenancy as a storage dimension; API keys bound to tenants | Accepted |
 | [0007](docs/adr/0007-query-engine.md) | Apache DataFusion as query engine | Accepted |
 | [0008](docs/adr/0008-typed-attributes.md) | Typed attribute values as sibling type-code maps | Accepted |
+| [0009](docs/adr/0009-segment-format-evidence.md) | Keep Parquet as the segment format (benchmark against Arrow IPC) | Accepted (revisit conditions listed) |
 
 Supporting analysis:
 

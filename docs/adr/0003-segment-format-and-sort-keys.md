@@ -46,6 +46,15 @@ The research (architecture-comparison Section 6.1 item 6) notes Loki moved to a 
 format to put all metadata in one read. We compensate by keeping per-segment metadata
 (time range, trace filter location, checksums) in our manifest.
 
+Measured against Arrow IPC (plain and dictionary-encoded) in
+[ADR-0009](0009-segment-format-evidence.md):
+
+* File size is within 1% of dictionary-encoded IPC for logs and spans, and
+  17% smaller for metrics.
+* Lookups are 4-23x faster, because statistics and the page index skip
+  data.
+* IPC was faster only for full scans.
+
 ## Consequences
 
 * Typed attribute values are preserved through the type maps of ADR-0008 (RISKS R-07,

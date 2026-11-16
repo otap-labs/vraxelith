@@ -493,3 +493,9 @@ Short form. Full description and mitigation for each risk are in
   profile, and a test build without the watermark to split the cost; then
   optimize the dominant part. Storage cost is unaffected (+0.7% bytes per
   span).
+- **Related evidence (not an attribution):** the segment format benchmark
+  (ADR-0009) measured Parquet segment encoding at 1.6-3.6 s of CPU per 1M
+  rows on one thread, about 35% of it zstd for logs and spans. The flush
+  path should be profiled as part of step 12. Lower zstd levels must be
+  benchmarked rather than assumed to help; sorting, encoding, copies or
+  fsync may dominate.

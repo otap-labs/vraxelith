@@ -15,6 +15,11 @@ reproducible from the raw JSON/logs in `bench-results/`.
 - Storage: ~48 bytes per span, ~4x compression vs OTLP protobuf (synthetic,
   likely optimistic).
 - Warm queries: p50 9.6-30.6 ms at ~2.4 M rows.
+- Segment format (2026-11-15): Parquet stays the default.
+  - Dictionary-encoded Arrow IPC matches its size for logs and spans.
+  - Parquet is 4-23x faster on trace, service and series lookups.
+  - IPC is faster only for full scans.
+  - See [ADR-0009](docs/adr/0009-segment-format-evidence.md).
 
 ## Contents
 
@@ -26,6 +31,7 @@ reproducible from the raw JSON/logs in `bench-results/`.
   - [Recovery](#recovery)
   - [Queries](#queries-warm-after-compaction-24-m-rows-total)
 - [Milestone 3B + WAL watermark: before/after](#milestone-3b--wal-watermark-beforeafter-2026-11-14)
+- [Segment format: Parquet vs Arrow IPC](#segment-format-parquet-vs-arrow-ipc-2026-11-15)
 - [Not yet measured](#not-yet-measured)
 - [Reproduce](#reproduce)
 
@@ -238,6 +244,238 @@ Interpretation:
   open follow-up: longer runs, a profile of the converter, and a run with
   the watermark disabled in a test build (PLAN milestone 4).
 
+## Segment format: Parquet vs Arrow IPC (2026-11-15)
+
+Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
+compares the current Parquet segment encoding with Arrow IPC files on
+identical sorted data. Parquet stays the default.
+
+Raw data:
+
+- `bench-results/2026-11-15-format.json`: every sample, the environment,
+  the dataset definition and statistics, and the dictionary decisions.
+- `bench-results/2026-11-15-format.plans.txt`: every physical plan with
+  execution metrics.
+- `bench-results/2026-11-15-format.md`: medians for all 8 formats.
+
+Source: `crates/vraxelith-bench/src/bin/format_bench/`.
+
+### Environment
+
+The same machine as above: WSL2 (kernel 6.18.58.1), AMD EPYC 7763, 16
+logical CPUs, 32 GB RAM, ext4 on a virtual disk. Rust 1.95.0, release
+profile. arrow, arrow-ipc and parquet 59.3.2; DataFusion 55.2.0;
+object_store 0.13.2.
+
+The run started from commit `aa1cc07` plus the uncommitted benchmark code;
+both are committed with this section.
+
+### Dataset ("format dataset v1")
+
+The dataset is deterministic (seed 42) and is converted by the production
+OTLP converters, so the schema and value encodings are exactly what the
+engine stores. All rows fall in one hour-aligned partition.
+
+- **Shared:** 40 services on 400 resources (10 attributes each), 6 scopes,
+  250 routes. Value selection is skewed, as in production traffic.
+- **Logs:** 1,000,000 rows.
+  - 994,900 distinct bodies from 300 templates; 8% kvlist bodies and some
+    stack traces.
+  - 4-10 attributes, including 1M possible `user.id` values.
+  - 48% of rows contain an array or kvlist value; 70% carry trace ids.
+- **Spans:** 1,000,000 rows.
+  - 53,856 traces of 5-60 spans; 2,400 distinct span names.
+  - HTTP, database, messaging and internal attributes, including
+    high-cardinality `url.path` and `db.query.text`.
+  - Exception events with stack traces, span events and links; 9% of rows
+    have nested values.
+- **Metrics:** 998,400 points.
+  - 60 metrics: 24 counters, 3 delta sums, 3 up-down counters, 20 gauges,
+    8 histograms with 15 buckets, 1 exponential histogram, 1 summary.
+  - 4,800 series of 208 points each, at 15 s steps with jitter.
+  - Gauges are random walks; 6,656 histogram exemplars.
+
+### Formats
+
+| Format | Container and arrays | Compression |
+|---|---|---|
+| `parquet-zstd3` | Current segment writer settings (ADR-0003) | ZSTD level 3 (current) |
+| `parquet-none` | Current settings | None |
+| `ipc-plain-*` | Arrow IPC file, 64Ki-row record batches, arrays as converted | none, LZ4_FRAME, ZSTD level 3 |
+| `ipc-dict-*` | As above, dictionary-encoded strings | none, LZ4_FRAME, ZSTD level 3 |
+
+**Dictionary encoding rule.** Every Utf8 array, at top level or inside a
+map, list or struct, is dictionary-encoded when its distinct values are at
+most half its non-null values. Each column uses the smallest signed key type
+that fits and one dictionary for the whole file. That selected 11 of 19
+string arrays for logs, 19 of 30 for spans and 15 of 26 for metrics; no cast
+fell back.
+
+### Method
+
+**Sorting.** Each signal's data is sorted once by its segment sort key
+before any format is written, so every format stores identical rows in
+identical order.
+
+**Write phases.** Each phase is repeated 3 times per format and the median
+is reported:
+
+- dictionary preparation (dictionary formats only);
+- encoding into memory;
+- publication: durable write of those bytes through the segment writer's
+  routine (CRC32C, temp file, fsync, rename, parent-directory fsync);
+- streaming write: the encoder writes straight into that routine, as the
+  engine writes segments.
+
+Two byte-level checks pass for every format:
+
+- The encoded bytes equal the streamed file.
+- `parquet-zstd3` output equals the production `write_parquet` output.
+
+**Queries.** There are 16 queries: 7 for logs, 5 for spans and 4 for
+metrics. Each runs at DataFusion `target_partitions` 1 and 8, and every run
+uses a fresh session with an explicit schema, so nothing is cached between
+runs. Parquet reads use the engine's options: filter pushdown, filter
+reordering, bloom filters and the page index.
+
+Each query is run:
+
+- once to record the plan with metrics and the result digest;
+- 5 times after an eviction request;
+- 5 times warm.
+
+Every format returned identical digests for all 32 query and partition-count
+pairs.
+
+**Measurement definitions:**
+
+| Measure | Definition |
+|---|---|
+| Elapsed | Session creation to the last collected batch |
+| CPU | Process user plus system time (`getrusage`) |
+| Peak heap | Peak growth of bytes allocated through the global allocator; includes results, excludes the page cache |
+| Logical read | `rchar` from `/proc/self/io`: bytes returned by read syscalls |
+| Physical read | `read_bytes` from `/proc/self/io`: bytes the kernel fetched from the block device |
+| After eviction | `posix_fadvise(POSIX_FADV_DONTNEED)` on the file before the run; residency then measured with `mincore` |
+
+**Cache verification.** Across all 1,280 runs after an eviction request, at
+most 0.07% of the file's pages were still resident, and physical reads
+matched or exceeded logical reads; Parquet exceeded them because of
+readahead. So the eviction took effect inside the Linux guest.
+
+The WSL2 host may still have served those reads from its own cache.
+"After eviction" therefore means "not in the guest page cache", not "read
+from cold storage".
+
+### Results
+
+Medians, in ms, with 1 partition unless the column says otherwise; logical
+reads are from runs after eviction. For all 8 formats, CPU time, peak heap
+and physical reads, see `bench-results/2026-11-15-format.md`.
+
+#### logs (1000000 rows)
+
+| Query | Parquet zstd3 | IPC plain zstd3 | IPC dict zstd3 | Parquet zstd3, 8 partitions | IPC dict zstd3, 8 partitions | Parquet logical read MB | IPC dict logical read MB |
+|---|---|---|---|---|---|---|---|
+| window_rows | 127 | 836 | 374 | 34 | 138 | 28.9 | 93.1 |
+| service_errors | 9 | 188 | 96 | 7 | 74 | 0.6 | 93.1 |
+| body_search | 135 | 269 | 169 | 30 | 102 | 24.5 | 93.1 |
+| attr_needle | 562 | 521 | 1421 | 107 | 357 | 60.0 | 93.1 |
+| trace_logs | 16 | 289 | 199 | 15 | 97 | 3.1 | 93.1 |
+| severity_counts | 56 | 197 | 119 | 24 | 77 | 0.8 | 93.1 |
+| full_scan | 1064 | 792 | 368 | 198 | 130 | 91.9 | 93.1 |
+
+#### spans (1000000 rows)
+
+| Query | Parquet zstd3 | IPC plain zstd3 | IPC dict zstd3 | Parquet zstd3, 8 partitions | IPC dict zstd3, 8 partitions | Parquet logical read MB | IPC dict logical read MB |
+|---|---|---|---|---|---|---|---|
+| trace_lookup | 16 | 788 | 369 | 21 | 236 | 2.7 | 74.4 |
+| window_count | 55 | 124 | 104 | 14 | 215 | 5.8 | 74.4 |
+| op_latency | 136 | 251 | 218 | 51 | 238 | 4.6 | 74.4 |
+| route_errors | 380 | 300 | 736 | 72 | 363 | 23.0 | 74.4 |
+| full_scan | 1108 | 744 | 319 | 197 | 223 | 73.8 | 74.4 |
+
+#### metrics (998400 rows)
+
+| Query | Parquet zstd3 | IPC plain zstd3 | IPC dict zstd3 | Parquet zstd3, 8 partitions | IPC dict zstd3, 8 partitions | Parquet logical read MB | IPC dict logical read MB |
+|---|---|---|---|---|---|---|---|
+| series_window | 6 | 120 | 26 | 12 | 13 | 0.9 | 18.6 |
+| metric_rollup | 6 | 61 | 18 | 12 | 14 | 0.8 | 18.6 |
+| histogram_totals | 14 | 65 | 20 | 13 | 14 | 1.9 | 18.6 |
+| full_scan | 846 | 448 | 155 | 186 | 39 | 16.1 | 18.6 |
+
+#### Size and write cost
+
+| Signal | Format | Bytes/row | Dictionary prep ms | Encode CPU ms | Publish ms | Streaming write CPU ms |
+|---|---|---|---|---|---|---|
+| logs | parquet-zstd3 | 93.7 | - | 3568 | 187 | 3622 |
+| logs | parquet-none | 348.7 | - | 2305 | 1091 | 2445 |
+| logs | ipc-plain-none | 960.2 | - | 659 | 3849 | 636 |
+| logs | ipc-plain-lz4 | 322.2 | - | 940 | 1249 | 1052 |
+| logs | ipc-plain-zstd3 | 207.1 | - | 2196 | 806 | 2312 |
+| logs | ipc-dict-none | 325.0 | 4161 | 237 | 1278 | 375 |
+| logs | ipc-dict-lz4 | 155.8 | 4095 | 713 | 615 | 617 |
+| logs | ipc-dict-zstd3 | 93.1 | 4026 | 1406 | 248 | 1448 |
+| spans | parquet-zstd3 | 74.8 | - | 3359 | 133 | 3256 |
+| spans | parquet-none | 237.1 | - | 2173 | 659 | 2333 |
+| spans | ipc-plain-none | 966.5 | - | 1572 | 3729 | 1185 |
+| spans | ipc-plain-lz4 | 315.6 | - | 1674 | 1297 | 1253 |
+| spans | ipc-plain-zstd3 | 197.3 | - | 2030 | 791 | 1988 |
+| spans | ipc-dict-none | 305.6 | 3379 | 249 | 1207 | 387 |
+| spans | ipc-dict-lz4 | 126.4 | 3521 | 393 | 446 | 503 |
+| spans | ipc-dict-zstd3 | 74.4 | 3466 | 1083 | 218 | 1155 |
+| metrics | parquet-zstd3 | 16.0 | - | 1563 | 39 | 1607 |
+| metrics | parquet-none | 50.3 | - | 1351 | 84 | 1416 |
+| metrics | ipc-plain-none | 848.1 | - | 135 | 3133 | 549 |
+| metrics | ipc-plain-lz4 | 174.5 | - | 302 | 608 | 447 |
+| metrics | ipc-plain-zstd3 | 116.8 | - | 667 | 337 | 1183 |
+| metrics | ipc-dict-none | 266.2 | 1661 | 63 | 810 | 364 |
+| metrics | ipc-dict-lz4 | 35.1 | 1635 | 128 | 101 | 161 |
+| metrics | ipc-dict-zstd3 | 18.7 | 1632 | 273 | 68 | 292 |
+
+
+### Observations
+
+- **Size.** Dictionary encoding, not the container, accounts for Parquet's
+  advantage. `ipc-dict-zstd3` is within 1% of Parquet for logs and spans,
+  and 17% larger for metrics.
+- **Data skipping.** With 1 partition, the IPC path read the whole file
+  for every query; projection saved CPU, not bytes. With 8 partitions, each
+  partition re-read the dictionaries (`ipc-dict-none`: 554 MB logical reads
+  from a 325 MB file).
+- **Parquet pruning.** Statistics pruned 16 row groups to 1 for the trace
+  and series lookups and to 5 for one service, and the page index pruned
+  further. The IPC scans report no pruning metrics.
+- **Full scans.** Dictionary IPC returns every row and column 2.9-5.5x
+  faster than Parquet with 2.9-3.6x less peak heap, partly because its
+  results stay dictionary-encoded.
+- **Attribute maps.** Lookups like `attributes['k'] = v` are unpruned in
+  every format. Dictionary-encoded maps are 2-2.7x slower than plain ones in
+  DataFusion 55.
+- **Encode cost.** Parquet encode CPU is 1.6-3.6 s per 1M rows on one
+  thread, and compression is about 35% of it for logs and spans and about
+  14% for metrics. This does not attribute the ingest regression; R-33
+  stays open.
+- **Bytes per metric point.** 16.0 here, against 1.64-2.48 on the older,
+  more repetitive synthetic metrics. It counts the Parquet file only (data,
+  dictionaries, statistics, page index, bloom filters, footer), not the
+  trace filter, manifest or WAL.
+
+### Limits
+
+- One WSL2 machine; see "Cache verification" above. fsync on the virtual
+  disk is R-01.
+- Synthetic data, with one segment of 16-94 MB per signal. Manifest time
+  pruning and the per-segment trace filter apply to both formats and are not
+  exercised.
+- DataFusion `ListingTable` instead of the engine's `TelemetryTable`, with
+  the same Parquet options.
+- One IPC reader. The result is that the tested IPC/DataFusion path lacked
+  equivalent pruning, not that IPC cannot have it.
+- Dictionaries are built by casting after conversion; building them at
+  ingest is not measured.
+- Medians of 5 runs (3 for writes), with no confidence intervals.
+
 ## Not yet measured
 
 All results above are **engine** (in-process) benchmarks. PLAN step 12
@@ -247,7 +485,9 @@ churn, steady-state flush/compaction debt, result validation for all three
 signals, and a definition of bytes/point (RISKS R-12).
 
 - End-to-end over gRPC/HTTP (network, decode, auth).
-- Cold-cache queries (drop page cache; WSL2 makes this unreliable).
+- Cold-cache queries (drop page cache; WSL2 makes this unreliable). The
+  segment format benchmark evicts its files from the guest page cache; see
+  its limits.
 - Concurrent query throughput; queries during peak ingest.
 - Retention cleanup cost; long-run compaction overhead.
 - Object-storage requests (no object-storage tier yet).
@@ -278,6 +518,17 @@ signals, and a definition of bytes/point (RISKS R-12).
    ```
 
 Raw outputs of the runs above: `bench-results/2026-11-14-*.json` and `.log`.
+
+3. Segment format benchmark (about 25 minutes, about 3 GB of free disk;
+   memory use was not measured, and the machine had about 13 GB in use
+   during the recorded run):
+
+   ```bash
+   cargo run --release -p vraxelith-bench --bin format_bench -- \
+       --dir .tmp/format-bench --out bench-results/2026-11-15-format
+   ```
+
+   Defaults: `--rows 1000000 --partitions 1,8 --runs 5 --write-runs 3 --seed 42`.
 
 > **Note:** the first run (`default-always`) used a metrics query with a bug
 > in the harness (filtered on shard values the generator did not produce for
