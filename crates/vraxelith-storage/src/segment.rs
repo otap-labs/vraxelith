@@ -126,7 +126,8 @@ pub fn time_bounds(signal: Signal, batch: &RecordBatch) -> Option<(i64, i64)> {
 /// (`vraxelith_model::SCHEMA_VERSION`), for external readers and `verify`.
 pub const SCHEMA_VERSION_KEY: &str = "vraxelith.schema_version";
 
-fn writer_props(
+/// The Parquet writer settings used for segments (ADR-0003).
+pub fn parquet_writer_props(
     signal: Signal,
     opts: &SegmentOptions,
     schema: &arrow::datatypes::Schema,
@@ -228,6 +229,21 @@ fn write_atomic(
     })
 }
 
+/// Write `bytes` to `path` with the same durable publication as segments:
+/// CRC32C, temp file, fsync, rename, parent-directory fsync.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<WrittenFile> {
+    write_atomic(path, |w| w.write_all(bytes).map_err(|e| Error::io(path, e)))
+}
+
+/// Durable publication with a caller-supplied encoder streaming into the
+/// file, as [`write_parquet`] does. Used by the format benchmark.
+pub fn write_atomic_with(
+    path: &Path,
+    f: impl FnOnce(&mut (dyn Write + Send)) -> Result<()>,
+) -> Result<WrittenFile> {
+    write_atomic(path, |w| f(w))
+}
+
 /// Write a sorted batch as a Parquet segment at `path`.
 pub fn write_parquet(
     signal: Signal,
@@ -235,7 +251,7 @@ pub fn write_parquet(
     path: &Path,
     opts: &SegmentOptions,
 ) -> Result<WrittenFile> {
-    let props = writer_props(signal, opts, batch.schema_ref())?;
+    let props = parquet_writer_props(signal, opts, batch.schema_ref())?;
     write_atomic(path, |w| {
         let mut aw = ArrowWriter::try_new(w, batch.schema(), Some(props))?;
         aw.write(batch)?;
@@ -271,7 +287,7 @@ pub fn build_trace_filter(batch: &RecordBatch) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn write_trace_filter(bytes: &[u8], path: &Path) -> Result<WrittenFile> {
-    write_atomic(path, |w| w.write_all(bytes).map_err(|e| Error::io(path, e)))
+    write_bytes_atomic(path, bytes)
 }
 
 /// A loaded trace-id filter.

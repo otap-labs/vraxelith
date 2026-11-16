@@ -3865,8 +3865,11 @@ dependencies = [
  "anyhow",
  "arrow",
  "clap",
+ "crc32c",
+ "datafusion",
  "libc",
  "opentelemetry-proto",
+ "parquet",
  "prost",
  "serde",
  "serde_json",
@@ -3874,6 +3877,7 @@ dependencies = [
  "vraxelith-model",
  "vraxelith-query",
  "vraxelith-storage",
+ "xxhash-rust",
 ]
 
 [[package]]
