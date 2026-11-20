@@ -720,13 +720,24 @@ struct Writer {
     watermark: WatermarkFile,
 }
 
+/// Error returned by an I/O failpoint. The action argument `enospc`
+/// (`fail::cfg(name, "return(enospc)")`) yields the OS disk-full error;
+/// any other argument becomes the message of a generic error.
+#[cfg(feature = "failpoints")]
+fn injected_io_error(default_msg: &str, msg: Option<String>) -> std::io::Error {
+    match msg.as_deref() {
+        // ENOSPC ("No space left on device") is 28 on Linux and the BSDs.
+        Some("enospc") => std::io::Error::from_raw_os_error(28),
+        Some(m) => std::io::Error::other(m.to_string()),
+        None => std::io::Error::other(default_msg.to_string()),
+    }
+}
+
 #[cfg(feature = "failpoints")]
 macro_rules! failpoint {
     ($name:expr) => {
         fail::fail_point!($name, |msg: Option<String>| {
-            Err(std::io::Error::other(
-                msg.unwrap_or_else(|| $name.to_string()),
-            ))
+            Err(injected_io_error($name, msg))
         })
     };
 }
@@ -809,10 +820,10 @@ impl Writer {
     fn do_write(&mut self) -> std::io::Result<()> {
         failpoint!("wal-write");
         #[cfg(feature = "failpoints")]
-        fail::fail_point!("wal-partial-write", |_| {
+        fail::fail_point!("wal-partial-write", |msg: Option<String>| {
             let half = self.buf.len() / 2;
             self.file.write_all(&self.buf[..half])?;
-            Err(std::io::Error::other("injected partial write"))
+            Err(injected_io_error("injected partial write", msg))
         });
         self.file.write_all(&self.buf)
     }

@@ -128,6 +128,10 @@ format-version contract before 3B changes the stored schema.
 2. **Disk-full and I/O errors.**
    - Inject ENOSPC and EIO at WAL write, segment write, and manifest
      publication.
+   - Done: ENOSPC at WAL write, before any byte and after a short write
+     (`crates/vraxelith-storage/tests/crash.rs`). The failed batch gets an
+     error, the engine turns read-only, and after a restart every
+     acknowledged record is present exactly once.
    - Expected: engine read-only / flush retried, no loss; publication order
      (files before manifest) holds.
 3. **Fuzzing** (`cargo fuzz`) of:
