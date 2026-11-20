@@ -154,63 +154,87 @@ fn wal_fsync_failure_makes_engine_read_only_and_recovers() {
     scenario.teardown();
 }
 
-/// PLAN step 2 (ENOSPC at WAL write): a disk-full error while writing batch
-/// B fails B, and after the fault clears and the engine restarts, every
-/// record of the acknowledged batch A is present exactly once.
+/// PLAN step 2: an OS error injected at failpoint `fp` while the WAL writes
+/// batch B fails B with that error, and after the fault clears and the
+/// engine restarts, every record of the acknowledged batch A is present
+/// exactly once and B is absent.
+///
+/// Only for faults injected before B is fully written: a missing
+/// acknowledgement alone does not prove a write never reached disk.
+fn wal_write_fault_keeps_acknowledged_records(fp: &str, action: &str, errno: i32) {
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(async {
+        // Acknowledged only after fsync (the default SyncPolicy::Always).
+        let a = synth::logs_request(1, 2, 50, BASE, 60_000_000_000);
+        model.add(&key, &convert_logs(&a, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(a)).await.unwrap();
+
+        fail::cfg(fp, action).unwrap();
+        let b = synth::logs_request(2, 2, 50, BASE + 1_000, 60_000_000_000);
+        let r = engine.ingest("t", OtlpRequest::Logs(b)).await;
+        fail::remove(fp);
+        // The OS's own text for the error, so the check does not depend on
+        // the locale; a generic injected error would not contain it.
+        let os_error = std::io::Error::from_raw_os_error(errno).to_string();
+        match &r {
+            Err(Error::Fatal(m)) => assert!(m.contains(&os_error), "{fp} {action}: {m}"),
+            other => panic!("{fp} {action}: batch B must fail with {os_error:?}, got {other:?}"),
+        }
+        // B was never acknowledged, so none of it may become visible.
+        model.check(&engine);
+        // The engine stays read-only after the fault clears; a restart is
+        // the recovery path.
+        let again = engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(3, 1, 1, BASE, 1)),
+            )
+            .await;
+        assert!(
+            matches!(again, Err(Error::Fatal(_))),
+            "{fp} {action}: {again:?}"
+        );
+    });
+    drop(engine);
+
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    // Exactly the rows of A, each once. No part of B can be complete on
+    // disk: either nothing was written or a torn prefix that recovery
+    // truncates.
+    model.check(&engine);
+    if fp == "wal-partial-write" {
+        assert!(
+            info.wal_truncated_bytes > 0,
+            "{action}: torn tail of B not truncated"
+        );
+    }
+    assert!(
+        rt.block_on(engine.verify()).unwrap().errors.is_empty(),
+        "{fp} {action}"
+    );
+}
+
+/// PLAN step 2 (ENOSPC at WAL write), before any byte of B reaches the file
+/// and after a short write of half of it (a torn record that recovery must
+/// truncate).
 #[test]
 fn enospc_during_wal_write_fails_the_batch_and_keeps_acknowledged_records() {
     let scenario = fail::FailScenario::setup();
-    // ENOSPC before any byte of B reaches the file, and after a short write
-    // of half of it (a torn record that recovery must truncate).
     for fp in ["wal-write", "wal-partial-write"] {
-        let d = tempfile::tempdir().unwrap();
-        let rt = rt();
-        let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
-        let mut model = Model::default();
-        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
-        rt.block_on(async {
-            // Acknowledged only after fsync (the default SyncPolicy::Always).
-            let a = synth::logs_request(1, 2, 50, BASE, 60_000_000_000);
-            model.add(&key, &convert_logs(&a, 0).unwrap().batch);
-            engine.ingest("t", OtlpRequest::Logs(a)).await.unwrap();
-
-            fail::cfg(fp, "return(enospc)").unwrap();
-            let b = synth::logs_request(2, 2, 50, BASE + 1_000, 60_000_000_000);
-            let r = engine.ingest("t", OtlpRequest::Logs(b)).await;
-            fail::remove(fp);
-            // The OS's own ENOSPC text, so the check does not depend on the
-            // locale; a generic injected error would not contain it.
-            let enospc = std::io::Error::from_raw_os_error(28).to_string();
-            match &r {
-                Err(Error::Fatal(m)) => assert!(m.contains(&enospc), "{fp}: {m}"),
-                other => panic!("{fp}: batch B must fail with the disk-full error, got {other:?}"),
-            }
-            // B was never acknowledged, so none of it may become visible.
-            model.check(&engine);
-            // The engine stays read-only after the fault clears; a restart
-            // is the recovery path.
-            let again = engine
-                .ingest(
-                    "t",
-                    OtlpRequest::Logs(synth::logs_request(3, 1, 1, BASE, 1)),
-                )
-                .await;
-            assert!(matches!(again, Err(Error::Fatal(_))), "{fp}: {again:?}");
-        });
-        drop(engine);
-
-        let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
-        // Exactly the rows of A, each once. No part of B can be complete on
-        // disk: either nothing was written or a torn prefix that recovery
-        // truncates.
-        model.check(&engine);
-        if fp == "wal-partial-write" {
-            assert!(info.wal_truncated_bytes > 0, "torn tail of B not truncated");
-        }
-        assert!(
-            rt.block_on(engine.verify()).unwrap().errors.is_empty(),
-            "{fp}"
-        );
+        wal_write_fault_keeps_acknowledged_records(fp, "return(enospc)", 28);
     }
+    scenario.teardown();
+}
+
+/// PLAN step 2 (EIO at WAL write), injected before any byte of B reaches the
+/// file.
+#[test]
+fn eio_during_wal_write_fails_the_batch_and_keeps_acknowledged_records() {
+    let scenario = fail::FailScenario::setup();
+    wal_write_fault_keeps_acknowledged_records("wal-write", "return(eio)", 5);
     scenario.teardown();
 }

@@ -720,14 +720,16 @@ struct Writer {
     watermark: WatermarkFile,
 }
 
-/// Error returned by an I/O failpoint. The action argument `enospc`
-/// (`fail::cfg(name, "return(enospc)")`) yields the OS disk-full error;
-/// any other argument becomes the message of a generic error.
+/// Error returned by an I/O failpoint. The action arguments `enospc` and
+/// `eio` (`fail::cfg(name, "return(enospc)")`) yield the OS disk-full and
+/// I/O errors; any other argument becomes the message of a generic error.
 #[cfg(feature = "failpoints")]
 fn injected_io_error(default_msg: &str, msg: Option<String>) -> std::io::Error {
     match msg.as_deref() {
         // ENOSPC ("No space left on device") is 28 on Linux and the BSDs.
         Some("enospc") => std::io::Error::from_raw_os_error(28),
+        // EIO ("Input/output error") is 5 on Linux and the BSDs.
+        Some("eio") => std::io::Error::from_raw_os_error(5),
         Some(m) => std::io::Error::other(m.to_string()),
         None => std::io::Error::other(default_msg.to_string()),
     }

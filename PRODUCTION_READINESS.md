@@ -179,7 +179,7 @@ Benchmarks are split in two columns:
 
 | Capability | Implemented | Tested | Engine bench | Transport bench | Evidence |
 |---|---|---|---|---|---|
-| Disk-full handling | Partial (generic I/O error path) | Partial: ENOSPC at WAL write | - | - | PLAN step 2; `tests/crash.rs` |
+| Disk-full handling | Partial (generic I/O error path) | Partial: ENOSPC and EIO at WAL write | - | - | PLAN step 2; `tests/crash.rs` |
 | Fuzzing | No | - | - | - | PLAN step 3 |
 | OTLP conformance fixtures for histogram, exp. histogram, summary through storage | No | - | - | - | Note 2 of [Ingest](#ingest) |
 | Soak testing | No | - | - | - | PLAN step 26 |
