@@ -171,6 +171,14 @@ struct CrcWriter<W: Write> {
 
 impl<W: Write> Write for CrcWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Fault injection: fail this write after pushing everything written
+        // so far to the file, leaving a partial temporary file (a short
+        // write). `N*off->return(enospc)` lets N writes through first.
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("segment-partial-write", |msg: Option<String>| {
+            self.inner.flush()?;
+            Err(crate::injected_io_error("injected partial write", msg))
+        });
         let n = self.inner.write(buf)?;
         self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
         self.len += n as u64;

@@ -6,7 +6,7 @@ mod common;
 
 use common::{Model, config};
 use vraxelith_model::{convert_logs, convert_spans, synth};
-use vraxelith_storage::{Engine, Error, OtlpRequest, StreamKey};
+use vraxelith_storage::{Engine, Error, Manifest, OtlpRequest, StreamKey};
 
 const BASE: u64 = 1_700_000_000_000_000_000;
 
@@ -239,5 +239,94 @@ fn eio_during_wal_write_fails_the_batch_and_keeps_acknowledged_records() {
     for fp in ["wal-write", "wal-partial-write"] {
         wal_write_fault_keeps_acknowledged_records(fp, "return(eio)", 5);
     }
+    scenario.teardown();
+}
+
+/// Temporary files under the segments directory, with their sizes.
+fn temp_segment_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.join("segments")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "tmp") {
+                let len = std::fs::metadata(&p).unwrap().len();
+                out.push((p, len));
+            }
+        }
+    }
+    out
+}
+
+/// PLAN step 2 (ENOSPC at segment write): a disk-full error part-way through
+/// writing a flush's temporary Parquet file fails the flush before
+/// publication. The manifest keeps the same live segments and flush
+/// checkpoint, and a restart without a successful flush or graceful
+/// shutdown recovers every acknowledged row exactly once.
+#[test]
+fn enospc_during_segment_write_fails_the_flush_before_publication() {
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    let before = rt.block_on(async {
+        // A1 is in a live segment; A2 is acknowledged and only in the WAL.
+        let a1 = synth::logs_request(1, 2, 50, BASE, 60_000_000_000);
+        model.add(&key, &convert_logs(&a1, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(a1)).await.unwrap();
+        engine.flush(true).await.unwrap();
+        let a2 = synth::logs_request(2, 2, 200, BASE + 1_000, 60_000_000_000);
+        model.add(&key, &convert_logs(&a2, 0).unwrap().batch);
+        let a2_seq = engine
+            .ingest("t", OtlpRequest::Logs(a2))
+            .await
+            .unwrap()
+            .seq
+            .unwrap();
+        let before = Manifest::load(d.path()).unwrap().unwrap();
+        assert!(before.all_segments().count() > 0);
+        assert!(before.flushed_seq(&key) < a2_seq);
+
+        // Let the first write of the temporary Parquet file through, then
+        // fail with ENOSPC (the Parquet writer buffers, so its writes are
+        // few and large).
+        fail::cfg("segment-partial-write", "1*off->return(enospc)").unwrap();
+        let r = engine.flush(true).await;
+        // The OS's own text, so the check does not depend on the locale.
+        let enospc = std::io::Error::from_raw_os_error(28).to_string();
+        match &r {
+            Err(e) => assert!(e.to_string().contains(&enospc), "{e}"),
+            Ok(n) => panic!("flush must fail with the disk-full error, wrote {n} segments"),
+        }
+        before
+    });
+    // Nothing was published: same live segments, same flush checkpoint.
+    let after = Manifest::load(d.path()).unwrap().unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after.flushed_seq(&key), before.flushed_seq(&key));
+    // The failed write left a partial temporary file behind.
+    let temps = temp_segment_files(d.path());
+    assert!(temps.iter().any(|(_, len)| *len > 0), "{temps:?}");
+
+    // Stop without a successful flush or a graceful shutdown, clear the
+    // fault, and check that nothing was published in between.
+    drop(engine);
+    fail::remove("segment-partial-write");
+    assert_eq!(Manifest::load(d.path()).unwrap().unwrap(), before);
+
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    // A1 from its segment and A2 from WAL replay, each row exactly once.
+    model.check(&engine);
+    assert!(info.orphan_files_removed > 0);
+    assert!(temp_segment_files(d.path()).is_empty());
+    rt.block_on(async {
+        assert!(engine.flush(true).await.unwrap() > 0);
+        assert!(engine.verify().await.unwrap().errors.is_empty());
+    });
+    model.check(&engine);
     scenario.teardown();
 }

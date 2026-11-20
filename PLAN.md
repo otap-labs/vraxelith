@@ -128,12 +128,17 @@ format-version contract before 3B changes the stored schema.
 2. **Disk-full and I/O errors.**
    - Inject ENOSPC and EIO at WAL write, segment write, and manifest
      publication.
-   - Done (`crates/vraxelith-storage/tests/crash.rs`), each time the
-     failed batch gets the OS error, the engine turns read-only, and after a
-     restart every acknowledged record is present exactly once:
+   - Done (`crates/vraxelith-storage/tests/crash.rs`); after a restart
+     every acknowledged record is present exactly once:
      - ENOSPC at WAL write, before any byte and after a short write;
-     - EIO at WAL write, before any byte and after a short write.
-   - Open: ENOSPC/EIO at segment write and manifest publication.
+     - EIO at WAL write, before any byte and after a short write. In both
+       WAL cases the failed batch gets the OS error and the engine turns
+       read-only.
+     - ENOSPC at segment write, after part of the temporary Parquet file is
+       written. The flush gets the OS error and nothing is published: the
+       manifest keeps the same live segments and flush checkpoint. Recovery
+       replays the WAL, removes the partial file, and a new flush succeeds.
+   - Open: EIO at segment write; ENOSPC/EIO at manifest publication.
    - Expected: engine read-only / flush retried, no loss; publication order
      (files before manifest) holds.
 3. **Fuzzing** (`cargo fuzz`) of:
