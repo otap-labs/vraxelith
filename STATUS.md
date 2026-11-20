@@ -114,8 +114,9 @@ In `PLAN.md` order:
 
 1. **3A, PLAN step 2:** disk-full / EIO tests. Done: ENOSPC and EIO at WAL
    write (`enospc_during_wal_write_...` and `eio_during_wal_write_...` in
-   `crates/vraxelith-storage/tests/crash.rs`). Open: EIO after a partial
-   WAL write, and ENOSPC/EIO at segment write and manifest publication.
+   `crates/vraxelith-storage/tests/crash.rs`), each before any byte and
+   after a short write. Open: ENOSPC/EIO at segment write and manifest
+   publication.
 2. **3A, PLAN step 3:** fuzzing of the WAL reader, manifest loader,
    trace-filter loader and OTLP decode.
 3. **3A, PLAN step 4 (rest):** migrations, migration fixtures and rollback

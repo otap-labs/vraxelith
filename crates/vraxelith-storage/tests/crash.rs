@@ -230,11 +230,14 @@ fn enospc_during_wal_write_fails_the_batch_and_keeps_acknowledged_records() {
     scenario.teardown();
 }
 
-/// PLAN step 2 (EIO at WAL write), injected before any byte of B reaches the
-/// file.
+/// PLAN step 2 (EIO at WAL write), before any byte of B reaches the file
+/// and after a short write of half of it (a torn record that recovery must
+/// truncate).
 #[test]
 fn eio_during_wal_write_fails_the_batch_and_keeps_acknowledged_records() {
     let scenario = fail::FailScenario::setup();
-    wal_write_fault_keeps_acknowledged_records("wal-write", "return(eio)", 5);
+    for fp in ["wal-write", "wal-partial-write"] {
+        wal_write_fault_keeps_acknowledged_records(fp, "return(eio)", 5);
+    }
     scenario.teardown();
 }

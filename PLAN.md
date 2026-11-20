@@ -132,9 +132,8 @@ format-version contract before 3B changes the stored schema.
      failed batch gets the OS error, the engine turns read-only, and after a
      restart every acknowledged record is present exactly once:
      - ENOSPC at WAL write, before any byte and after a short write;
-     - EIO at WAL write, before any byte.
-   - Open: EIO after a partial WAL write, and ENOSPC/EIO at segment write
-     and manifest publication.
+     - EIO at WAL write, before any byte and after a short write.
+   - Open: ENOSPC/EIO at segment write and manifest publication.
    - Expected: engine read-only / flush retried, no loss; publication order
      (files before manifest) holds.
 3. **Fuzzing** (`cargo fuzz`) of:
