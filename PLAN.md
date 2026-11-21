@@ -264,6 +264,9 @@ improve throughput. Starts after 3A.
     - Real public datasets where licences allow.
     - Attribute the post-3B ingest regression (R-33): longer runs, a
       converter profile, and a build without the watermark.
+    - With normal durability enabled, measure ingest-order lock wait and
+      hold time, WAL queue wait, disk sync latency, and Parquet encoding CPU
+      under sustained mixed load. WAL queue wait can overlap lock hold time.
 13. **Global memory budget and tenant admission** (R-28, R-10).
     - One process-wide budget with admission control, and per-tenant
       allocations under it (per-tenant memory accounting, token buckets).
@@ -273,8 +276,17 @@ improve throughput. Starts after 3A.
 14. **CPU isolation and query accounting.**
     - Move conversion off async workers (R-05).
     - Query CPU/memory accounting (R-06, R-20).
-15. **Parallelize flush** across streams/partitions.
-    - Flush is the bottleneck above ~250k records/s (`BENCHMARKS.md`).
+15. **Evaluate parallel flush and per-core ownership.**
+    - If step 12 shows that Parquet encoding limits flush throughput while
+      cores are idle, compare one worker with two workers preparing segments
+      for independent streams. Use the step 13 memory budget, one WAL, and
+      one manifest publisher. Preserve per-stream checkpoint order and safe
+      WAL reclamation.
+    - At identical load and durability, compare sustained throughput, flush
+      backlog, p99 acknowledgement latency, and peak RSS. Re-run recovery
+      tests before adopting parallel flush.
+    - Revisit shared-nothing per-core ownership only if profiling still
+      identifies contention on shared state as the dominant bottleneck.
 16. **Bounded trace-filter cache** (R-09).
 17. **Out-of-window timestamp policy** (R-14).
 18. **Trace-by-id at 10^3-10^4 segments.**
