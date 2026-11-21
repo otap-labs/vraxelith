@@ -362,15 +362,36 @@ impl TraceFilter {
     }
 }
 
-/// Read a whole segment into memory (used by compaction and integrity checks).
+/// Read a whole segment into memory (used by integrity checks).
 ///
 /// The Parquet decoder can panic on some malformed files instead of
 /// returning an error (found by fuzzing, PLAN step 3); such a panic is
 /// reported as corruption of this file.
 pub fn read_parquet(path: &Path) -> Result<Vec<RecordBatch>> {
     let file = File::open(path).map_err(|e| Error::io(path, e))?;
+    decode_parquet(path, file)
+}
+
+/// Read a whole segment after checking it against the CRC32C recorded in the
+/// manifest, reading the file once. Used by compaction, which would otherwise
+/// rewrite undetected corruption into a new segment with a valid checksum.
+pub fn read_parquet_verified(path: &Path, expected_crc: u32) -> Result<Vec<RecordBatch>> {
+    let bytes = bytes::Bytes::from(fs::read(path).map_err(|e| Error::io(path, e))?);
+    if crc32c::crc32c(&bytes) != expected_crc {
+        return Err(Error::Corruption(format!(
+            "checksum mismatch in {}",
+            path.display()
+        )));
+    }
+    decode_parquet(path, bytes)
+}
+
+fn decode_parquet<R: parquet::file::reader::ChunkReader + 'static>(
+    path: &Path,
+    input: R,
+) -> Result<Vec<RecordBatch>> {
     let decode = || -> Result<Vec<RecordBatch>> {
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
+        let reader = ParquetRecordBatchReaderBuilder::try_new(input)?
             .with_batch_size(64 * 1024)
             .build()?;
         reader

@@ -632,6 +632,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F21 | ENOSPC/EIO part-way through a segment's temporary Parquet file | Partial `*.parquet.tmp`; manifest unchanged | Flush fails with the OS error (not fatal): writes continue and the next flush in the same process retries and publishes; after a restart instead, the orphan is deleted and records replayed from WAL |
 | F22 | ENOSPC/EIO writing or fsyncing `MANIFEST.tmp`, or at the rename | Previous `MANIFEST`; `MANIFEST.tmp` (partial or complete); new segment files | Flush fails fatally -> read-only (1); previous manifest and `flushed_seq` authoritative; `MANIFEST.tmp` and new segments deleted; records replayed from WAL |
 | F23 | ENOSPC/EIO at the directory fsync after the manifest rename | New `MANIFEST` visible to any process; whether the rename survives a power loss is unknown (the directory fsync failed, and after a failed fsync a retry cannot prove durability) | Flush fails fatally -> read-only (1). Process restart: new manifest; replay skips its records. Power loss (2): either the previous or the new manifest; with the previous one, new segments and `MANIFEST.tmp` are deleted and records replayed from WAL |
+| F24 | Corrupt compaction input (checksum mismatch, even if it still decodes) | Input file differs from the manifest CRC | Compaction fails with a corruption error before writing; nothing published; engine stays writable; `verify` reports the file |
 
 (1) Restart recovers from disk.
 
@@ -668,6 +669,7 @@ Tests per scenario:
 | F21 | `crash.rs` `io_errors_during_segment_write_fail_the_flush_before_publication` (restart), `io_errors_during_segment_write_are_retried_in_process` (same-process retry) |
 | F22 | `crash.rs` `io_errors_before_manifest_rename_keep_the_previous_manifest` (failpoints `manifest-partial-write`, `manifest-before-sync`, `manifest-before-rename`) |
 | F23 | `crash.rs` `io_errors_after_manifest_rename_recover_from_either_manifest` (failpoint `manifest-after-rename`; process restart plus two constructed power-loss fixtures) |
+| F24 | `engine.rs` `compaction_refuses_an_input_that_does_not_match_its_checksum` |
 
 ## 8. Concurrency model
 

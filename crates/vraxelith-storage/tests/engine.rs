@@ -428,3 +428,53 @@ fn data_directory_is_exclusively_locked() {
     drop(engine);
     rt.block_on(Engine::open(config(d.path()))).unwrap();
 }
+
+/// Compaction must not merge an input whose bytes no longer match the
+/// checksum recorded in the manifest. Here one segment file is overwritten
+/// with another valid segment, which still decodes: without the check,
+/// compaction merged it (duplicating one batch and losing another) and wrote
+/// the result under a fresh, valid checksum, hiding the corruption from
+/// `verify`.
+#[test]
+fn compaction_refuses_an_input_that_does_not_match_its_checksum() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let key = StreamKey::new("t", Signal::Logs);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(async {
+        // Three segments in one partition, so compaction picks them.
+        for i in 0..3u64 {
+            let r = synth::logs_request(i, 1, 20, BASE + i * 1_000, 1_000_000);
+            model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            engine.flush(true).await.unwrap();
+        }
+    });
+    let segs = engine.snapshot(&key).segments;
+    assert_eq!(segs.len(), 3);
+    std::fs::copy(&segs[1].path, &segs[0].path).unwrap();
+    let manifest = std::fs::read(d.path().join("MANIFEST")).unwrap();
+
+    rt.block_on(async {
+        match engine.compact().await {
+            Err(Error::Corruption(m)) => {
+                let name = segs[0].path.file_name().unwrap().to_string_lossy();
+                assert!(m.contains(name.as_ref()), "{m}");
+            }
+            other => panic!("compaction must refuse the corrupt input, got {other:?}"),
+        }
+        // Nothing was published, and the engine is not read-only.
+        assert_eq!(std::fs::read(d.path().join("MANIFEST")).unwrap(), manifest);
+        let r = synth::logs_request(9, 1, 5, BASE + 9_000, 1_000_000);
+        model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+        // verify still reports the input.
+        let report = engine.verify().await.unwrap();
+        assert!(
+            report.errors.iter().any(|e| e.contains("checksum")),
+            "{:?}",
+            report.errors
+        );
+    });
+}

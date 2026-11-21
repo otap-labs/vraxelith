@@ -23,7 +23,7 @@ Contents:
 | Open | R-01, R-05, R-06, R-08, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33 |
 | Mitigated | R-03, R-15, R-30 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
-| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29 |
+| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34 |
 
 ## Risk register
 
@@ -66,6 +66,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-31](#r-31) | Query snapshots are taken per table scan | A cross-table query may see tables at different points | Open (PLAN step 22) |
 | [R-32](#r-32) | `wal_sync = interval` makes unsynced data visible | Queries can return rows that an OS crash or power loss removes | Accepted (documented) |
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
+| [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
 
 ## Details
 
@@ -506,3 +507,20 @@ Short form. Full description and mitigation for each risk are in
   path should be profiled as part of step 12. Lower zstd levels must be
   benchmarked rather than assumed to help; sorting, encoding, copies or
   fsync may dominate.
+
+### R-34
+
+- **Risk:** compaction decoded its input segments without checking them
+  against the CRC32C recorded in the manifest. A corrupt input that still
+  decodes (a bit flip in plain-encoded data, or a file replaced by another
+  valid segment) was merged, and the output got a new, valid checksum, so
+  `verify` could no longer detect the corruption. Found while triaging the
+  fuzzing results (PLAN step 3).
+- **Resolution:** compaction reads each input once, checks it against the
+  manifest CRC and decodes from those bytes
+  (`segment::read_parquet_verified`). A mismatch fails the compaction with
+  `Error::Corruption` naming the file; nothing is published and the engine
+  stays writable. Test: `compaction_refuses_an_input_that_does_not_match_its_checksum`.
+- **Residual:** queries still read segments without a CRC check (a full
+  read per query would be too costly); a corrupt segment can return wrong
+  rows or a decode error to a query until `verify` reports it.

@@ -918,11 +918,17 @@ impl Engine {
         let min_seq = inputs.iter().map(|s| s.meta.min_seq).min().unwrap_or(0);
         let max_seq = inputs.iter().map(|s| s.meta.max_seq).max().unwrap_or(0);
         let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
-        let paths: Vec<PathBuf> = inputs.iter().map(|s| s.path.clone()).collect();
+        let paths: Vec<(PathBuf, u32)> = inputs
+            .iter()
+            .map(|s| (s.path.clone(), s.meta.file_crc32c))
+            .collect();
         let mut meta = tokio::task::spawn_blocking(move || -> Result<SegmentMeta> {
             let mut batches = Vec::new();
-            for p in &paths {
-                batches.extend(segment::read_parquet(p)?);
+            // Inputs are checked against their manifest checksums: merging
+            // a corrupt input would hide the corruption behind the output's
+            // new, valid checksum.
+            for (p, crc) in &paths {
+                batches.extend(segment::read_parquet_verified(p, *crc)?);
             }
             let all = segment::concat(signal, &batches)?;
             crate::failpoint!("compaction-before-write");
