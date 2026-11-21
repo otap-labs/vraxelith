@@ -196,6 +196,11 @@ fn watermark_oracle(b: &[u8]) -> Expect {
         if &s[0..8] != b"VRXSYNC1" || crc32c::crc32c(&s[0..40]) != crc {
             return Expect::Corrupt;
         }
+        // The writer can never reach counter u64::MAX (one increment per
+        // commit), so such a slot counts as damaged.
+        if u(s, 8) == u64::MAX {
+            return Expect::Corrupt;
+        }
         valid.push((u(s, 8), (u(s, 16), u(s, 24), u(s, 32))));
     }
     let Some(max) = valid.iter().map(|v| v.0).max() else {
