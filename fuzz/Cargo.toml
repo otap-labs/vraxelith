@@ -1,0 +1,98 @@
+[package]
+name = "vraxelith-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "cargo-fuzz targets for Vraxelith's decoders (PLAN step 3, docs/fuzzing.md)"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vraxelith-wal = { path = "../crates/vraxelith-wal" }
+vraxelith-storage = { path = "../crates/vraxelith-storage" }
+vraxelith-model = { path = "../crates/vraxelith-model" }
+bytes = "1"
+crc32c = "0.6"
+prost = "0.14"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "trace", "metrics"] }
+serde_json = "1"
+
+# Not part of the main workspace: built only by cargo-fuzz on nightly.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wal_segment"
+path = "fuzz_targets/wal_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_watermark"
+path = "fuzz_targets/wal_watermark.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_recovery"
+path = "fuzz_targets/wal_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_payload"
+path = "fuzz_targets/wal_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trace_filter"
+path = "fuzz_targets/trace_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otlp_logs"
+path = "fuzz_targets/otlp_logs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otlp_traces"
+path = "fuzz_targets/otlp_traces.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otlp_metrics"
+path = "fuzz_targets/otlp_metrics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_parquet"
+path = "fuzz_targets/segment_parquet.rs"
+test = false
+doc = false
+bench = false

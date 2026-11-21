@@ -10,6 +10,7 @@ publish.workspace = true
 vraxelith-storage = { path = "../vraxelith-storage" }
 vraxelith-query = { path = "../vraxelith-query" }
 vraxelith-model = { path = "../vraxelith-model" }
+vraxelith-wal = { path = "../vraxelith-wal" }
 arrow = { workspace = true, features = ["ipc_compression"] }
 parquet.workspace = true
 datafusion.workspace = true
