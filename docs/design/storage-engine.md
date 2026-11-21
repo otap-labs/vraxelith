@@ -628,8 +628,18 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F17 | `SYNCED` deleted or zeroed in a current (format 2) WAL with data | Watermark missing / never written | Startup refuses with corruption error |
 | F18 | Legacy WAL (all segments format 1), no `SYNCED` | Invalid tail possible | Tail truncated with a warning; `SYNCED` created |
 | F19 | WAL written by converter version 1, data directory upgraded | Old payloads in WAL | `IncompatibleSchema` from the read-only preflight; data directory left byte-identical |
+| F20 | ENOSPC/EIO at WAL write, before any byte or after a short write | Nothing, or a torn record above the watermark | Batch fails with the OS error; WAL poisoned -> engine read-only (1); torn tail truncated |
+| F21 | ENOSPC/EIO part-way through a segment's temporary Parquet file | Partial `*.parquet.tmp`; manifest unchanged | Flush fails with the OS error (not fatal); orphan deleted; records replayed from WAL |
+| F22 | ENOSPC/EIO writing or fsyncing `MANIFEST.tmp`, or at the rename | Previous `MANIFEST`; `MANIFEST.tmp` (partial or complete); new segment files | Flush fails fatally -> read-only (1); previous manifest and `flushed_seq` authoritative; `MANIFEST.tmp` and new segments deleted; records replayed from WAL |
+| F23 | ENOSPC/EIO at the directory fsync after the manifest rename | New `MANIFEST` visible but its directory entry not durable | Flush fails fatally -> read-only (1). Process restart: new manifest; replay skips its records. Power loss (2): either manifest; with the previous one, new segments and `MANIFEST.tmp` are deleted and records replayed from WAL |
 
 (1) Restart recovers from disk.
+
+(2) Filesystem assumption: `rename` replaces the name atomically, so after
+a power loss `MANIFEST` is the complete previous or the complete new file
+(the new file was fsynced before the rename), and `MANIFEST.tmp` may or may
+not exist. The tests construct both "rename lost" states on disk; real
+power-loss validation is a separate release gate (RISKS R-01, PLAN step 27).
 
 Tests per scenario:
 
@@ -654,6 +664,10 @@ Tests per scenario:
 | F17 | `lost_watermark_file_in_a_current_wal_is_an_error` (deleted and all-zero cases), `states_missing_never_written_and_exact` (unit) |
 | F18 | `legacy_wal_without_watermark_falls_back_to_tail_truncation` |
 | F19 | `wal_written_by_an_older_converter_is_refused_not_reinterpreted`, `converter_versions_on_replay` (unit) |
+| F20 | `crash.rs` `enospc_during_wal_write_...`, `eio_during_wal_write_...` |
+| F21 | `crash.rs` `io_errors_during_segment_write_fail_the_flush_before_publication` |
+| F22 | `crash.rs` `io_errors_before_manifest_rename_keep_the_previous_manifest` (failpoints `manifest-partial-write`, `manifest-before-sync`, `manifest-before-rename`) |
+| F23 | `crash.rs` `io_errors_after_manifest_rename_recover_from_either_manifest` (failpoint `manifest-after-rename`; process restart plus two constructed power-loss fixtures) |
 
 ## 8. Concurrency model
 

@@ -179,7 +179,7 @@ Benchmarks are split in two columns:
 
 | Capability | Implemented | Tested | Engine bench | Transport bench | Evidence |
 |---|---|---|---|---|---|
-| Disk-full handling | Partial (generic I/O error path) | Partial: ENOSPC and EIO at WAL write (before any byte and after a short write); ENOSPC and EIO at segment write | - | - | PLAN step 2; `tests/crash.rs` |
+| Disk-full handling | Yes (same path as other I/O errors) | ENOSPC and EIO at WAL write, segment write and manifest publication (both sides of the rename); not: in-process flush retry after a segment-write error | - | - | PLAN step 2; `tests/crash.rs` |
 | Fuzzing | No | - | - | - | PLAN step 3 |
 | OTLP conformance fixtures for histogram, exp. histogram, summary through storage | No | - | - | - | Note 2 of [Ingest](#ingest) |
 | Soak testing | No | - | - | - | PLAN step 26 |
@@ -196,7 +196,10 @@ Grouped by the `PLAN.md` milestone that closes them.
   fail explicitly. Evidence:
   `corrupt_last_acknowledged_record_in_active_segment_is_an_error`,
   `bit_flip_in_acknowledged_records_is_reported`.
-- [ ] **Gate 2:** Disk-full tests pass.
+- [ ] **Gate 2:** Disk-full tests pass. Partial: ENOSPC and EIO at WAL
+  write, segment write and manifest publication pass (`tests/crash.rs`);
+  open: an in-process flush retry after a segment-write error. Real power
+  loss is Gate 9.
 - [ ] **Gate 3:** Fuzzing of all on-disk decoders and OTLP decode for >= 1
   CPU-day, no crashes.
 - [ ] **Gate 4:** Explicit schema version with reader rules; upgrade and

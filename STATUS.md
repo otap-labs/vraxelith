@@ -10,7 +10,7 @@ review):
 | Milestone | State | Notes |
 |---|---|---|
 | 0-2 Research, requirements, vertical slice | Complete | |
-| 3A Storage correctness | In progress | Done: crash safety, recovery, compaction, retention, WAL synced watermark with conservative recovery (R-02, step 1). Partial: schema versions (version contract + reader rule; no migrations, step 4). Partial: disk-full/EIO (ENOSPC and EIO at WAL write, ENOSPC and EIO at segment write tested, step 2). Open: rest of step 2, fuzzing |
+| 3A Storage correctness | In progress | Done: crash safety, recovery, compaction, retention, WAL synced watermark with conservative recovery (R-02, step 1). Partial: schema versions (version contract + reader rule; no migrations, step 4). Partial: disk-full/EIO (ENOSPC and EIO at WAL write, segment write and manifest publication tested; in-process flush retry untested, step 2). Open: fuzzing |
 | 3B OTel correctness | In progress | Done: conformance fixtures, typed values, scope/resource/schema_url, series identity, no-recorded-value, HTTP error bodies (steps 5-9, 11). Open: metrics correctness semantics (step 10) |
 | 4 Resource safety and performance | Started | Time pruning, trace filters, Parquet pushdown, per-component limits; no global budget |
 | 5 Signal usability | Not started | SQL and trace-by-id only |
@@ -28,7 +28,7 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --all-features` | 86 tests pass |
+| `cargo test --workspace --all-features` | 88 tests pass |
 | `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
@@ -118,9 +118,13 @@ In `PLAN.md` order:
      `eio_during_wal_write_...`), each before any byte and after a short
      write;
    - ENOSPC and EIO part-way through a segment's temporary Parquet file
-     (`io_errors_during_segment_write_...`).
+     (`io_errors_during_segment_write_...`);
+   - ENOSPC and EIO at manifest publication, before the rename
+     (`io_errors_before_manifest_rename_...`) and at the directory fsync
+     after it (`io_errors_after_manifest_rename_...`, including two
+     constructed power-loss states).
 
-   Open: ENOSPC/EIO at manifest publication.
+   Open: an in-process flush retry after a segment-write error.
 2. **3A, PLAN step 3:** fuzzing of the WAL reader, manifest loader,
    trace-filter loader and OTLP decode.
 3. **3A, PLAN step 4 (rest):** migrations, migration fixtures and rollback
