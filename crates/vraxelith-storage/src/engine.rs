@@ -242,6 +242,8 @@ pub struct SegmentHandle {
     pub filter_path: Option<PathBuf>,
     obsolete: AtomicBool,
     filter: OnceLock<Option<Arc<TraceFilter>>>,
+    /// Set only after the file matched the manifest (see `verified_file`).
+    verified: OnceLock<Arc<fs::File>>,
 }
 
 impl SegmentHandle {
@@ -252,7 +254,31 @@ impl SegmentHandle {
             meta,
             obsolete: AtomicBool::new(false),
             filter: OnceLock::new(),
+            verified: OnceLock::new(),
         })
+    }
+
+    /// The segment file, opened and checked against the length and CRC32C
+    /// recorded in the manifest. Readers must decode from this `File`, not
+    /// by reopening the path: the check then covers exactly the bytes they
+    /// read, even if the path is later replaced.
+    ///
+    /// Only a successful check is cached, and only for this handle (one
+    /// immutable segment instance); a new handle, such as after a restart,
+    /// checks again. A failed check returns `Error::Corruption` every time.
+    /// The check reads the whole file once per handle.
+    pub fn verified_file(&self) -> Result<Arc<fs::File>> {
+        if let Some(f) = self.verified.get() {
+            return Ok(f.clone());
+        }
+        let file = fs::File::open(&self.path).map_err(|e| Error::io(&self.path, e))?;
+        segment::verify_open_file(
+            &file,
+            &self.path,
+            self.meta.file_bytes,
+            self.meta.file_crc32c,
+        )?;
+        Ok(self.verified.get_or_init(|| Arc::new(file)).clone())
     }
 
     /// Whether this segment may contain `hex_trace_id`. False positives are

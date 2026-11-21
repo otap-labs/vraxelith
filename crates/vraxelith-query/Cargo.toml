@@ -17,6 +17,10 @@ tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
+bytes.workspace = true
+# Same versions DataFusion uses (see Cargo.lock).
+object_store = { version = "0.13", default-features = false }
+chrono = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

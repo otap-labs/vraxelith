@@ -411,6 +411,48 @@ fn decode_parquet<R: parquet::file::reader::ChunkReader + 'static>(
     })
 }
 
+/// Check an already-open segment file against its manifest length and
+/// CRC32C, reading it through `file` with positioned reads (the descriptor's
+/// offset is not used, so the same `File` can serve reads afterwards).
+pub fn verify_open_file(
+    file: &File,
+    path: &Path,
+    expected_len: u64,
+    expected_crc: u32,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut crc = 0u32;
+    let mut len = 0u64;
+    loop {
+        let n = file
+            .read_at(&mut buf, len)
+            .map_err(|e| Error::io(path, e))?;
+        if n == 0 {
+            break;
+        }
+        crc = crc32c::crc32c_append(crc, &buf[..n]);
+        len += n as u64;
+        if len > expected_len {
+            break;
+        }
+    }
+    if len != expected_len {
+        return Err(Error::Corruption(format!(
+            "{} has {}{len} bytes, manifest says {expected_len}",
+            path.display(),
+            if len > expected_len { "more than " } else { "" }
+        )));
+    }
+    if crc != expected_crc {
+        return Err(Error::Corruption(format!(
+            "checksum mismatch in {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Verify a file's CRC32C against the manifest.
 pub fn verify_crc(path: &Path, expected: u32) -> Result<u64> {
     use std::io::Read;

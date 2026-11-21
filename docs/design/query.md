@@ -77,14 +77,33 @@ scan(projection, filters, limit):
       if overlaps_time and may_have_trace:
           segments.append(s)
 
+  for s in segments:                      # before any Parquet byte is read
+      file = s.verified_file()            # length + CRC32C vs the manifest,
+                                          # once per segment instance
+      on mismatch: fail the query (corruption error, no partial result)
+
   plan = Union(
            MemoryScan(snapshot.mem, projection),                     # if any
            ParquetScan(segments, projection, predicate = AND(filters),
                        row-group stats + page index + bloom filters
-                       + row-level filter pushdown, limit))         # if any
+                       + row-level filter pushdown, limit,
+                       reads served from the verified files))       # if any
 
   # DataFusion re-applies all filters above the scan (pushdown = Inexact)
 ```
+
+**Checksum before decode.** The Parquet decoder can panic, spin for seconds
+or request gigabytes on malformed input (`docs/fuzzing.md`, RISKS R-35), so
+corrupt bytes must never reach it. `SegmentHandle::verified_file` opens the
+segment, reads it once through that descriptor while computing CRC32C, and
+caches the open file only if length and checksum match the manifest. The
+cache belongs to that segment instance: a new handle (after a restart, or
+for a compaction output) checks again. DataFusion reads Parquet through an
+object store; the query session registers a store (`verified_store`) that
+serves every read with a positioned read on the verified file, so the
+footer and pages come from the bytes that were checked, even if the path is
+replaced afterwards. The first query touching a segment pays one full read
+of it per process.
 
 ### Pruning pipeline
 
@@ -104,7 +123,9 @@ flowchart TD
   P2 -->|"yes"| P3{"Trace filter may<br/>contain any id?"}
   P3 -->|"no"| D2["Skip segment"]
   P3 -->|"yes"| KEEP
-  KEEP --> PQ["ParquetScan:<br/>row-group stats,<br/>page index, bloom<br/>filters,<br/>row-level filter<br/>pushdown"]
+  KEEP --> V{"Length and CRC32C<br/>match the manifest?"}
+  V -->|"no"| X["Fail the query:<br/>corruption error"]
+  V -->|"yes"| PQ["ParquetScan:<br/>row-group stats,<br/>page index, bloom<br/>filters,<br/>row-level filter<br/>pushdown"]
   MEM --> MS["MemoryScan"]
   PQ --> U["Union"]
   MS --> U

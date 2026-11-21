@@ -10,15 +10,22 @@
 //! 2. **Trace-id pruning**: `trace_id = '<hex>'` / `trace_id IN (...)` probes
 //!    each remaining segment's binary fuse filter; segments that cannot
 //!    contain the id are skipped without I/O.
-//! 3. **Parquet pushdown** on surviving segments: row-group min/max
+//! 3. **Checksum check** of every surviving segment against the manifest's
+//!    CRC32C (`SegmentHandle::verified_file`, once per segment instance),
+//!    before any of its bytes reach the Parquet decoder. A mismatch fails the
+//!    query with a corruption error; it never returns a partial result.
+//!    DataFusion then reads from the verified files through
+//!    `verified_store`, never by reopening the path.
+//! 4. **Parquet pushdown** on surviving segments: row-group min/max
 //!    statistics, page index, bloom filters, and late materialization
 //!    (row-level filter pushdown) via DataFusion's `ParquetSource`.
-//! 4. Committed memtable rows are scanned from memory.
+//! 5. Committed memtable rows are scanned from memory.
 //!
 //! Filters are reported to DataFusion as `Inexact`, so they are always
 //! re-applied above the scan; pruning only ever removes data that cannot match.
 
 mod pruning;
+mod verified_store;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +53,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use tokio::sync::Semaphore;
 use vraxelith_model::Signal;
-use vraxelith_storage::{Engine, StreamKey};
+use vraxelith_storage::{Engine, SegmentHandle, StreamKey};
 
 pub use pruning::{TimeRange, extract_time_range, extract_trace_ids};
 
@@ -131,6 +138,9 @@ impl QueryEngine {
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(FairSpillPool::new(self.cfg.memory_limit_bytes)))
             .build_arc()?;
+        let segments = Arc::new(verified_store::VerifiedSegments::default());
+        let url = ObjectStoreUrl::parse(verified_store::URL)?;
+        runtime.register_object_store(url.as_ref(), segments.clone());
         let config = SessionConfig::new()
             .with_target_partitions(self.cfg.target_partitions)
             .with_batch_size(self.cfg.batch_size)
@@ -140,6 +150,7 @@ impl QueryEngine {
             let table = TelemetryTable {
                 engine: self.engine.clone(),
                 key: StreamKey::new(tenant, signal),
+                segments: segments.clone(),
             };
             ctx.register_table(signal.table_name(), Arc::new(table))?;
         }
@@ -227,6 +238,8 @@ async fn collect_bounded(
 pub struct TelemetryTable {
     engine: Arc<Engine>,
     key: StreamKey,
+    /// The session's store of verified segment files.
+    segments: Arc<verified_store::VerifiedSegments>,
 }
 
 impl std::fmt::Debug for TelemetryTable {
@@ -294,6 +307,28 @@ impl TableProvider for TelemetryTable {
             )?);
         }
         if !segments.is_empty() {
+            // Check every segment before any of its bytes are decoded; this
+            // reads each one once per segment instance (blocking I/O, so off
+            // the async workers).
+            let handles: Vec<Arc<SegmentHandle>> = segments.iter().map(|s| Arc::clone(s)).collect();
+            let verified = tokio::task::spawn_blocking(move || {
+                handles
+                    .into_iter()
+                    .map(|h| h.verified_file().map(|f| (h, f)))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let mut files = Vec::with_capacity(verified.len());
+            for (h, f) in verified {
+                let location = object_store::path::Path::from(h.meta.path.as_str());
+                self.segments.insert(location.clone(), f, h.meta.file_bytes);
+                files.push(PartitionedFile::new(
+                    location.to_string(),
+                    h.meta.file_bytes,
+                ));
+            }
             let mut source = ParquetSource::new(schema.clone())
                 .with_pushdown_filters(true)
                 .with_reorder_filters(true)
@@ -304,18 +339,19 @@ impl TableProvider for TelemetryTable {
                 let predicate = state.create_physical_expr(expr, &df_schema)?;
                 source = source.with_predicate(predicate);
             }
-            let n_groups = state.config().target_partitions().clamp(1, segments.len());
+            let n_groups = state.config().target_partitions().clamp(1, files.len());
             let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
-            for (i, s) in segments.iter().enumerate() {
-                let path = s.path.to_string_lossy().into_owned();
-                groups[i % n_groups].push(PartitionedFile::new(path, s.meta.file_bytes));
+            for (i, f) in files.into_iter().enumerate() {
+                groups[i % n_groups].push(f);
             }
-            let config =
-                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                    .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
-                    .with_projection_indices(projection.cloned())?
-                    .with_limit(limit)
-                    .build();
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse(verified_store::URL)?,
+                Arc::new(source),
+            )
+            .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+            .with_projection_indices(projection.cloned())?
+            .with_limit(limit)
+            .build();
             inputs.push(DataSourceExec::from_data_source(config));
         }
         if inputs.is_empty() {

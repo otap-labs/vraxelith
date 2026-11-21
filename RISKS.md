@@ -21,7 +21,7 @@ Contents:
 | Status | Risks |
 |---|---|
 | Open | R-01, R-05, R-06, R-08, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33 |
-| Mitigated | R-03, R-15, R-30 |
+| Mitigated | R-03, R-15, R-30, R-35 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
 | Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34 |
 
@@ -67,6 +67,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-32](#r-32) | `wal_sync = interval` makes unsynced data visible | Queries can return rows that an OS crash or power loss removes | Accepted (documented) |
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
+| [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
 
 ## Details
 
@@ -521,6 +522,28 @@ Short form. Full description and mitigation for each risk are in
   (`segment::read_parquet_verified`). A mismatch fails the compaction with
   `Error::Corruption` naming the file; nothing is published and the engine
   stays writable. Test: `compaction_refuses_an_input_that_does_not_match_its_checksum`.
-- **Residual:** queries still read segments without a CRC check (a full
-  read per query would be too costly); a corrupt segment can return wrong
-  rows or a decode error to a query until `verify` reports it.
+- **Residual:** none for queries since R-35's mitigation: they check each
+  segment's CRC before decoding it.
+
+### R-35
+
+- **Risk:** the `parquet` crate (59.3.2) can spend seconds of CPU rejecting
+  some malformed files: fuzzing found a 14-byte file that takes 9.5 s and
+  a mutated 10.5 KB segment that takes 12.8 s (docs/fuzzing.md, finding
+  4). The footer's Thrift data declares a huge element count that is
+  iterated without consuming input.
+- **Mitigation (done):** every decoder of segment bytes checks the
+  manifest CRC32C first, so on-disk corruption cannot reach the Parquet
+  decoder. `verify` and compaction read and check the whole file; queries
+  check each segment once per segment instance
+  (`SegmentHandle::verified_file`) before reading even the footer, decode
+  from that same open file, and fail with a corruption error on a mismatch
+  (tests: `crates/vraxelith-query/tests/segment_checks.rs`). Also found by
+  the same fuzz target: a 16 KB file that makes the decoder request an
+  8.4 GB allocation (docs/fuzzing.md, finding 6), now equally unreachable
+  through corruption.
+- **Residual:** a segment whose bytes match its manifest CRC but are
+  malformed (a writer bug, or a deliberately crafted file with a matching
+  manifest entry) still reaches the decoder. A segment modified in place
+  after a query verified it in this process is read unverified (the check
+  is per segment instance, not per read). Report the inputs upstream.
