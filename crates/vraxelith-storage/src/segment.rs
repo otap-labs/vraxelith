@@ -327,6 +327,25 @@ impl TraceFilter {
         if desc_len != BinaryFuse8::DESCRIPTOR_LEN || bytes.len() < 12 + desc_len {
             return Err("bad trace filter descriptor");
         }
+        // Lookups index the fingerprints with positions derived from the
+        // descriptor (seed u64, segment_length, segment_length_mask,
+        // segment_count_length, all u32 LE). The writer always produces a
+        // power-of-two segment length, its mask, a whole number (at least one)
+        // of segments and exactly two extra segments of fingerprints;
+        // anything else could index out of bounds.
+        let d = &bytes[12..12 + desc_len];
+        let u = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().expect("4 bytes"));
+        let (len, mask, count_len) = (u(8), u(12), u(16));
+        let fingerprints = (bytes.len() - 12 - desc_len) as u64;
+        let consistent = len.is_power_of_two()
+            && mask == len - 1
+            && count_len >= len
+            && count_len % len == 0
+            && u64::from(count_len) + 2 * u64::from(len) == fingerprints
+            && fingerprints <= u64::from(u32::MAX);
+        if !consistent {
+            return Err("trace filter descriptor does not match its fingerprints");
+        }
         Ok(Self { bytes, desc_len })
     }
 
@@ -344,14 +363,31 @@ impl TraceFilter {
 }
 
 /// Read a whole segment into memory (used by compaction and integrity checks).
+///
+/// The Parquet decoder can panic on some malformed files instead of
+/// returning an error (found by fuzzing, PLAN step 3); such a panic is
+/// reported as corruption of this file.
 pub fn read_parquet(path: &Path) -> Result<Vec<RecordBatch>> {
     let file = File::open(path).map_err(|e| Error::io(path, e))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
-        .with_batch_size(64 * 1024)
-        .build()?;
-    reader
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
+    let decode = || -> Result<Vec<RecordBatch>> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
+            .with_batch_size(64 * 1024)
+            .build()?;
+        reader
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        Err(Error::Corruption(format!(
+            "{}: Parquet decoder panicked: {msg}",
+            path.display()
+        )))
+    })
 }
 
 /// Verify a file's CRC32C against the manifest.
@@ -407,6 +443,61 @@ mod tests {
             .filter(|i| f.may_contain(&format!("{i:032x}")))
             .count();
         assert!(fp < 100, "false positive count {fp}");
+    }
+
+    /// Fuzzer findings (PLAN step 3, `trace_filter` target): well-framed
+    /// filters whose descriptor addresses fingerprints beyond the array were
+    /// accepted, and the first lookup panicked (index out of bounds). The
+    /// second has a consistent array size but no whole segment.
+    #[test]
+    fn trace_filter_with_a_descriptor_beyond_its_fingerprints_is_rejected() {
+        let found: [&[u8]; 2] = [
+            include_bytes!("../tests/fixtures/fuzz/trace_filter-descriptor-out-of-range.tfilter"),
+            include_bytes!("../tests/fixtures/fuzz/trace_filter-zero-segments.tfilter"),
+        ];
+        for f in found {
+            assert!(TraceFilter::from_bytes(f.to_vec()).is_err());
+        }
+
+        // A real filter with each descriptor field corrupted.
+        let (req, _) = synth::traces_request(3, 50, 2, 1_000, 1_000_000);
+        let b = convert_spans(&req, 0).unwrap().batch;
+        let good = build_trace_filter(&b).unwrap().unwrap();
+        assert!(TraceFilter::from_bytes(good.clone()).is_ok());
+        let field = |at: usize, v: u32| {
+            let mut x = good.clone();
+            x[12 + at..12 + at + 4].copy_from_slice(&v.to_le_bytes());
+            x
+        };
+        for (at, v) in [(8, 3), (8, 1 << 30), (12, 0), (16, u32::MAX), (16, 4)] {
+            assert!(
+                TraceFilter::from_bytes(field(at, v)).is_err(),
+                "offset {at} value {v}"
+            );
+        }
+        // Truncated or extended fingerprint arrays.
+        assert!(TraceFilter::from_bytes(good[..good.len() - 1].to_vec()).is_err());
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(TraceFilter::from_bytes(longer).is_err());
+    }
+
+    /// Fuzzer finding (PLAN step 3, `segment_parquet` target): a corrupt
+    /// segment made the Parquet decoder panic ("Not all children array length
+    /// are the same!" in parquet 59.3.2). Compaction reads segments without a
+    /// CRC check and turned the panic into a fatal engine error; the decoder
+    /// panic must surface as corruption instead.
+    #[test]
+    fn parquet_decoder_panic_is_reported_as_corruption() {
+        let found =
+            include_bytes!("../tests/fixtures/fuzz/segment_parquet-map-child-lengths.parquet");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0000000000000001.parquet");
+        std::fs::write(&path, found).unwrap();
+        match read_parquet(&path) {
+            Err(Error::Corruption(m)) => assert!(m.contains("0000000000000001.parquet"), "{m}"),
+            other => panic!("expected a corruption error, got {other:?}"),
+        }
     }
 
     #[test]
