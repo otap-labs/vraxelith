@@ -85,6 +85,11 @@ fn decode(b: &[u8]) -> Option<(u64, Watermark)> {
     if crc32c::crc32c(&b[0..40]) != crc {
         return None;
     }
+    // The writer increments the counter once per commit, so u64::MAX cannot
+    // be written; continuing from it would overflow. Treat it as damage.
+    if u(8..16) == u64::MAX {
+        return None;
+    }
     Some((
         u(8..16),
         Watermark {
@@ -205,7 +210,10 @@ impl WatermarkFile {
 
     /// Durably record `w` (steps 3 and 4 of the ordering above).
     pub(crate) fn store(&mut self, w: &Watermark) -> std::io::Result<()> {
-        let counter = self.counter + 1;
+        let counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("synced watermark counter exhausted"))?;
         let slot = encode(counter, w);
         self.file.write_all_at(&slot, (counter % 2) * SLOT_STRIDE)?;
         #[cfg(feature = "failpoints")]
@@ -260,6 +268,28 @@ mod tests {
         let mut f = file_with(d.path(), 0);
         f.store(&wm(4)).unwrap();
         assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(wm(4)));
+    }
+
+    /// Fuzzer finding (PLAN step 3, `wal_recovery` target): a slot with a
+    /// valid checksum and counter `u64::MAX` was accepted, and the next
+    /// store overflowed the counter (a panic with overflow checks; without
+    /// them the new slot got counter 0 and the stale slot stayed "newest").
+    /// The writer can never produce that counter, so the slot is damaged.
+    #[test]
+    fn exhausted_slot_counter_is_corruption() {
+        for (at, other) in [(0, SLOT_STRIDE as usize), (SLOT_STRIDE as usize, 0)] {
+            let d = tempfile::tempdir().unwrap();
+            drop(file_with(d.path(), 2));
+            let p = d.path().join(WATERMARK_FILE);
+            let mut b = fs::read(&p).unwrap();
+            b[at..at + SLOT_LEN].copy_from_slice(&encode(u64::MAX, &wm(9)));
+            b[other..other + SLOT_LEN].fill(0);
+            fs::write(&p, &b).unwrap();
+            assert!(
+                matches!(read(d.path()), Err(WalError::Corruption { .. })),
+                "slot at {at}"
+            );
+        }
     }
 
     #[test]
