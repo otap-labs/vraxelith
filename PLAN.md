@@ -53,7 +53,7 @@ A milestone is complete only when:
 ```mermaid
 %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
-    done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness<br/>In progress"]
+    done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness<br/>Done"]
     m3a --> m3b["3B OTel<br/>correctness<br/>In progress"]
     m3b --> m4["4 Resource safety<br/>and performance"]
     m4 --> m5["5 Signal<br/>usability"]
@@ -67,7 +67,7 @@ flowchart LR
 | Milestone | Scope | Steps | Status | Exit evidence |
 |---|---|---|---|---|
 | 0-2 | Research, requirements, vertical slice | - | Done | Done (history below) |
-| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | In progress: 1, 2, 4 done; 3 in progress | Fault tests preserve acknowledged records or report corruption |
+| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | Done | Fault tests preserve acknowledged records or report corruption |
 | 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | In progress: 5-9, 11 done; 10 open | Version-pinned conformance fixtures survive storage and recovery |
 | 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Started (see [Built so far](#built-so-far)) | Sustained mixed workload meets a selected profile |
 | 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | Not started | End-to-end queries return documented expected results |
@@ -157,11 +157,25 @@ format-version contract before 3B changes the stored schema.
      step 27).
    - Expected: engine read-only / flush retried, no loss; publication order
      (files before manifest) holds.
-3. **Fuzzing** (`cargo fuzz`) of:
+3. **Fuzzing** (`cargo fuzz`). **Done** (record:
+   [`docs/fuzzing.md`](docs/fuzzing.md)) for:
    - WAL reader
    - manifest loader
    - trace-filter loader
    - OTLP decode
+   - Done: `scripts/fuzz.sh` with 10 targets, seeded by the real writers.
+     These cover the WAL segment, watermark, recovery and payload, the
+     manifest, the trace filter, OTLP logs/traces/metrics, and Parquet
+     segments.
+   - Done: findings fixed with regression tests. These are two
+     trace-filter out-of-bounds panics, a Parquet decoder panic (now
+     reported as corruption) and a watermark counter overflow. Triage also
+     found compaction decoding unchecked inputs (R-34, fixed).
+   - Done: qualifying campaign on `b655ab7`: 89,460 CPU s
+     (1.035 CPU-days) over the 9 non-Parquet targets, with no crashes.
+   - Parquet: the upstream decoder can spin or request gigabytes on
+     malformed files. Every segment read now checks the manifest CRC
+     before decoding instead (R-35); `segment_parquet` stays exploratory.
 4. **Explicit schema and format versions** (R-30). **Done** (migrations
    deferred by decision).
    - Done: `SCHEMA_VERSION = 2` recorded in the manifest, per segment and in

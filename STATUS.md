@@ -10,7 +10,7 @@ review):
 | Milestone | State | Notes |
 |---|---|---|
 | 0-2 Research, requirements, vertical slice | Complete | |
-| 3A Storage correctness | In progress | Done: crash safety, recovery, compaction, retention, WAL synced watermark with conservative recovery (R-02, step 1). Done: schema versions (version contract, reader rule, compatibility fixtures in both directions; migrations deferred by decision, step 4). Done: disk-full/EIO (ENOSPC and EIO at WAL write, segment write with restart and same-process retry, and manifest publication, step 2). In progress: fuzzing (harness, 2 decoder fixes; long campaign for Gate 3, step 3) |
+| 3A Storage correctness | Complete | Done: crash safety, recovery, compaction, retention, WAL synced watermark with conservative recovery (R-02, step 1). Done: schema versions (version contract, reader rule, compatibility fixtures in both directions; migrations deferred by decision, step 4). Done: disk-full/EIO (ENOSPC and EIO at WAL write, segment write with restart and same-process retry, and manifest publication, step 2). Done: fuzzing (10 targets, 4 decoder findings fixed, Parquet reads CRC-gated; 1.035 CPU-days without crashes, Gate 3, step 3). Real power-loss validation is Gate 9 (milestone 6, step 27) |
 | 3B OTel correctness | In progress | Done: conformance fixtures, typed values, scope/resource/schema_url, series identity, no-recorded-value, HTTP error bodies (steps 5-9, 11). Open: metrics correctness semantics (step 10) |
 | 4 Resource safety and performance | Started | Time pruning, trace filters, Parquet pushdown, per-component limits; no global budget |
 | 5 Signal usability | Not started | SQL and trace-by-id only |
@@ -112,20 +112,16 @@ both are fixed.
 
 In `PLAN.md` order:
 
-1. **3A, PLAN step 3:** fuzzing. Done: harness for the WAL reader,
-   watermark and recovery, WAL payload, manifest, trace filter, OTLP decode
-   and Parquet segments; two decoder defects fixed. Open: the one-CPU-day
-   campaign and its record (Gate 3).
-2. **3B, PLAN step 10:** metrics correctness semantics (R-08): counter
+1. **3B, PLAN step 10:** metrics correctness semantics (R-08): counter
    resets, gaps, overlapping writers, duplicate timestamps, out-of-order
    points, staleness, histogram aggregation, mixed temporalities.
-3. **4, PLAN step 12 first:** attribute and reduce the post-3B ingest
+2. **4, PLAN step 12 first:** attribute and reduce the post-3B ingest
    regression (R-33: 7-52% lower in-process throughput).
-4. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
+3. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
    then flush parallelization (bottleneck above ~250k records/s;
    BENCHMARKS.md) and trace-by-id scaling at 10^3-10^4 segments (ADR-0004
    revisit).
-5. Make the repository public once ready (licence: Apache-2.0).
+4. Make the repository public once ready (licence: Apache-2.0).
 
 ## How to resume
 
