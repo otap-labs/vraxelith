@@ -260,14 +260,12 @@ fn temp_segment_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
     out
 }
 
-/// PLAN step 2 (ENOSPC at segment write): a disk-full error part-way through
-/// writing a flush's temporary Parquet file fails the flush before
-/// publication. The manifest keeps the same live segments and flush
-/// checkpoint, and a restart without a successful flush or graceful
-/// shutdown recovers every acknowledged row exactly once.
-#[test]
-fn enospc_during_segment_write_fails_the_flush_before_publication() {
-    let scenario = fail::FailScenario::setup();
+/// PLAN step 2 (segment write): an OS error injected with `action` part-way
+/// through writing a flush's temporary Parquet file fails the flush with
+/// that error before publication. The manifest keeps the same live segments
+/// and flush checkpoint, and a restart without a successful flush or
+/// graceful shutdown recovers every acknowledged row exactly once.
+fn segment_write_fault_fails_the_flush_before_publication(action: &str, errno: i32) {
     let d = tempfile::tempdir().unwrap();
     let rt = rt();
     let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
@@ -292,41 +290,54 @@ fn enospc_during_segment_write_fails_the_flush_before_publication() {
         assert!(before.flushed_seq(&key) < a2_seq);
 
         // Let the first write of the temporary Parquet file through, then
-        // fail with ENOSPC (the Parquet writer buffers, so its writes are
-        // few and large).
-        fail::cfg("segment-partial-write", "1*off->return(enospc)").unwrap();
+        // fail (the Parquet writer buffers, so its writes are few and large).
+        fail::cfg("segment-partial-write", &format!("1*off->{action}")).unwrap();
         let r = engine.flush(true).await;
         // The OS's own text, so the check does not depend on the locale.
-        let enospc = std::io::Error::from_raw_os_error(28).to_string();
+        let os_error = std::io::Error::from_raw_os_error(errno).to_string();
         match &r {
-            Err(e) => assert!(e.to_string().contains(&enospc), "{e}"),
-            Ok(n) => panic!("flush must fail with the disk-full error, wrote {n} segments"),
+            Err(e) => assert!(e.to_string().contains(&os_error), "{action}: {e}"),
+            Ok(n) => panic!("{action}: flush must fail with {os_error:?}, wrote {n} segments"),
         }
         before
     });
     // Nothing was published: same live segments, same flush checkpoint.
     let after = Manifest::load(d.path()).unwrap().unwrap();
-    assert_eq!(after, before);
+    assert_eq!(after, before, "{action}");
     assert_eq!(after.flushed_seq(&key), before.flushed_seq(&key));
     // The failed write left a partial temporary file behind.
     let temps = temp_segment_files(d.path());
-    assert!(temps.iter().any(|(_, len)| *len > 0), "{temps:?}");
+    assert!(temps.iter().any(|(_, len)| *len > 0), "{action}: {temps:?}");
 
     // Stop without a successful flush or a graceful shutdown, clear the
     // fault, and check that nothing was published in between.
     drop(engine);
     fail::remove("segment-partial-write");
-    assert_eq!(Manifest::load(d.path()).unwrap().unwrap(), before);
+    assert_eq!(
+        Manifest::load(d.path()).unwrap().unwrap(),
+        before,
+        "{action}"
+    );
 
     let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
     // A1 from its segment and A2 from WAL replay, each row exactly once.
     model.check(&engine);
-    assert!(info.orphan_files_removed > 0);
-    assert!(temp_segment_files(d.path()).is_empty());
+    assert!(info.orphan_files_removed > 0, "{action}");
+    assert!(temp_segment_files(d.path()).is_empty(), "{action}");
     rt.block_on(async {
-        assert!(engine.flush(true).await.unwrap() > 0);
-        assert!(engine.verify().await.unwrap().errors.is_empty());
+        assert!(engine.flush(true).await.unwrap() > 0, "{action}");
+        assert!(engine.verify().await.unwrap().errors.is_empty(), "{action}");
     });
     model.check(&engine);
+}
+
+/// PLAN step 2 (ENOSPC and EIO at segment write), each in a fresh data
+/// directory.
+#[test]
+fn io_errors_during_segment_write_fail_the_flush_before_publication() {
+    let scenario = fail::FailScenario::setup();
+    for (action, errno) in [("return(enospc)", 28), ("return(eio)", 5)] {
+        segment_write_fault_fails_the_flush_before_publication(action, errno);
+    }
     scenario.teardown();
 }
