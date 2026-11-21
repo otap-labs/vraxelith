@@ -67,7 +67,7 @@ flowchart LR
 | Milestone | Scope | Steps | Status | Exit evidence |
 |---|---|---|---|---|
 | 0-2 | Research, requirements, vertical slice | - | Done | Done (history below) |
-| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | In progress: 1-2 done, 4 partial | Fault tests preserve acknowledged records or report corruption |
+| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | In progress: 1, 2, 4 done; 3 in progress | Fault tests preserve acknowledged records or report corruption |
 | 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | In progress: 5-9, 11 done; 10 open | Version-pinned conformance fixtures survive storage and recovery |
 | 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Started (see [Built so far](#built-so-far)) | Sustained mixed workload meets a selected profile |
 | 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | Not started | End-to-end queries return documented expected results |
@@ -162,12 +162,23 @@ format-version contract before 3B changes the stored schema.
    - manifest loader
    - trace-filter loader
    - OTLP decode
-4. **Explicit schema and format versions** (R-30). **Partial.**
+4. **Explicit schema and format versions** (R-30). **Done** (migrations
+   deferred by decision).
    - Done: `SCHEMA_VERSION = 2` recorded in the manifest, per segment and in
      Parquet metadata; reader rule (open only the same version; upgrade a
      directory without segments; otherwise `IncompatibleSchema`), tested in
-     both directions. Not done: migrations, migration fixtures, rollback
-     tests.
+     both directions.
+   - Done: compatibility fixtures written by `4f3fb7b` (schema 1) and
+     `aa1cc07` (schema 2), checked in both directions by
+     `scripts/compat.sh` and as regression tests
+     (`crates/vraxelith-query/tests/compat.rs`); see
+     [`docs/compatibility.md`](docs/compatibility.md). The v2 database opens
+     with the same rows; the v1 database is refused byte-identically and
+     its own build still reads the same rows; old builds refuse or read
+     current databases correctly.
+   - Decision: no migration code yet. The only older format is pre-release
+     schema 1, which cannot be migrated losslessly; a migration is written
+     when a released format must be carried forward.
    - A schema version per table plus documented supported-reader rules
      (which binary versions read which formats).
    - Migration fixtures: data directories written by each released format

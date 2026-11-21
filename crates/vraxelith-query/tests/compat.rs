@@ -1,0 +1,162 @@
+//! Storage-format compatibility with databases written by older commits
+//! (PLAN step 4, `docs/compatibility.md`). The fixtures under
+//! `tests/fixtures/compat/` and their row dumps were produced by
+//! `scripts/compat.sh`, which also checks rollback with the old build itself.
+//!
+//! * `v2-aa1cc07`: table schema version 2, the current version. The current
+//!   build must read exactly the rows the old build wrote, and keep working
+//!   on that directory.
+//! * `v1-4f3fb7b`: table schema version 1, before milestone 3B. The current
+//!   build must refuse it and leave it byte-identical.
+
+use std::path::{Path, PathBuf};
+
+use vraxelith_query::{QueryConfig, QueryEngine};
+use vraxelith_storage::{Engine, EngineConfig, Error};
+
+const TENANT: &str = "compat";
+
+/// The generator's queries; `queries_are_the_generators` keeps them equal.
+const QUERIES: [(&str, &str); 3] = [
+    (
+        "logs",
+        "SELECT timestamp, service_name, severity_number, severity_text, body, trace_id, span_id FROM logs ORDER BY timestamp, service_name, body, trace_id, span_id",
+    ),
+    (
+        "spans",
+        "SELECT trace_id, span_id, parent_span_id, name, kind, start_time, end_time, duration_ns, status_code, service_name FROM spans ORDER BY trace_id, span_id",
+    ),
+    (
+        "metrics",
+        "SELECT metric_name, metric_type, service_name, timestamp, value_double, value_int, \"count\", \"sum\" FROM metrics ORDER BY metric_name, service_name, timestamp, value_double, value_int, \"count\", \"sum\"",
+    ),
+];
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat")
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), dst).unwrap();
+        }
+    }
+}
+
+/// Every file under `dir` with its contents, in path order.
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                out.push((p.strip_prefix(dir).unwrap().to_path_buf(), bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The rows of every table, formatted exactly as `compat_fixture dump`.
+async fn dump(engine: &std::sync::Arc<Engine>) -> String {
+    let q = QueryEngine::new(engine.clone(), QueryConfig::default());
+    let mut out = String::new();
+    for (table, sql) in QUERIES {
+        let batches = q.sql(TENANT, sql).await.unwrap();
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        out.push_str(&format!("## {table}: {rows} rows\n"));
+        out.push_str(&format!(
+            "{}\n",
+            arrow::util::pretty::pretty_format_batches(&batches).unwrap()
+        ));
+    }
+    out
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn queries_are_the_generators() {
+    let src = include_str!("../../vraxelith-bench/examples/compat_fixture.rs");
+    // Join the generator's continued string literals and unescape quotes.
+    let mut joined = String::new();
+    for l in src.lines() {
+        // A trailing backslash continues the literal and Rust drops the next
+        // line's leading whitespace; trimming every line is equivalent here.
+        let l = l.trim_start();
+        if let Some(head) = l.strip_suffix('\\') {
+            joined.push_str(head);
+            continue;
+        }
+        joined.push_str(l);
+        joined.push('\n');
+    }
+    let joined = joined.replace("\\\"", "\"");
+    for (table, sql) in QUERIES {
+        assert!(
+            joined.contains(sql),
+            "{table} query differs from the generator"
+        );
+    }
+}
+
+#[test]
+fn current_build_reads_a_schema_v2_database_written_by_aa1cc07() {
+    let expected = std::fs::read_to_string(fixtures().join("v2-aa1cc07.rows.txt")).unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("db");
+    copy_dir(&fixtures().join("v2-aa1cc07"), &dir);
+    let rt = rt();
+    rt.block_on(async {
+        let (engine, info) = Engine::open(EngineConfig::new(&dir)).await.unwrap();
+        assert!(info.segments > 0, "fixture has flushed segments");
+        assert!(
+            info.wal_records_replayed > 0,
+            "fixture has WAL-only records"
+        );
+        assert_eq!(dump(&engine).await, expected);
+        assert!(engine.verify().await.unwrap().errors.is_empty());
+        // The current build keeps working on the old directory: flush the
+        // replayed records into new segments, then reopen.
+        assert!(engine.flush(true).await.unwrap() > 0);
+        engine.shutdown().await.unwrap();
+    });
+    rt.block_on(async {
+        let (engine, info) = Engine::open(EngineConfig::new(&dir)).await.unwrap();
+        assert_eq!(info.wal_records_replayed, 0);
+        assert_eq!(dump(&engine).await, expected);
+        assert!(engine.verify().await.unwrap().errors.is_empty());
+    });
+}
+
+#[test]
+fn current_build_refuses_a_schema_v1_database_written_by_4f3fb7b() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("db");
+    copy_dir(&fixtures().join("v1-4f3fb7b"), &dir);
+    let before = tree(&dir);
+    let r = rt().block_on(Engine::open(EngineConfig::new(&dir)));
+    match r {
+        Err(Error::IncompatibleSchema(m)) => assert!(m.contains("schema version 1"), "{m}"),
+        Err(e) => panic!("expected IncompatibleSchema, got {e}"),
+        Ok(_) => panic!("a schema version 1 database must be refused"),
+    }
+    assert!(tree(&dir) == before, "refused open changed the directory");
+}

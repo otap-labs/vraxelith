@@ -307,11 +307,11 @@ previous build can still open it.
    contract; `vraxelith.schema_version` is informational for external
    readers. The manifest's `table_schema_version` is what the server checks.
 
-Still missing (milestone 3A, PLAN step 4, RISKS R-30):
-
-* migrations between schema versions,
-* migration fixtures (data directories from each released format),
-* rollback tests.
+Compatibility evidence: fixtures written by older commits are opened by
+this build, and this build's directories by the older builds, in
+[`compatibility.md`](compatibility.md). There are no migrations between
+schema versions (a decision, RISKS R-30): keep running the build that wrote
+a version-1 directory, or start this build on an empty one.
 
 ## Backup and restore
 

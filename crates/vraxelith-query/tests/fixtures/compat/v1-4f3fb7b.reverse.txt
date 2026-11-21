@@ -1,0 +1,1 @@
+Error: WAL corruption in <copy>/wal/00000000000000000001.wal at offset 0: unsupported WAL format version 2

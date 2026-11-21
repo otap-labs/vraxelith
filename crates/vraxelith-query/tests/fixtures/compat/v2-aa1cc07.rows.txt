@@ -1,0 +1,89 @@
+## logs: 20 rows
++--------------------------------+--------------+-----------------+---------------+--------------------------------------------------------+----------------------------------+------------------+
+| timestamp                      | service_name | severity_number | severity_text | body                                                   | trace_id                         | span_id          |
++--------------------------------+--------------+-----------------+---------------+--------------------------------------------------------+----------------------------------+------------------+
+| 2026-01-01T00:00:08.332116258Z | payment      | 13              | WARN          | handled request /api/cart for user 97639 in 55 ms      |                                  |                  |
+| 2026-01-01T00:00:10.547161620Z | payment      | 9               | INFO          | handled request /api/cart for user 10531 in 442 ms     | a18af20e42c3baf64bfcc27e425a27dd | 9b4dd60d64ba4aec |
+| 2026-01-01T00:00:10.716974568Z | payment      | 13              | WARN          | handled request /api/checkout for user 44808 in 401 ms | ab32862bf5a7e66a4fb36f5cf3e85cb1 | 1a06e4b650d4f962 |
+| 2026-01-01T00:00:13.217063020Z | frontend     | 17              | ERROR         | handled request /api/pay for user 33372 in 46 ms       | 586d11bae3a2f1b8cfd5c1c494670a50 | bf19ab1c9665f539 |
+| 2026-01-01T00:00:14.795781524Z | frontend     | 9               | INFO          | handled request /api/checkout for user 79030 in 266 ms | a2709735f8a352888c834112f757c4eb | 0624e4e2e8ec48ec |
+| 2026-01-01T00:00:15.141040044Z | payment      | 5               | DEBUG         | handled request /api/checkout for user 72192 in 482 ms |                                  |                  |
+| 2026-01-01T00:00:23.142797894Z | frontend     | 9               | INFO          | handled request /api/items for user 73500 in 364 ms    | 4a14346d8ed901accc297a5fe552494a | 6933cd5b84809fda |
+| 2026-01-01T00:00:27.828307654Z | frontend     | 13              | WARN          | handled request /api/cart for user 36101 in 208 ms     | 38a7ad3b998390d2cbbd83342c73e618 | 8bf79d9ae916a813 |
+| 2026-01-01T00:00:43.262786554Z | payment      | 13              | WARN          | handled request /health for user 53736 in 409 ms       |                                  |                  |
+| 2026-01-01T00:00:44.296654871Z | frontend     | 5               | DEBUG         | handled request /api/items for user 12952 in 123 ms    | 9bcf8953756131e93033fbb8c913e4a3 | bc20836f54e6932c |
+| 2026-01-01T00:05:02.209774247Z | shipping     | 17              | ERROR         | handled request /health for user 18723 in 260 ms       | 4d52d9354b721048a14fd78d3bf31613 | acbfcacf079418eb |
+| 2026-01-01T00:05:06.774580747Z | shipping     | 17              | ERROR         | handled request /api/cart for user 11823 in 6 ms       | 544085aef6c5ea8fbb9a0bb6613b4425 | fa8b9ced11f1e974 |
+| 2026-01-01T00:05:11.050150332Z | shipping     | 5               | DEBUG         | handled request /api/items for user 75970 in 344 ms    | 74f7086389f775f18eb2a00f8f6ff160 | 811989b3cb6a3e1d |
+| 2026-01-01T00:05:28.467556730Z | inventory    | 9               | INFO          | handled request /api/items for user 76279 in 249 ms    | 80acc2b4b64fc70c7a8b5569b7c70d89 | f4324c5a70ae1943 |
+| 2026-01-01T00:05:30.117333781Z | shipping     | 5               | DEBUG         | handled request /login for user 45382 in 189 ms        | b6f9d39da6df82aa022f1ba0b6f11b87 | bb5b300392c58771 |
+| 2026-01-01T00:05:31.802674033Z | inventory    | 17              | ERROR         | handled request /health for user 78134 in 14 ms        |                                  |                  |
+| 2026-01-01T00:05:32.133569931Z | inventory    | 5               | DEBUG         | handled request /api/pay for user 18152 in 180 ms      | b754086d75387a729423dcead6d79c0c | 377c0215345f01b8 |
+| 2026-01-01T00:05:36.605027920Z | inventory    | 17              | ERROR         | handled request /health for user 72582 in 335 ms       | 0244dee1b9820a556df9eba6a8dc191a | 855e7319fdc7fd8c |
+| 2026-01-01T00:05:53.135556696Z | shipping     | 9               | INFO          | handled request /api/pay for user 69255 in 387 ms      | b583d1ad1421d5e3ae96bd882d9a299e | ae70363dd0640147 |
+| 2026-01-01T00:05:56.984354332Z | inventory    | 9               | INFO          | handled request /api/items for user 87661 in 93 ms     | 0c4686ea92e49fe158cb0c47fa38ebff | 5b48afaede0cbb16 |
++--------------------------------+--------------+-----------------+---------------+--------------------------------------------------------+----------------------------------+------------------+
+## spans: 24 rows
++----------------------------------+------------------+------------------+--------------------+------+--------------------------------+--------------------------------+-------------+-------------+----------------+
+| trace_id                         | span_id          | parent_span_id   | name               | kind | start_time                     | end_time                       | duration_ns | status_code | service_name   |
++----------------------------------+------------------+------------------+--------------------+------+--------------------------------+--------------------------------+-------------+-------------+----------------+
+| 5c3c6263e52ab0a2536c0bebf8b5d3b3 | 084cd87952d2ec75 | 41e9869425be010f | POST /api/cart     | 2    | 2026-01-01T00:00:54.269927049Z | 2026-01-01T00:00:54.271912945Z | 1985896     | 1           | cart           |
+| 5c3c6263e52ab0a2536c0bebf8b5d3b3 | 41e9869425be010f | 9c3217ce6f513c00 | GET /api/items     | 5    | 2026-01-01T00:00:54.269926049Z | 2026-01-01T00:00:54.274826578Z | 4900529     | 1           | shipping       |
+| 5c3c6263e52ab0a2536c0bebf8b5d3b3 | 9c3217ce6f513c00 |                  | POST /api/items    | 5    | 2026-01-01T00:00:54.269925049Z | 2026-01-01T00:00:54.270077511Z | 152462      | 1           | payment        |
+| 62eaaf875e8a2dc0b689b544e52bec43 | 995a81c82f30fb36 | a187582f78b33643 | POST /api/pay      | 2    | 2026-01-01T00:00:10.446656584Z | 2026-01-01T00:00:10.448345572Z | 1688988     | 1           | shipping       |
+| 62eaaf875e8a2dc0b689b544e52bec43 | a187582f78b33643 |                  | POST /api/checkout | 4    | 2026-01-01T00:00:10.446655584Z | 2026-01-01T00:00:10.450067496Z | 3411912     | 1           | auth           |
+| 62eaaf875e8a2dc0b689b544e52bec43 | a5fc1f29e3cfb614 | 995a81c82f30fb36 | POST /api/pay      | 4    | 2026-01-01T00:00:10.446657584Z | 2026-01-01T00:00:10.450736238Z | 4078654     | 1           | shipping       |
+| 66604270915ed6af5ab58f5797dc36a0 | 0e2aeceabb358b67 |                  | GET /login         | 4    | 2026-01-01T00:05:07.966415691Z | 2026-01-01T00:05:07.969644620Z | 3228929     | 1           | auth           |
+| 66604270915ed6af5ab58f5797dc36a0 | 8f91f0fe2cad2d38 | dfe49ceacb8597ab | GET /health        | 3    | 2026-01-01T00:05:07.966417691Z | 2026-01-01T00:05:07.970495626Z | 4077935     | 1           | payment        |
+| 66604270915ed6af5ab58f5797dc36a0 | dfe49ceacb8597ab | 0e2aeceabb358b67 | GET /health        | 3    | 2026-01-01T00:05:07.966416691Z | 2026-01-01T00:05:07.968870898Z | 2454207     | 1           | checkout       |
+| 709fc2c9cf017f065dfbdb05f026fc3e | 372e29bb63388d26 | f641b67b89802720 | POST /api/cart     | 4    | 2026-01-01T00:05:52.124443714Z | 2026-01-01T00:05:52.126797749Z | 2354035     | 1           | inventory      |
+| 709fc2c9cf017f065dfbdb05f026fc3e | 62c62e13725a1571 |                  | GET /health        | 1    | 2026-01-01T00:05:52.124441714Z | 2026-01-01T00:05:52.126881174Z | 2439460     | 1           | inventory      |
+| 709fc2c9cf017f065dfbdb05f026fc3e | f641b67b89802720 | 62c62e13725a1571 | POST /api/checkout | 3    | 2026-01-01T00:05:52.124442714Z | 2026-01-01T00:05:52.127069239Z | 2626525     | 1           | checkout       |
+| a1fa8ce09823fb784dfdf5ad36c60444 | 0ca6231cf4cbd4ef | 51cc1c64017f5f16 | POST /api/cart     | 3    | 2026-01-01T00:05:38.758814491Z | 2026-01-01T00:05:38.761329387Z | 2514896     | 1           | checkout       |
+| a1fa8ce09823fb784dfdf5ad36c60444 | 30805b4eba4fff4d |                  | GET /api/pay       | 4    | 2026-01-01T00:05:38.758812491Z | 2026-01-01T00:05:38.761375617Z | 2563126     | 1           | inventory      |
+| a1fa8ce09823fb784dfdf5ad36c60444 | 51cc1c64017f5f16 | 30805b4eba4fff4d | GET /health        | 4    | 2026-01-01T00:05:38.758813491Z | 2026-01-01T00:05:38.762897720Z | 4084229     | 1           | auth           |
+| ba7d61052f49e502f31c592d5e765880 | 3d209b6eaa535c83 |                  | GET /login         | 2    | 2026-01-01T00:00:33.183441777Z | 2026-01-01T00:00:33.186573198Z | 3131421     | 1           | cart           |
+| ba7d61052f49e502f31c592d5e765880 | 8c22c56f4c769ee7 | d0b62c05046002d8 | POST /health       | 3    | 2026-01-01T00:00:33.183443777Z | 2026-01-01T00:00:33.184230130Z | 786353      | 1           | cart           |
+| ba7d61052f49e502f31c592d5e765880 | d0b62c05046002d8 | 3d209b6eaa535c83 | POST /health       | 5    | 2026-01-01T00:00:33.183442777Z | 2026-01-01T00:00:33.186303310Z | 2860533     | 2           | checkout       |
+| cb501f1274161ee5b95e82b395e0168b | 1006986defd337b6 |                  | GET /api/cart      | 1    | 2026-01-01T00:05:20.031595273Z | 2026-01-01T00:05:20.032174979Z | 579706      | 1           | shipping       |
+| cb501f1274161ee5b95e82b395e0168b | 4a631f3d8ab2241d | 1006986defd337b6 | POST /api/cart     | 3    | 2026-01-01T00:05:20.031596273Z | 2026-01-01T00:05:20.031661548Z | 65275       | 1           | recommendation |
+| cb501f1274161ee5b95e82b395e0168b | cba07b97033bf10a | 4a631f3d8ab2241d | GET /api/pay       | 1    | 2026-01-01T00:05:20.031597273Z | 2026-01-01T00:05:20.034165649Z | 2568376     | 1           | checkout       |
+| df416c96552553bd1cbbb5683339067a | 05b1d97b0b3db081 |                  | POST /api/checkout | 4    | 2026-01-01T00:00:11.617209116Z | 2026-01-01T00:00:11.621956542Z | 4747426     | 1           | payment        |
+| df416c96552553bd1cbbb5683339067a | 2f65720bab1286f8 | 3b630b11b9127143 | GET /api/cart      | 2    | 2026-01-01T00:00:11.617211116Z | 2026-01-01T00:00:11.618268527Z | 1057411     | 1           | recommendation |
+| df416c96552553bd1cbbb5683339067a | 3b630b11b9127143 | 05b1d97b0b3db081 | POST /api/pay      | 4    | 2026-01-01T00:00:11.617210116Z | 2026-01-01T00:00:11.617678034Z | 467918      | 1           | cart           |
++----------------------------------+------------------+------------------+--------------------+------+--------------------------------+--------------------------------+-------------+-------------+----------------+
+## metrics: 30 rows
++------------------------+-----------------------+--------------+----------------------+--------------+-----------+-------+------+
+| metric_name            | metric_type           | service_name | timestamp            | value_double | value_int | count | sum  |
++------------------------+-----------------------+--------------+----------------------+--------------+-----------+-------+------+
+| http.server.duration   | histogram             | auth         | 2026-01-01T00:05:00Z |              |           | 15    | 12.5 |
+| http.server.duration   | histogram             | auth         | 2026-01-01T00:05:15Z |              |           | 11    | 12.5 |
+| http.server.duration   | histogram             | auth         | 2026-01-01T00:05:30Z |              |           | 10    | 12.5 |
+| http.server.duration   | histogram             | inventory    | 2026-01-01T00:00:00Z |              |           | 10    | 12.5 |
+| http.server.duration   | histogram             | inventory    | 2026-01-01T00:00:15Z |              |           | 19    | 12.5 |
+| http.server.duration   | histogram             | inventory    | 2026-01-01T00:00:30Z |              |           | 13    | 12.5 |
+| http.server.requests   | sum                   | auth         | 2026-01-01T00:05:00Z |              | 10        |       |      |
+| http.server.requests   | sum                   | auth         | 2026-01-01T00:05:15Z |              | 20        |       |      |
+| http.server.requests   | sum                   | auth         | 2026-01-01T00:05:30Z |              | 30        |       |      |
+| http.server.requests   | sum                   | inventory    | 2026-01-01T00:00:00Z |              | 10        |       |      |
+| http.server.requests   | sum                   | inventory    | 2026-01-01T00:00:15Z |              | 20        |       |      |
+| http.server.requests   | sum                   | inventory    | 2026-01-01T00:00:30Z |              | 30        |       |      |
+| legacy.latency         | summary               | auth         | 2026-01-01T00:05:00Z |              |           | 10    | 55.0 |
+| legacy.latency         | summary               | auth         | 2026-01-01T00:05:15Z |              |           | 10    | 55.0 |
+| legacy.latency         | summary               | auth         | 2026-01-01T00:05:30Z |              |           | 10    | 55.0 |
+| legacy.latency         | summary               | inventory    | 2026-01-01T00:00:00Z |              |           | 10    | 55.0 |
+| legacy.latency         | summary               | inventory    | 2026-01-01T00:00:15Z |              |           | 10    | 55.0 |
+| legacy.latency         | summary               | inventory    | 2026-01-01T00:00:30Z |              |           | 10    | 55.0 |
+| rpc.latency            | exponential_histogram | auth         | 2026-01-01T00:05:00Z |              |           | 6     | 3.0  |
+| rpc.latency            | exponential_histogram | auth         | 2026-01-01T00:05:15Z |              |           | 6     | 3.0  |
+| rpc.latency            | exponential_histogram | auth         | 2026-01-01T00:05:30Z |              |           | 6     | 3.0  |
+| rpc.latency            | exponential_histogram | inventory    | 2026-01-01T00:00:00Z |              |           | 6     | 3.0  |
+| rpc.latency            | exponential_histogram | inventory    | 2026-01-01T00:00:15Z |              |           | 6     | 3.0  |
+| rpc.latency            | exponential_histogram | inventory    | 2026-01-01T00:00:30Z |              |           | 6     | 3.0  |
+| system.cpu.utilization | gauge                 | auth         | 2026-01-01T00:05:00Z | 36.97        |           |       |      |
+| system.cpu.utilization | gauge                 | auth         | 2026-01-01T00:05:15Z | 35.76        |           |       |      |
+| system.cpu.utilization | gauge                 | auth         | 2026-01-01T00:05:30Z | 64.9         |           |       |      |
+| system.cpu.utilization | gauge                 | inventory    | 2026-01-01T00:00:00Z | 63.04        |           |       |      |
+| system.cpu.utilization | gauge                 | inventory    | 2026-01-01T00:00:15Z | 61.45        |           |       |      |
+| system.cpu.utilization | gauge                 | inventory    | 2026-01-01T00:00:30Z | 26.29        |           |       |      |
++------------------------+-----------------------+--------------+----------------------+--------------+-----------+-------+------+

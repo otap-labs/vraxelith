@@ -1,0 +1,1 @@
+opened: 3 segments, 3 WAL records replayed

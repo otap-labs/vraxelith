@@ -1,0 +1,1 @@
+Error: incompatible data directory: <copy> holds segments with table schema version 1, but this build reads only version 2. No migration exists between these versions yet: use the build that wrote the data, or start from an empty data directory.

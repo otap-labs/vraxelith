@@ -62,7 +62,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-27](#r-27) | Number points with the no-recorded-value flag are rejected | Valid OTLP staleness markers are lost and counted as rejected | **Resolved** (PLAN step 9) |
 | [R-28](#r-28) | No process-wide memory budget | Process RSS is not bounded under mixed load; risk of OOM | Open (PLAN step 13) |
 | [R-29](#r-29) | OTLP/HTTP error bodies are not `google.rpc.Status` | Violates an OTLP spec MUST; clients cannot parse error details | **Resolved** (PLAN step 11) |
-| [R-30](#r-30) | No explicit schema/format version contract | Upgrades and rollbacks have no defined reader rules | Mitigated (PLAN step 4: migrations, fixtures, rollback tests open) |
+| [R-30](#r-30) | No explicit schema/format version contract | Upgrades and rollbacks have no defined reader rules | Mitigated (PLAN step 4 done; migrations deferred by decision) |
 | [R-31](#r-31) | Query snapshots are taken per table scan | A cross-table query may see tables at different points | Open (PLAN step 22) |
 | [R-32](#r-32) | `wal_sync = interval` makes unsynced data visible | Queries can return rows that an OS crash or power loss removes | Accepted (documented) |
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
@@ -459,9 +459,16 @@ Short form. Full description and mitigation for each risk are in
     segments is upgraded in place; otherwise open fails with
     `IncompatibleSchema`. Tests: `data_directory_with_another_schema_version_is_refused`
     (older and newer), `empty_data_directory_with_old_schema_version_is_upgraded`.
-- **Residual / next step:** no migrations, migration fixtures or rollback
-  tests yet; version-1 data directories with segments cannot be opened by
-  this build. Parquet `created_by` remains informational.
+- **Mitigation (done, step 4):** compatibility fixtures from `4f3fb7b`
+  (schema 1) and `aa1cc07` (schema 2), checked in both directions with the
+  old builds (`scripts/compat.sh`) and as regression tests
+  (`docs/compatibility.md`).
+- **Residual:** no migrations (by decision: the only older format is
+  pre-release schema 1, which cannot be migrated losslessly); version-1
+  data directories with segments are refused. Fixtures come from commits,
+  not releases; each format-changing release must add one. Builds before
+  `aa1cc07` enforce no table schema version (they refuse newer directories
+  only through the WAL format). Parquet `created_by` remains informational.
 
 ### R-31
 

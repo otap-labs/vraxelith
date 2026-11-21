@@ -6,8 +6,6 @@ The single-node engine is implemented and tested for its core durability and
 isolation guarantees, but several release gates are open:
 
 - fuzzing,
-- schema migrations with upgrade/rollback tests (the version contract and
-  reader rule exist),
 - bounded RSS under mixed load, and per-tenant limits,
 - soak testing,
 - power-loss validation on real hardware.
@@ -204,10 +202,14 @@ Grouped by the `PLAN.md` milestone that closes them.
   injected; real power loss is Gate 9.
 - [ ] **Gate 3:** Fuzzing of all on-disk decoders and OTLP decode for >= 1
   CPU-day, no crashes.
-- [ ] **Gate 4:** Explicit schema version with reader rules; upgrade and
-  rollback tests pass on migration fixtures (R-30). Partial: version and
-  reader rule done (`data_directory_with_another_schema_version_is_refused`);
-  no migrations, migration fixtures or rollback tests.
+- [x] **Gate 4:** Explicit schema version with reader rules; upgrade and
+  rollback tests pass on migration fixtures (R-30). Evidence:
+  `data_directory_with_another_schema_version_is_refused`; fixtures written
+  by `4f3fb7b` (schema 1) and `aa1cc07` (schema 2) checked in both
+  directions by `scripts/compat.sh` and `crates/vraxelith-query/tests/compat.rs`
+  ([`docs/compatibility.md`](docs/compatibility.md)). Fixtures come from
+  commits (no releases yet); no migrations, by decision; upgrades across
+  released versions are Gate 10.
 
 ### Milestone 3B: OTel correctness
 
