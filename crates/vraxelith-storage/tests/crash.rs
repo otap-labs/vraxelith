@@ -341,3 +341,258 @@ fn io_errors_during_segment_write_fail_the_flush_before_publication() {
     }
     scenario.teardown();
 }
+
+/// Which side of the `MANIFEST` rename (the commit point) a publication
+/// fault falls on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RenameSide {
+    Before,
+    After,
+}
+
+/// The data directory the engine reopens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OnDisk {
+    /// Exactly as the failed process left it (process restart, no power loss).
+    AsLeft,
+    /// Constructed fixture, after-rename faults only: a power loss undid the
+    /// rename whose directory sync failed. The previous `MANIFEST` is back and
+    /// the complete new manifest (fsynced before the rename) is
+    /// `MANIFEST.tmp` again.
+    RenameLostTmpKept,
+    /// Constructed fixture: as above, but the `MANIFEST.tmp` directory entry
+    /// was lost too (it was never covered by a directory sync).
+    RenameLostTmpGone,
+}
+
+/// Failpoints across `Manifest::store`, in order.
+const BEFORE_RENAME_FAULTS: [&str; 3] = [
+    // Short write of MANIFEST.tmp.
+    "manifest-partial-write",
+    // fsync of MANIFEST.tmp.
+    "manifest-before-sync",
+    // The rename itself: MANIFEST is not replaced.
+    "manifest-before-rename",
+];
+// Directory fsync after the rename: replacement visible, not yet durable.
+const AFTER_RENAME_FAULT: &str = "manifest-after-rename";
+
+const OS_ERRORS: [(&str, i32); 2] = [("return(enospc)", 28), ("return(eio)", 5)];
+
+/// Every file under the segments directory.
+fn segment_files(dir: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.join("segments")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.insert(p);
+            }
+        }
+    }
+    out
+}
+
+/// Files a manifest references (segments and trace filters).
+fn live_files(
+    dir: &std::path::Path,
+    m: &Manifest,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    m.all_segments()
+        .flat_map(|s| {
+            std::iter::once(dir.join(&s.path))
+                .chain(s.trace_filter_path.as_ref().map(|p| dir.join(p)))
+        })
+        .collect()
+}
+
+/// PLAN step 2 (manifest publication). Batch A1 is in a live segment and
+/// acknowledged batch A2 awaits flush; the flush that would publish A2 hits
+/// an OS error at `fp`. Checks the error, that the engine turns read-only,
+/// which manifest recovery uses and where A2 comes from, that recovery
+/// removes exactly the abandoned files, and that the recovered engine
+/// flushes, verifies and reopens again with every acknowledged row present
+/// exactly once.
+fn manifest_publication_fault(
+    fp: &str,
+    side: RenameSide,
+    on_disk: OnDisk,
+    action: &str,
+    errno: i32,
+) {
+    let case = format!("{fp} {action} {on_disk:?}");
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let manifest_path = dir.join("MANIFEST");
+    let tmp_path = dir.join("MANIFEST.tmp");
+    let rt = rt();
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+    let a2_seq = rt.block_on(async {
+        let a1 = synth::logs_request(1, 2, 50, BASE, 60_000_000_000);
+        model.add(&key, &convert_logs(&a1, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(a1)).await.unwrap();
+        engine.flush(true).await.unwrap();
+        let a2 = synth::logs_request(2, 2, 50, BASE + 1_000, 60_000_000_000);
+        model.add(&key, &convert_logs(&a2, 0).unwrap().batch);
+        engine
+            .ingest("t", OtlpRequest::Logs(a2))
+            .await
+            .unwrap()
+            .seq
+            .unwrap()
+    });
+    let previous_bytes = std::fs::read(&manifest_path).unwrap();
+    let previous = Manifest::load(dir).unwrap().unwrap();
+    assert!(previous.all_segments().count() > 0, "{case}");
+    assert!(previous.flushed_seq(&key) < a2_seq, "{case}");
+    assert_eq!(segment_files(dir), live_files(dir, &previous), "{case}");
+
+    rt.block_on(async {
+        fail::cfg(fp, action).unwrap();
+        let r = engine.flush(true).await;
+        fail::remove(fp);
+        // The OS's own text, so the check does not depend on the locale.
+        let os_error = std::io::Error::from_raw_os_error(errno).to_string();
+        match &r {
+            Err(Error::Fatal(m)) => assert!(m.contains(&os_error), "{case}: {m}"),
+            other => panic!("{case}: flush must fail fatally with {os_error:?}, got {other:?}"),
+        }
+        let again = engine
+            .ingest(
+                "t",
+                OtlpRequest::Logs(synth::logs_request(9, 1, 1, BASE, 1)),
+            )
+            .await;
+        assert!(matches!(again, Err(Error::Fatal(_))), "{case}: {again:?}");
+        // A2 is still served once, from memory.
+        model.check(&engine);
+    });
+
+    // What the failed process left on disk. The new segment files were made
+    // durable before publication started.
+    let left = Manifest::load(dir).unwrap().unwrap();
+    let new_files: std::collections::BTreeSet<_> = segment_files(dir)
+        .difference(&live_files(dir, &previous))
+        .cloned()
+        .collect();
+    assert!(!new_files.is_empty(), "{case}: the flush wrote no segment");
+    match side {
+        RenameSide::Before => {
+            assert_eq!(
+                std::fs::read(&manifest_path).unwrap(),
+                previous_bytes,
+                "{case}: MANIFEST must not change before the rename"
+            );
+            assert!(tmp_path.exists(), "{case}: MANIFEST.tmp left behind");
+        }
+        RenameSide::After => {
+            assert!(left.version > previous.version, "{case}");
+            assert!(left.flushed_seq(&key) >= a2_seq, "{case}");
+            assert!(new_files.is_subset(&live_files(dir, &left)), "{case}");
+            assert!(!tmp_path.exists(), "{case}");
+        }
+    }
+    drop(engine);
+
+    match on_disk {
+        OnDisk::AsLeft => {}
+        OnDisk::RenameLostTmpKept | OnDisk::RenameLostTmpGone => {
+            assert_eq!(
+                side,
+                RenameSide::After,
+                "{case}: fixture is for after-rename faults"
+            );
+            let new_bytes = std::fs::read(&manifest_path).unwrap();
+            if on_disk == OnDisk::RenameLostTmpKept {
+                std::fs::write(&tmp_path, new_bytes).unwrap();
+            }
+            std::fs::write(&manifest_path, &previous_bytes).unwrap();
+        }
+    }
+    // The new manifest is authoritative only if the rename is on disk.
+    let new_wins = side == RenameSide::After && on_disk == OnDisk::AsLeft;
+    let expected = if new_wins { left } else { previous };
+
+    let (engine, info) = rt.block_on(Engine::open(config(dir))).unwrap();
+    assert_eq!(Manifest::load(dir).unwrap().unwrap(), expected, "{case}");
+    assert!(!tmp_path.exists(), "{case}: MANIFEST.tmp not removed");
+    // Every live file exists and only the abandoned files were removed.
+    assert_eq!(segment_files(dir), live_files(dir, &expected), "{case}");
+    if new_wins {
+        assert_eq!(info.orphan_files_removed, 0, "{case}");
+        assert_eq!(
+            info.wal_records_replayed, 0,
+            "{case}: A2 is in the published segment"
+        );
+        assert!(info.wal_records_skipped >= 1, "{case}");
+    } else {
+        assert_eq!(info.orphan_files_removed, new_files.len() as u64, "{case}");
+        assert_eq!(
+            info.wal_records_replayed, 1,
+            "{case}: A2 is replayed from the WAL"
+        );
+    }
+    model.check(&engine);
+
+    rt.block_on(async {
+        let a3 = synth::logs_request(3, 1, 20, BASE + 2_000, 60_000_000_000);
+        model.add(&key, &convert_logs(&a3, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(a3)).await.unwrap();
+        assert!(engine.flush(true).await.unwrap() > 0, "{case}");
+        assert!(engine.verify().await.unwrap().errors.is_empty(), "{case}");
+    });
+    model.check(&engine);
+    drop(engine);
+
+    let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+    model.check(&engine);
+    let m = Manifest::load(dir).unwrap().unwrap();
+    assert_eq!(segment_files(dir), live_files(dir, &m), "{case}");
+    assert!(
+        rt.block_on(engine.verify()).unwrap().errors.is_empty(),
+        "{case}"
+    );
+}
+
+/// Before the rename the previous manifest and flush checkpoint stay
+/// authoritative: A1 comes from its segment, A2 from WAL replay.
+#[test]
+fn io_errors_before_manifest_rename_keep_the_previous_manifest() {
+    let scenario = fail::FailScenario::setup();
+    for (action, errno) in OS_ERRORS {
+        for fp in BEFORE_RENAME_FAULTS {
+            manifest_publication_fault(fp, RenameSide::Before, OnDisk::AsLeft, action, errno);
+        }
+    }
+    scenario.teardown();
+}
+
+/// After the rename the replacement is visible to a reopening process, but
+/// the failed directory sync means a power loss may still undo it. Recovery
+/// must be exact from the state actually left and from both constructed
+/// power-loss states.
+#[test]
+fn io_errors_after_manifest_rename_recover_from_either_manifest() {
+    let scenario = fail::FailScenario::setup();
+    for (action, errno) in OS_ERRORS {
+        for on_disk in [
+            OnDisk::AsLeft,
+            OnDisk::RenameLostTmpKept,
+            OnDisk::RenameLostTmpGone,
+        ] {
+            manifest_publication_fault(
+                AFTER_RENAME_FAULT,
+                RenameSide::After,
+                on_disk,
+                action,
+                errno,
+            );
+        }
+    }
+    scenario.teardown();
+}

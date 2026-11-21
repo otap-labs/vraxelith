@@ -51,7 +51,7 @@ macro_rules! failpoint {
         fail::fail_point!($name, |msg: Option<String>| {
             Err($crate::Error::Io {
                 path: std::path::PathBuf::from($name),
-                source: std::io::Error::other(msg.unwrap_or_else(|| $name.to_string())),
+                source: $crate::injected_io_error($name, msg),
             })
         })
     };

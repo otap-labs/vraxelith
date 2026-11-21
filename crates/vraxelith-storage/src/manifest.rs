@@ -225,6 +225,16 @@ impl Manifest {
                 .write(true)
                 .open(&tmp)
                 .map_err(|e| Error::io(&tmp, e))?;
+            // Fault injection: a short write of the temporary manifest.
+            #[cfg(feature = "failpoints")]
+            fail::fail_point!("manifest-partial-write", |msg: Option<String>| {
+                let half = &text.as_bytes()[..text.len() / 2];
+                f.write_all(half).map_err(|e| Error::io(&tmp, e))?;
+                Err(Error::io(
+                    &tmp,
+                    crate::injected_io_error("injected partial write", msg),
+                ))
+            });
             f.write_all(text.as_bytes())
                 .map_err(|e| Error::io(&tmp, e))?;
             crate::failpoint!("manifest-before-sync");
