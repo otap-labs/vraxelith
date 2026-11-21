@@ -596,3 +596,89 @@ fn io_errors_after_manifest_rename_recover_from_either_manifest() {
     }
     scenario.teardown();
 }
+
+/// PLAN step 2 (segment write, same-process retry): an OS error part-way
+/// through A2's temporary Parquet file fails the flush without making the
+/// engine read-only. Without reopening, the fault clears, A3 is
+/// acknowledged on the same instance, and a retried flush publishes A2 and
+/// A3; a further forced flush has nothing left to publish.
+fn segment_write_fault_then_retry_in_process(action: &str, errno: i32) {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let rt = rt();
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+    rt.block_on(async {
+        let a1 = synth::logs_request(1, 2, 50, BASE, 60_000_000_000);
+        model.add(&key, &convert_logs(&a1, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(a1)).await.unwrap();
+        engine.flush(true).await.unwrap();
+        let a2 = synth::logs_request(2, 2, 50, BASE + 1_000, 60_000_000_000);
+        model.add(&key, &convert_logs(&a2, 0).unwrap().batch);
+        let a2_seq = engine
+            .ingest("t", OtlpRequest::Logs(a2))
+            .await
+            .unwrap()
+            .seq
+            .unwrap();
+        let before = Manifest::load(dir).unwrap().unwrap();
+        assert!(before.flushed_seq(&key) < a2_seq, "{action}");
+
+        fail::cfg("segment-partial-write", &format!("1*off->{action}")).unwrap();
+        let r = engine.flush(true).await;
+        let os_error = std::io::Error::from_raw_os_error(errno).to_string();
+        match &r {
+            Err(e) => assert!(e.to_string().contains(&os_error), "{action}: {e}"),
+            Ok(n) => panic!("{action}: flush must fail with {os_error:?}, wrote {n} segments"),
+        }
+        // Not published: the on-disk checkpoint is unchanged, and A1 (from
+        // its segment) and A2 (from memory) are each readable once.
+        assert_eq!(Manifest::load(dir).unwrap().unwrap(), before, "{action}");
+        model.check(&engine);
+
+        // Clear the fault without reopening; the same instance still
+        // accepts writes and retries the flush.
+        fail::remove("segment-partial-write");
+        let a3 = synth::logs_request(3, 2, 50, BASE + 2_000, 60_000_000_000);
+        model.add(&key, &convert_logs(&a3, 0).unwrap().batch);
+        let a3_seq = engine
+            .ingest("t", OtlpRequest::Logs(a3))
+            .await
+            .unwrap()
+            .seq
+            .unwrap();
+        assert!(engine.flush(true).await.unwrap() > 0, "{action}: retry");
+        let retried = Manifest::load(dir).unwrap().unwrap();
+        assert!(retried.flushed_seq(&key) >= a3_seq, "{action}");
+        assert!(temp_segment_files(dir).is_empty(), "{action}");
+        assert_eq!(segment_files(dir), live_files(dir, &retried), "{action}");
+        model.check(&engine);
+
+        // Nothing is left to publish.
+        assert_eq!(engine.flush(true).await.unwrap(), 0, "{action}");
+        assert_eq!(Manifest::load(dir).unwrap().unwrap(), retried, "{action}");
+        model.check(&engine);
+    });
+    drop(engine);
+
+    let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+    model.check(&engine);
+    let m = Manifest::load(dir).unwrap().unwrap();
+    assert_eq!(segment_files(dir), live_files(dir, &m), "{action}");
+    assert!(
+        rt.block_on(engine.verify()).unwrap().errors.is_empty(),
+        "{action}"
+    );
+}
+
+/// PLAN step 2 (ENOSPC and EIO at segment write, retried in the same
+/// process), each in a fresh data directory.
+#[test]
+fn io_errors_during_segment_write_are_retried_in_process() {
+    let scenario = fail::FailScenario::setup();
+    for (action, errno) in OS_ERRORS {
+        segment_write_fault_then_retry_in_process(action, errno);
+    }
+    scenario.teardown();
+}

@@ -508,7 +508,7 @@ flowchart LR
 | 0 | Done | Research on papers, existing systems, storage engines |
 | 1 | Done | Requirements; Candidate D selected |
 | 2 | Done | End-to-end slice: OTLP -> WAL -> memtable -> Parquet -> SQL |
-| 3A | In progress | Built: manifest commit point, recovery, compaction, retention, WAL synced watermark, table schema version + reader rule. Next: disk-full/EIO, fuzzing, migrations |
+| 3A | In progress | Built: manifest commit point, recovery, compaction, retention, WAL synced watermark, table schema version + reader rule, disk-full/EIO handling tested at every write and publication step. Next: fuzzing, migrations |
 | 3B | In progress | Built: typed attributes, complete resource/scope mapping, `series_id` v2, no-recorded-value points, `google.rpc.Status` HTTP errors (coverage: preservation matrix). Next: metrics correctness semantics |
 | 4 | Started | Built: time pruning, trace-id filters, Parquet pushdown. Next: global memory budget, parallel flush |
 | 5 | Not started | Shared query snapshot, metric functions, cross-signal workflows |

@@ -5,7 +5,6 @@
 The single-node engine is implemented and tested for its core durability and
 isolation guarantees, but several release gates are open:
 
-- disk-full handling,
 - fuzzing,
 - schema migrations with upgrade/rollback tests (the version contract and
   reader rule exist),
@@ -91,6 +90,7 @@ Benchmarks are split in two columns:
 | Older-converter WAL refused on replay | Yes (`IncompatibleSchema`) | Yes | - | - | See note 5 |
 | fsync failure handling (poison, read-only) | Yes | Yes (fault injection) | - | - | `failpoints.rs`, `crash.rs` |
 | Crash during flush / compaction / manifest publication | Yes | Yes (8 injection points) | - | - | `vraxelith-storage/tests/crash.rs` |
+| Disk-full and I/O errors (ENOSPC, EIO) | Yes (same path as other I/O errors) | Yes: WAL write, segment write (restart and same-process retry), manifest publication (both sides of the rename); injected faults (Gate 2) | - | - | PLAN step 2; `vraxelith-storage/tests/crash.rs` |
 | SIGKILL under concurrent load | Yes | Yes (5 kills/run, repeated 4 runs) | - | - | `vraxelith-server/tests/kill9.rs` |
 | Deterministic recovery, no duplicates | Yes | Yes (reference model, 6 restart cycles) | - | - | `engine.rs` `reference_model_across...` |
 | Data-directory exclusivity | Yes | Yes | - | - | `data_directory_is_exclusively_locked` |
@@ -179,7 +179,6 @@ Benchmarks are split in two columns:
 
 | Capability | Implemented | Tested | Engine bench | Transport bench | Evidence |
 |---|---|---|---|---|---|
-| Disk-full handling | Yes (same path as other I/O errors) | ENOSPC and EIO at WAL write, segment write and manifest publication (both sides of the rename); not: in-process flush retry after a segment-write error | - | - | PLAN step 2; `tests/crash.rs` |
 | Fuzzing | No | - | - | - | PLAN step 3 |
 | OTLP conformance fixtures for histogram, exp. histogram, summary through storage | No | - | - | - | Note 2 of [Ingest](#ingest) |
 | Soak testing | No | - | - | - | PLAN step 26 |
@@ -196,10 +195,13 @@ Grouped by the `PLAN.md` milestone that closes them.
   fail explicitly. Evidence:
   `corrupt_last_acknowledged_record_in_active_segment_is_an_error`,
   `bit_flip_in_acknowledged_records_is_reported`.
-- [ ] **Gate 2:** Disk-full tests pass. Partial: ENOSPC and EIO at WAL
-  write, segment write and manifest publication pass (`tests/crash.rs`);
-  open: an in-process flush retry after a segment-write error. Real power
-  loss is Gate 9.
+- [x] **Gate 2:** Disk-full tests pass. Evidence (`tests/crash.rs`):
+  `enospc_during_wal_write_...`, `eio_during_wal_write_...`,
+  `io_errors_during_segment_write_fail_the_flush_before_publication`,
+  `io_errors_during_segment_write_are_retried_in_process`,
+  `io_errors_before_manifest_rename_keep_the_previous_manifest`,
+  `io_errors_after_manifest_rename_recover_from_either_manifest`. Faults are
+  injected; real power loss is Gate 9.
 - [ ] **Gate 3:** Fuzzing of all on-disk decoders and OTLP decode for >= 1
   CPU-day, no crashes.
 - [ ] **Gate 4:** Explicit schema version with reader rules; upgrade and

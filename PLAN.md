@@ -67,7 +67,7 @@ flowchart LR
 | Milestone | Scope | Steps | Status | Exit evidence |
 |---|---|---|---|---|
 | 0-2 | Research, requirements, vertical slice | - | Done | Done (history below) |
-| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | In progress: 1 done; 2, 4 partial | Fault tests preserve acknowledged records or report corruption |
+| 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | In progress: 1-2 done, 4 partial | Fault tests preserve acknowledged records or report corruption |
 | 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | In progress: 5-9, 11 done; 10 open | Version-pinned conformance fixtures survive storage and recovery |
 | 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Started (see [Built so far](#built-so-far)) | Sustained mixed workload meets a selected profile |
 | 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | Not started | End-to-end queries return documented expected results |
@@ -125,7 +125,7 @@ format-version contract before 3B changes the stored schema.
      acknowledged records could sit outside it.
    - Acceptance test: corrupt an acknowledged record in the **active** WAL
      segment; recovery must fail explicitly.
-2. **Disk-full and I/O errors.**
+2. **Disk-full and I/O errors.** Done.
    - Inject ENOSPC and EIO at WAL write, segment write, and manifest
      publication.
    - Done (`crates/vraxelith-storage/tests/crash.rs`); after a restart
@@ -148,9 +148,11 @@ format-version contract before 3B changes the stored schema.
        flush fails fatally, further writes are refused, `MANIFEST.tmp` and
        abandoned segments are removed, every live file exists, and a
        further flush, `verify()` and second reopen succeed.
-   - Open: an in-process flush retry after a segment-write error (the
-     error is not fatal, so the next flush should retry; tests so far
-     recover through a restart).
+     - Same-process retry after ENOSPC and EIO part-way through a segment
+       write: the checkpoint is unchanged and rows stay readable once; with
+       the fault cleared and no reopen, a new acknowledged batch and a
+       retried flush publish everything, a second forced flush has nothing
+       to publish, and a reopen is exact.
    - Real power loss is not simulated here: that is Gate 9 (R-01,
      step 27).
    - Expected: engine read-only / flush retried, no loss; publication order
