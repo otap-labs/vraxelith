@@ -233,11 +233,24 @@ struct Counters {
     gen_lag_max_us: AtomicU64,
     ack_max_us: AtomicU64,
     query_max_us: AtomicU64,
+    /// Microseconds since t0 of the latest acknowledgement (0: none yet).
+    last_ack_us: AtomicU64,
+}
+
+/// Log acknowledgement gaps (no request acknowledged at all) above this.
+const ACK_GAP_LOG_US: u64 = 100_000;
+
+/// A period with no acknowledgement, ending at `end_s` on the timeline.
+#[derive(Serialize, Clone)]
+struct AckGap {
+    end_s: f64,
+    ms: f64,
 }
 
 #[derive(Default)]
 struct Log {
     request_ms: Vec<f64>,
+    ack_gaps: Vec<AckGap>,
     gen_lag_ms: Vec<f64>,
     trace_ms: Vec<f64>,
     window_ms: Vec<f64>,
@@ -315,8 +328,22 @@ struct Report {
     safety_stop: Option<String>,
     first_error: Option<String>,
     fixture: Fixture,
+    /// CLOCK_MONOTONIC seconds at t0, to align with server-side events.
+    t0_monotonic_s: f64,
+    /// Every acknowledgement gap above 100 ms (load and idle).
+    ack_gaps: Vec<AckGap>,
     phases: Vec<Phase>,
     timeline: Vec<Sample>,
+}
+
+fn monotonic_s() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes into the provided timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
@@ -357,6 +384,7 @@ async fn main() -> anyhow::Result<()> {
     let http = reqwest::Client::new();
 
     let t0 = Instant::now();
+    let t0_monotonic_s = monotonic_s();
     let c = Arc::new(Counters::default());
     let log = Arc::new(Mutex::new(Log::default()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -639,7 +667,16 @@ async fn main() -> anyhow::Result<()> {
                             if ok {
                                 c.ack_max_us.fetch_max((ms * 1e3) as u64, Relaxed);
                                 c.acked_records.fetch_add(records, Relaxed);
-                                log.lock().unwrap().request_ms.push(ms);
+                                let now_us = t0.elapsed().as_micros() as u64;
+                                let prev_us = c.last_ack_us.swap(now_us, Relaxed);
+                                let mut l = log.lock().unwrap();
+                                l.request_ms.push(ms);
+                                if prev_us > 0 && now_us > prev_us + ACK_GAP_LOG_US {
+                                    l.ack_gaps.push(AckGap {
+                                        end_s: now_us as f64 / 1e6,
+                                        ms: (now_us - prev_us) as f64 / 1e3,
+                                    });
+                                }
                             } else {
                                 c.failed_requests.fetch_add(1, Relaxed);
                             }
@@ -786,6 +823,8 @@ async fn main() -> anyhow::Result<()> {
         safety_stop: abort_reason.lock().unwrap().clone(),
         first_error: l.first_error.take(),
         fixture,
+        t0_monotonic_s,
+        ack_gaps: std::mem::take(&mut l.ack_gaps),
         phases: vec![load, idle_phase],
         timeline,
         args: args.clone(),
