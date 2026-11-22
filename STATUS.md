@@ -124,7 +124,13 @@ both are fixed.
 
 In `PLAN.md` order:
 
-1. **4, PLAN step 12 first:** reduce the post-3B ingest regression (R-33).
+1. **4, PLAN step 12:** sustained mixed-load baseline done
+   (`bench-results/2026-11-21-sustained/`): 50,000 records/s stable only
+   with `MALLOC_ARENA_MAX=2`; 100,000 failed because a compaction round
+   blocks flushes (R-36); with glibc defaults RSS grows far beyond live
+   heap (R-28). Remaining step 12 methodology: transport runs, cold cache,
+   cardinality churn, realistic data.
+2. **4, PLAN step 12:** reduce the post-3B ingest regression (R-33).
    Attributed (`bench-results/2026-11-21-r33/`): the throughput loss of
    13-31% is the watermark `fdatasync` on the group-commit path. At 32
    writers, disabling it increased throughput by 14-24% relative to the
@@ -132,11 +138,11 @@ In `PLAN.md` order:
    conversion at small batches. Next: a change that keeps the
    acknowledgement guarantee, measured on bare metal too, and a cheaper
    per-request conversion.
-2. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
+3. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
    then flush parallelization (bottleneck above ~250k records/s;
    BENCHMARKS.md) and trace-by-id scaling at 10^3-10^4 segments (ADR-0004
    revisit).
-3. Make the repository public once ready (licence: Apache-2.0).
+4. Make the repository public once ready (licence: Apache-2.0).
 
 ## How to resume
 

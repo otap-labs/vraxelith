@@ -1,0 +1,1 @@
+step 0: offered 25000/s sent 24998/s acked 24995/s retries 0 not_sent 0 req p99 30.8 ms trace p99 64.0 ms window p99 18.9 ms memtable 10->66 MB (+0.42 MB/s late) segments 0->21 stable=true

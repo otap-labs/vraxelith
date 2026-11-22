@@ -1,0 +1,6 @@
+headroom before start: {"cgroup_headroom_gib":null,"free_disk_gb":46,"mem_available_gib":28.640228271484375}
+step 0: offered 25000/s sent 24999/s acked 24997/s retries 0 not_sent 0 req p99 62.2 ms trace p99 78.0 ms window p99 18.2 ms memtable 10->56 MB (+0.68 MB/s late) segments 0->21 stable=true
+SAFETY STOP at 345.2 s: process RSS 16.0 GiB above the 16 GiB ceiling
+step 1: offered 50000/s sent 50004/s acked 50004/s retries 0 not_sent 0 req p99 59.4 ms trace p99 118.6 ms window p99 37.0 ms memtable 86->381 MB (-0.02 MB/s late) segments 18->22 stable=true
+drain: {"end_s":346.357343233,"query_mismatches":[],"start_s":346.357342333,"trace_query_ms_p99":0.0,"window_query_ms_p99":0.0}
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-21-sustained/raw/default.json

@@ -297,6 +297,37 @@ Follow-up (same directory, quiet disk):
   and the request drop) also costs 0.5-2.5 more in `fef7106`; that cause is
   not identified.
 
+## Sustained mixed load (2026-11-21/22)
+
+What ingest rate can the durable engine sustain while it is queried and
+flush and compaction keep up? One engine (`sync=always`, synced
+watermark, default configuration, 1 s maintenance), an open-loop offered
+rate rising in 4-minute steps, logs/spans/metrics at 50/30/20% of records
+(about 500 per request, mostly current-hour timestamps), and fixture-checked
+trace-id and service/time queries throughout. Commands, settings, raw data,
+15 s time series and charts:
+[`bench-results/2026-11-21-sustained/`](bench-results/2026-11-21-sustained/README.md).
+
+| Allocator | 25k records/s | 50k records/s | 100k records/s |
+|---|---|---|---|
+| glibc defaults (production) | Stable; RSS 0.6 -> 11.7 GB | RSS hit the 16 GiB safety ceiling after 100 s | Not reached |
+| `MALLOC_ARENA_MAX=2` (diagnostic), 2 runs | Stable; request p99 51-55 ms | Stable; request p99 75-85 ms, trace p99 234-268 ms, window p99 125-165 ms, RSS 3.6-5.9 GB | Failed: acknowledged 27-36% of offered |
+
+- **Highest stable rate observed: 50,000 records/s**, only with the
+  non-default allocator setting. **First failing rate: 100,000 records/s.**
+  Rates between them were not tested.
+- **RSS is not bounded by live data with glibc defaults:** RSS grew about
+  45 MB/s at 25,000 records/s while live heap stayed mostly at 0.2-1 GB, and
+  stayed at 5 GB after load stopped (live heap 72 MB).
+- **Why 100,000 failed:** a compaction round held the manifest lock for
+  93 s (one merge of 15 MB of input took 68 s and raised live heap from 2 to
+  14 GB). Flush runs in the same maintenance loop, so memtables waited up to
+  100 s, hit the 1 GiB limit, and ingest stopped. Rejected retries kept
+  about 9 cores busy converting requests again.
+- Queries returned correct results throughout; latency targets are not set.
+- Synthetic, highly compressible data (a cycled request pool) on a shared
+  WSL2 host; one run per configuration.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

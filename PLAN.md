@@ -291,7 +291,11 @@ improve throughput. Starts after 3A.
 
 12. **Benchmark methodology upgrades** (R-12).
     - Collector-to-server runs over gRPC/HTTP (transport included).
-    - Concurrent ingestion of all three signals plus queries.
+    - Concurrent ingestion of all three signals plus queries. **Baseline
+      done** (`bench-results/2026-11-21-sustained/`): open-loop offered
+      rate in steps, fixture-checked queries; 50,000 records/s stable (with
+      `MALLOC_ARENA_MAX=2`), 100,000 failed on compaction blocking flush
+      (R-36); RSS unbounded with glibc defaults (R-28).
     - Cold-cache runs.
     - Cardinality churn.
     - Steady-state flush/compaction debt over long runs.

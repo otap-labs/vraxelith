@@ -1,0 +1,10 @@
+2026-11-21T23:00:16-08:00 start run1 load=2.96 8.89 7.49 free=44G
+2026-11-21T23:05:01-08:00 end run1 exit=143 load=3.95 5.46 6.34 free=44G disk_written_mb=1952 data_dir_mb=92
+2026-11-21T23:42:52-08:00 start default conf=default load=9.11 11.06 8.06 mem_available_gib=28.6 free=43G
+2026-11-21T23:48:48-08:00 end default exit=0 load=5.06 6.16 6.68 mem_available_gib=29.0 free=43G disk_written_mb=3153
+2026-11-21T23:50:48-08:00 start arena2 conf=arena2 load=1.77 4.57 6.04 mem_available_gib=29.1 free=43G
+2026-11-22T00:05:37-08:00 end arena2 exit=0 load=10.52 12.25 9.12 mem_available_gib=28.8 free=43G disk_written_mb=6803
+2026-11-22T00:16:00-08:00 start events-arena2 conf=arena2 load=6.49 9.75 9.29 mem_available_gib=29.1 free=43G
+2026-11-22T00:29:51-08:00 end events-arena2 exit=0 load=12.84 12.50 10.16 mem_available_gib=29.1 free=43G disk_written_mb=6366
+2026-11-22T00:31:58-08:00 start default-retention conf=default load=3.32 8.85 9.11
+2026-11-22T00:35:01-08:00 end default-retention exit=0 load=2.47 6.20 8.05

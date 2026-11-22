@@ -1,0 +1,4 @@
+headroom before start: {"cgroup_headroom_gib":null,"free_disk_gb":45,"mem_available_gib":29.007675170898438}
+step 0: offered 25000/s sent 25001/s acked 25001/s retries 0 not_sent 0 req p99 55.2 ms trace p99 34.7 ms window p99 13.5 ms memtable 10->66 MB (+0.19 MB/s late) segments 0->14 stable=true
+drain: {"end_s":181.527816487,"query_mismatches":[],"start_s":121.341943277,"trace_query_ms_p99":40.590737000000004,"window_query_ms_p99":13.725214}
+wrote bench-results/2026-11-21-sustained/raw/default-retention.json

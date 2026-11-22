@@ -20,7 +20,7 @@ Contents:
 
 | Status | Risks |
 |---|---|
-| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33 |
+| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36 |
 | Mitigated | R-03, R-08, R-15, R-30, R-35 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
 | Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34 |
@@ -67,6 +67,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-32](#r-32) | `wal_sync = interval` makes unsynced data visible | Queries can return rows that an OS crash or power loss removes | Accepted (documented) |
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
+| [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
 | [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
 
 ## Details
@@ -422,10 +423,18 @@ Short form. Full description and mitigation for each risk are in
   - Query pools alone default to 16 x 512 MiB = 8 GiB, before memtables,
     decoding, results, trace filters and maintenance.
   - Compaction is bounded by compressed input bytes, not decoded memory.
+- **Measured (2026-11-21, `bench-results/2026-11-21-sustained/`):** under
+  sustained mixed ingest and queries with glibc defaults, process RSS grew
+  about 45 MB/s at 25,000 records/s and stayed at 5 GB after load stopped,
+  while live heap was mostly 0.2-1 GB (72 MB after load). One compaction
+  merge of 15 MB of highly compressible input raised live heap from about
+  2 to 14 GB. With `MALLOC_ARENA_MAX=2`, RSS stayed at 3.6-5.9 GB at 50,000
+  records/s, at about twice the CPU per record.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
-  admission control and tenant allocations underneath (with R-10); measure
-  decoded compaction memory; release gate on bounded RSS under concurrent
-  ingestion, queries, compaction and backup.
+  admission control and tenant allocations underneath (with R-10); bound
+  decoded compaction memory, not just compressed input; choose allocator
+  settings (or allocator) by measured RSS; release gate on bounded RSS under
+  concurrent ingestion, queries, compaction and backup.
 - **Related fix (does not resolve R-28):** converted batches kept the
   Arrow builders' pre-allocated buffers (~1024 slots), so a 10-row OTLP
   request pinned ~100-340 KB in the memtable for ~4-5 KB of data (~40x).
@@ -546,6 +555,24 @@ Short form. Full description and mitigation for each risk are in
   stays writable. Test: `compaction_refuses_an_input_that_does_not_match_its_checksum`.
 - **Residual:** none for queries since R-35's mitigation: they check each
   segment's CRC before decoding it.
+
+### R-36
+
+- **Risk:** the maintenance loop runs flush and then a whole compaction
+  round, and the round holds the manifest lock across all its merges, so
+  no memtable can be flushed until it ends. Each merge decodes,
+  concatenates and sorts its inputs in memory. Admission control checks the
+  memtable limit only after converting a request, so every rejected retry
+  converts it again.
+- **Measured (2026-11-21, `bench-results/2026-11-21-sustained/`):** at
+  100,000 records/s a 93 s compaction round (one 68 s merge) delayed
+  flushes by up to 100 s after their memtables were due; memtables reached
+  the 1 GiB limit and ingest stopped for about a minute, with about 9 cores
+  busy on rejected retries. 50,000 records/s was stable.
+- **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
+  compaction round is in progress (or bound rounds by time and decoded
+  size), parallelize flush, and admit or reject before converting. Measure
+  again with realistic, less compressible data.
 
 ### R-35
 
