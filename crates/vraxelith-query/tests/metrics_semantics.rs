@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{AsArray, RecordBatch};
-use arrow::datatypes::{Float64Type, Int64Type};
+use arrow::datatypes::{Decimal128Type, Float64Type};
 use arrow::util::display::array_value_to_string;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -192,7 +192,7 @@ async fn increase(
     metric: &str,
     from_s: u64,
     to_s: u64,
-) -> (i64, f64) {
+) -> (i128, f64) {
     let batches = q
         .sql(tenant, &doc_query("sum-increase", metric, from_s, to_s))
         .await
@@ -200,7 +200,7 @@ async fn increase(
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
     let b = batches.iter().find(|b| b.num_rows() == 1).unwrap();
     (
-        b.column(0).as_primitive::<Int64Type>().value(0),
+        b.column(0).as_primitive::<Decimal128Type>().value(0),
         b.column(1).as_primitive::<Float64Type>().value(0),
     )
 }
@@ -613,6 +613,16 @@ fn histogram_bounds_change_within_a_run_is_not_compared() {
             rows(&q, "t", "histogram-sum", "latency_ms", 0, 60).await,
             ["10,100|5.0", "20,200|340.0"]
         );
+        // A window holding only the bounds change: nothing can be attributed
+        // to buckets, although 2 observations happened in it.
+        assert_eq!(
+            rows(&q, "t", "histogram-buckets", "latency_ms", 10, 20).await,
+            ["20,200|1|0", "20,200|2|0", "20,200|3|0"]
+        );
+        assert_eq!(
+            rows(&q, "t", "histogram-sum", "latency_ms", 10, 20).await,
+            ["20,200|0.0"]
+        );
     });
 }
 
@@ -638,6 +648,18 @@ fn integer_counters_keep_full_precision() {
             .unwrap();
         assert_eq!(overlap_kinds(&q, "c", M).await, ["conflicting values"]);
 
+        // The total of valid integer points can exceed 64 bits: two delta
+        // points of 2^62 add up to 2^63.
+        let big = [(Some(0), 10, Some(1 << 62)), (Some(10), 20, Some(1 << 62))];
+        engine
+            .ingest("b", sum_request("worker", M, DELTA, &big))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&q, "b", "sum-increase", M, 0, 60).await,
+            ["9223372036854775808|0.0"]
+        );
+
         // A decrease by 1 within a run is a reset (the point counts in full)
         // and is reported; as doubles the two values would be equal.
         let decrease = [(Some(0), 10, Some(BIG + 1)), (Some(0), 20, Some(BIG))];
@@ -645,7 +667,7 @@ fn integer_counters_keep_full_precision() {
             .ingest("r", sum_request("api", M, CUMULATIVE, &decrease))
             .await
             .unwrap();
-        assert_eq!(increase(&q, "r", M, 10, 60).await, (BIG, 0.0));
+        assert_eq!(increase(&q, "r", M, 10, 60).await, (BIG as i128, 0.0));
         assert_eq!(
             overlap_kinds(&q, "r", M).await,
             ["cumulative value decreases within its run"]

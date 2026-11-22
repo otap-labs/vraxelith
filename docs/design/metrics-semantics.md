@@ -72,8 +72,10 @@ comparison and subtraction. A double cannot represent every integer above
 2^53, so converting first would merge distinct values and lose increases.
 The query therefore returns two columns:
 
-- `increase_int`: the exact increase reported by integer points compared
-  with integer points;
+- `increase_int` (`DECIMAL(38, 0)`): the exact increase reported by
+  integer points compared with integer points. Values are widened before
+  subtraction and summing, so a total beyond 64 bits (for example two
+  delta points of 2^62, 2^63 in total) is still exact;
 - `increase_double`: the increase reported by double points, and by points
   compared across the two kinds (a series that switches between integer
   and double values is compared as doubles).
@@ -114,8 +116,9 @@ WITH points AS (
 SELECT
   COALESCE(SUM(CASE
     WHEN vi IS NULL THEN NULL
-    WHEN mode = 'own' THEN vi
-    WHEN mode = 'diff' AND prev_i IS NOT NULL THEN vi - prev_i
+    WHEN mode = 'own' THEN CAST(vi AS DECIMAL(38, 0))
+    WHEN mode = 'diff' AND prev_i IS NOT NULL
+      THEN CAST(vi AS DECIMAL(38, 0)) - CAST(prev_i AS DECIMAL(38, 0))
   END), 0) AS increase_int,
   COALESCE(SUM(CASE
     WHEN mode = 'own' AND vd IS NOT NULL THEN vd
@@ -126,7 +129,9 @@ FROM steps
 WHERE "timestamp" > to_timestamp_nanos($from)
 ```
 
-Example: a cumulative integer counter at 9007199254740992 (2^53) and then
+Examples: two delta points of 2^62 give an `increase_int` of
+9223372036854775808 (2^63), which a 64-bit sum would wrap to -2^63. A
+cumulative integer counter at 9007199254740992 (2^53) and then
 9007199254740993. Over a window that contains only the second point, the
 increase is exactly **1** (`increase_int`); converted to doubles first,
 both values are 2^53 and the increase would be 0. The two values at the
@@ -471,6 +476,11 @@ series in a window, for example to plot a latency distribution?
   again. Its interval is unknown and contributes nothing (the answer is a
   lower bound); the next point with the same bounds is compared with it.
   See [Bounds change within a run](#bounds-change-within-a-run).
+- The bucket counts the queries return are therefore observations from
+  comparable intervals. A zero means no observations could be attributed
+  to that bucket, not that none occurred: a window that contains only a
+  bounds change returns zero for every bucket, while the actual number of
+  observations may be positive.
 - `min` and `max` describe a point's own interval. Cumulative points do
   not give them for an arbitrary window, so they are not aggregated here.
 
@@ -597,6 +607,10 @@ Expected over `(T, T+60]`:
 |---|---|---|
 | `10,100` | 1, 0, 0 | 5 |
 | `20,200` | 1, 1, 1 | 340 |
+
+Over `(T+10, T+20]`, which contains only the bounds change, the queries
+return 0, 0, 0 and a sum of 0 for `20,200`: the 2 observations in that
+interval cannot be attributed to buckets.
 
 Subtracting the point at 10 from the point at 20 would mix bucket
 layouts and give 2, 2, 1 and a sum of 395 for `20,200`. Counting the
