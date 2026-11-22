@@ -24,3 +24,8 @@ serde_json.workspace = true
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+pprof = { version = "0.15", optional = true }
+
+[features]
+# CPU profiling of the ingest phases (`--profile-hz`).
+profile = ["dep:pprof"]

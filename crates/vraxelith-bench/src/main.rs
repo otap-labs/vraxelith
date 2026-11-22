@@ -59,6 +59,14 @@ struct Args {
     queries: usize,
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Engine statistics sampling interval for the ingest timeline (ms).
+    #[arg(long, default_value_t = 100)]
+    sample_ms: u64,
+    /// CPU profile sampling frequency (Hz) during ingest; 0 disables it.
+    /// Needs the `profile` feature. Writes folded stacks per phase next to
+    /// `--out` (`OUT.SIGNAL.folded`).
+    #[arg(long, default_value_t = 0)]
+    profile_hz: i32,
 }
 
 #[derive(Serialize, Default)]
@@ -66,6 +74,8 @@ struct Report {
     args: Option<Args>,
     environment: Environment,
     ingest: Vec<IngestResult>,
+    /// Engine statistics sampled every `sample_ms` during ingest.
+    timeline: Vec<Sample>,
     recovery: Option<RecoveryResult>,
     storage: Option<StorageResult>,
     queries: Vec<QueryResult>,
@@ -94,6 +104,27 @@ struct IngestResult {
     cpu_seconds_per_million_records: f64,
     request_latency_ms_p50: f64,
     request_latency_ms_p99: f64,
+    /// Retryable rejections (backpressure) retried by the harness.
+    retries: u64,
+    /// Engine counters over the phase (deltas) and memtable bytes at its
+    /// end and at the highest timeline sample within it. Flush work that
+    /// continues after a phase ends counts toward the next phase.
+    flushes: u64,
+    flushed_rows: u64,
+    backpressure_rejections: u64,
+    memtable_bytes_end: u64,
+    memtable_bytes_max: u64,
+}
+
+#[derive(Serialize, Clone)]
+struct Sample {
+    t_ms: u64,
+    phase: String,
+    memtable_bytes: u64,
+    flushes: u64,
+    flushed_rows: u64,
+    ingested_rows: u64,
+    cpu_seconds: f64,
 }
 
 #[derive(Serialize)]
@@ -296,12 +327,23 @@ async fn ingest(
     let otlp_bytes: u64 = reqs.iter().map(encoded_len).sum();
     let n_req = reqs.len() as u64;
     let queue = Arc::new(Mutex::new(reqs));
+    let retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    #[cfg(feature = "profile")]
+    let profiler = (args.profile_hz > 0)
+        .then(|| {
+            pprof::ProfilerGuardBuilder::default()
+                .frequency(args.profile_hz)
+                .build()
+        })
+        .transpose()?;
+    let st0 = engine.stats();
     let cpu0 = cpu_seconds();
     let t0 = Instant::now();
     let mut tasks = Vec::new();
     for _ in 0..args.concurrency {
         let q = queue.clone();
         let e = engine.clone();
+        let retries = retries.clone();
         tasks.push(tokio::spawn(async move {
             let mut lat = Vec::new();
             loop {
@@ -313,6 +355,7 @@ async fn ingest(
                     match e.ingest("bench", r.clone()).await {
                         Ok(_) => break,
                         Err(err) if err.is_retryable() => {
+                            retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             tokio::time::sleep(Duration::from_millis(5)).await
                         }
                         Err(err) => return Err(anyhow::anyhow!(err)),
@@ -329,6 +372,12 @@ async fn ingest(
     }
     let wall = t0.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - cpu0;
+    let st1 = engine.stats();
+    #[cfg(feature = "profile")]
+    if let (Some(p), Some(out)) = (profiler, &args.out) {
+        let path = out.with_extension(format!("{signal}.folded"));
+        write_folded(&p.report().build()?, &path)?;
+    }
     lat.sort_by(|a, b| a.total_cmp(b));
     Ok((
         IngestResult {
@@ -343,9 +392,60 @@ async fn ingest(
             cpu_seconds_per_million_records: cpu / (records as f64 / 1e6),
             request_latency_ms_p50: pct(&lat, 0.50),
             request_latency_ms_p99: pct(&lat, 0.99),
+            retries: retries.load(std::sync::atomic::Ordering::Relaxed),
+            flushes: st1.flushes - st0.flushes,
+            flushed_rows: st1.flushed_rows - st0.flushed_rows,
+            backpressure_rejections: st1.backpressure_rejections - st0.backpressure_rejections,
+            memtable_bytes_end: st1.memtable_bytes,
+            memtable_bytes_max: 0,
         },
         ids,
     ))
+}
+
+/// Write a CPU profile as folded stacks (`thread;root;...;leaf count`).
+#[cfg(feature = "profile")]
+fn write_folded(report: &pprof::Report, path: &Path) -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (frames, count) in &report.data {
+        out.push_str(&frames.thread_name);
+        for frame in frames.frames.iter().rev() {
+            for symbol in frame.iter().rev() {
+                let _ = write!(out, ";{}", symbol.name().replace(';', ":"));
+            }
+        }
+        let _ = writeln!(out, " {count}");
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Sample engine statistics every `every` until `stop` is set.
+fn spawn_sampler(
+    engine: Arc<Engine>,
+    phase: Arc<Mutex<String>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    every: Duration,
+) -> tokio::task::JoinHandle<Vec<Sample>> {
+    tokio::spawn(async move {
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let st = engine.stats();
+            out.push(Sample {
+                t_ms: t0.elapsed().as_millis() as u64,
+                phase: phase.lock().expect("phase lock").clone(),
+                memtable_bytes: st.memtable_bytes,
+                flushes: st.flushes,
+                flushed_rows: st.flushed_rows,
+                ingested_rows: st.ingested_rows,
+                cpu_seconds: cpu_seconds(),
+            });
+            tokio::time::sleep(every).await;
+        }
+        out
+    })
 }
 
 fn rows(b: &[RecordBatch]) -> u64 {
@@ -421,23 +521,52 @@ async fn main() -> anyhow::Result<()> {
     let (engine, _) = Engine::open(engine_config(&args)).await?;
     let maint = tokio::spawn(engine.clone().run_maintenance(Duration::from_millis(200)));
 
+    #[cfg(not(feature = "profile"))]
+    anyhow::ensure!(
+        args.profile_hz == 0,
+        "--profile-hz needs the `profile` feature"
+    );
+    let phase = Arc::new(Mutex::new(String::from("start")));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = spawn_sampler(
+        engine.clone(),
+        phase.clone(),
+        stop.clone(),
+        Duration::from_millis(args.sample_ms.max(1)),
+    );
     let mut trace_ids = Vec::new();
     for signal in [Signal::Traces, Signal::Logs, Signal::Metrics] {
+        *phase.lock().expect("phase lock") = signal.to_string();
         let (r, ids) = ingest(&engine, &args, signal).await?;
         eprintln!(
-            "ingest {}: {} records in {:.2}s = {:.0}/s, {:.1} CPU-s per M records, request p50 {:.1} ms p99 {:.1} ms",
+            "ingest {}: {} records in {:.2}s = {:.0}/s, {:.1} CPU-s per M records, request p50 {:.1} ms p99 {:.1} ms, {} flushes, {} retries, memtable {} MB at end",
             r.signal,
             r.records,
             r.wall_seconds,
             r.records_per_second,
             r.cpu_seconds_per_million_records,
             r.request_latency_ms_p50,
-            r.request_latency_ms_p99
+            r.request_latency_ms_p99,
+            r.flushes,
+            r.retries,
+            r.memtable_bytes_end / 1_000_000
         );
         if signal == Signal::Traces {
             trace_ids = ids;
         }
         report.ingest.push(r);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    report.timeline = sampler.await?;
+    for r in &mut report.ingest {
+        r.memtable_bytes_max = report
+            .timeline
+            .iter()
+            .filter(|s| s.phase == r.signal)
+            .map(|s| s.memtable_bytes)
+            .max()
+            .unwrap_or(0)
+            .max(r.memtable_bytes_end);
     }
     let wal_payload_bytes: u64 = engine.stats().ingest_bytes;
 

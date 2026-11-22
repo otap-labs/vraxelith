@@ -1,0 +1,76 @@
+2026-11-21T20:35:08-08:00 start reduced-base-b500-1 load=7.00 14.44 19.15
+2026-11-21T20:35:14-08:00 end reduced-base-b500-1 exit=0 load=6.84 14.28 19.07 free=33G
+2026-11-21T20:35:14-08:00 start reduced-new-b500-1 load=6.84 14.28 19.07
+2026-11-21T20:35:20-08:00 end reduced-new-b500-1 exit=0 load=6.16 13.90 18.89 free=33G
+2026-11-21T20:35:20-08:00 start reduced-base-b50-1 load=6.16 13.90 18.89
+2026-11-21T20:35:36-08:00 end reduced-base-b50-1 exit=0 load=5.60 13.39 18.65 free=33G
+2026-11-21T20:35:36-08:00 start reduced-new-b50-1 load=5.60 13.39 18.65
+2026-11-21T20:36:02-08:00 end reduced-new-b50-1 exit=0 load=4.71 12.56 18.23 free=33G
+2026-11-21T20:36:02-08:00 start reduced-base-b500-2 load=4.71 12.56 18.23
+2026-11-21T20:36:07-08:00 end reduced-base-b500-2 exit=0 load=4.57 12.40 18.15 free=33G
+2026-11-21T20:36:07-08:00 start reduced-new-b500-2 load=4.57 12.40 18.15
+2026-11-21T20:36:14-08:00 end reduced-new-b500-2 exit=0 load=4.60 12.28 18.08 free=33G
+2026-11-21T20:36:14-08:00 start reduced-base-b50-2 load=4.60 12.28 18.08
+2026-11-21T20:36:30-08:00 end reduced-base-b50-2 exit=0 load=4.01 11.64 17.75 free=33G
+2026-11-21T20:36:30-08:00 start reduced-new-b50-2 load=4.01 11.64 17.75
+2026-11-21T20:36:55-08:00 end reduced-new-b50-2 exit=0 load=4.62 11.20 17.44 free=33G
+2026-11-21T20:36:55-08:00 start reduced-base-b500-3 load=4.62 11.20 17.44
+2026-11-21T20:37:00-08:00 end reduced-base-b500-3 exit=0 load=4.81 11.13 17.38 free=33G
+2026-11-21T20:37:00-08:00 start reduced-new-b500-3 load=4.81 11.13 17.38
+2026-11-21T20:37:07-08:00 end reduced-new-b500-3 exit=0 load=4.59 10.98 17.30 free=33G
+2026-11-21T20:37:07-08:00 start reduced-base-b50-3 load=4.59 10.98 17.30
+2026-11-21T20:37:23-08:00 end reduced-base-b50-3 exit=0 load=4.46 10.63 17.08 free=33G
+2026-11-21T20:37:23-08:00 start reduced-new-b50-3 load=4.46 10.63 17.08
+2026-11-21T20:37:49-08:00 end reduced-new-b50-3 exit=0 load=4.10 10.05 16.72 free=33G
+2026-11-21T20:37:49-08:00 start full-base-b500-1 load=4.10 10.05 16.72
+2026-11-21T20:38:04-08:00 end full-base-b500-1 exit=0 load=4.71 9.90 16.56 free=33G
+2026-11-21T20:38:04-08:00 start full-new-b500-1 load=4.71 9.90 16.56
+2026-11-21T20:38:23-08:00 end full-new-b500-1 exit=0 load=4.80 9.58 16.31 free=33G
+2026-11-21T20:38:23-08:00 start full-base-b50-1 load=4.80 9.58 16.31
+2026-11-21T20:39:27-08:00 end full-base-b50-1 exit=0 load=4.25 8.50 15.48 free=33G
+2026-11-21T20:39:27-08:00 start full-new-b50-1 load=4.25 8.50 15.48
+2026-11-21T20:40:57-08:00 end full-new-b50-1 exit=0 load=3.73 7.19 14.37 free=33G
+2026-11-21T20:40:57-08:00 start full-base-b500-2 load=3.73 7.19 14.37
+2026-11-21T20:41:13-08:00 end full-base-b500-2 exit=0 load=3.78 7.03 14.20 free=33G
+2026-11-21T20:41:13-08:00 start full-new-b500-2 load=3.78 7.03 14.20
+2026-11-21T20:41:33-08:00 end full-new-b500-2 exit=0 load=3.68 6.80 13.97 free=33G
+2026-11-21T20:41:33-08:00 start full-base-b50-2 load=3.68 6.80 13.97
+2026-11-21T20:42:37-08:00 end full-base-b50-2 exit=0 load=3.35 6.09 13.24 free=33G
+2026-11-21T20:42:37-08:00 start full-new-b50-2 load=3.35 6.09 13.24
+2026-11-21T20:44:08-08:00 end full-new-b50-2 exit=0 load=3.66 5.41 12.33 free=33G
+2026-11-21T20:44:08-08:00 start full-base-b500-3 load=3.66 5.41 12.33
+2026-11-21T20:44:24-08:00 end full-base-b500-3 exit=0 load=3.57 5.31 12.19 free=33G
+2026-11-21T20:44:24-08:00 start full-new-b500-3 load=3.57 5.31 12.19
+2026-11-21T20:44:43-08:00 end full-new-b500-3 exit=0 load=3.38 5.16 11.99 free=33G
+2026-11-21T20:44:43-08:00 start full-base-b50-3 load=3.38 5.16 11.99
+2026-11-21T20:45:50-08:00 end full-base-b50-3 exit=0 load=3.54 4.86 11.42 free=33G
+2026-11-21T20:45:50-08:00 start full-new-b50-3 load=3.54 4.86 11.42
+2026-11-21T20:47:23-08:00 end full-new-b50-3 exit=0 load=3.46 4.50 10.65 free=33G
+2026-11-21T20:47:23-08:00 start full-diag-b500-1 load=3.46 4.50 10.65
+2026-11-21T20:47:42-08:00 end full-diag-b500-1 exit=0 load=4.29 4.63 10.56 free=33G
+2026-11-21T20:47:42-08:00 start full-nowm-b500-1 load=4.29 4.63 10.56
+2026-11-21T20:47:59-08:00 end full-nowm-b500-1 exit=0 load=4.06 4.56 10.45 free=33G
+2026-11-21T20:47:59-08:00 start full-diag-b50-1 load=4.06 4.56 10.45
+2026-11-21T20:49:31-08:00 end full-diag-b50-1 exit=0 load=3.60 4.29 9.80 free=33G
+2026-11-21T20:49:31-08:00 start full-nowm-b50-1 load=3.60 4.29 9.80
+2026-11-21T20:50:34-08:00 end full-nowm-b50-1 exit=0 load=3.53 4.15 9.38 free=33G
+2026-11-21T20:50:34-08:00 start full-diag-b500-2 load=3.53 4.15 9.38
+2026-11-21T20:50:53-08:00 end full-diag-b500-2 exit=0 load=3.86 4.20 9.29 free=33G
+2026-11-21T20:50:53-08:00 start full-nowm-b500-2 load=3.86 4.20 9.29
+2026-11-21T20:51:09-08:00 end full-nowm-b500-2 exit=0 load=3.88 4.19 9.20 free=33G
+2026-11-21T20:51:09-08:00 start full-diag-b50-2 load=3.88 4.19 9.20
+2026-11-21T20:52:38-08:00 end full-diag-b50-2 exit=0 load=3.61 3.96 8.65 free=33G
+2026-11-21T20:52:38-08:00 start full-nowm-b50-2 load=3.61 3.96 8.65
+2026-11-21T20:53:40-08:00 end full-nowm-b50-2 exit=0 load=3.33 3.83 8.31 free=33G
+2026-11-21T20:53:41-08:00 start full-diag-b500-3 load=3.33 3.83 8.31
+2026-11-21T20:54:00-08:00 end full-diag-b500-3 exit=0 load=3.30 3.79 8.20 free=33G
+2026-11-21T20:54:00-08:00 start full-nowm-b500-3 load=3.30 3.79 8.20
+2026-11-21T20:54:16-08:00 end full-nowm-b500-3 exit=0 load=4.80 4.07 8.20 free=33G
+2026-11-21T20:54:17-08:00 start full-diag-b50-3 load=4.80 4.07 8.20
+2026-11-21T20:55:47-08:00 end full-diag-b50-3 exit=0 load=5.54 4.32 7.89 free=33G
+2026-11-21T20:55:47-08:00 start full-nowm-b50-3 load=5.54 4.32 7.89
+2026-11-21T20:56:50-08:00 end full-nowm-b50-3 exit=0 load=6.66 4.82 7.83 free=33G
+2026-11-21T20:56:50-08:00 start full-new-profile-b500-1 load=6.66 4.82 7.83
+2026-11-21T20:57:12-08:00 end full-new-profile-b500-1 exit=0 load=6.75 4.98 7.80 free=33G
+2026-11-21T20:57:12-08:00 start full-new-profile-b50-1 load=6.75 4.98 7.80
+2026-11-21T20:58:47-08:00 end full-new-profile-b50-1 exit=0 load=6.09 5.22 7.61 free=46G

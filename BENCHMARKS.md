@@ -240,9 +240,46 @@ Interpretation:
 - **Ingest throughput dropped 7-52% and CPU per record rose up to ~50%.**
   Each ingest phase lasts only 0.3-0.7 s, so these runs cannot separate
   conversion cost, the extra `fdatasync`, and larger flushes overlapping the
-  next phase (metrics runs last). This is a measured regression with an
-  open follow-up: longer runs, a profile of the converter, and a run with
-  the watermark disabled in a test build (PLAN milestone 4).
+  next phase (metrics runs last). Attributed on 2026-11-21 (next section).
+
+## R-33 attribution: watermark sync vs CPU (2026-11-21)
+
+Same machine and harness settings (`sync=always`, 8 tasks, batch 500 and
+50), `4f3fb7b` against `fef7106`, 3 alternating runs each, with longer
+phases (2-44 s, several flushes each). Builds, commands, patches, raw data
+and all tables:
+[`bench-results/2026-11-21-r33/`](bench-results/2026-11-21-r33/README.md).
+
+| Batch | Signal | `4f3fb7b` rec/s | `fef7106` rec/s | Change | Without watermark sync (diagnostic) |
+|---|---|---|---|---|---|
+| 500 | spans | 300,099 | 215,623 | -28% | 299,517 |
+| 500 | logs | 296,990 | 205,760 | -31% | 288,860 |
+| 500 | metrics | 159,722 | 133,078 | -17% | 189,960 |
+| 50 | spans | 31,903 | 22,439 | -30% | 33,923 |
+| 50 | logs | 33,162 | 23,310 | -30% | 35,043 |
+| 50 | metrics | 150,750 | 131,509 | -13% | 184,123 |
+
+Medians of 3 runs; ranges are in the results directory.
+
+- **The slowdown is the watermark `fdatasync`.** Each group commit syncs
+  the WAL segment (mean about 5.8 ms on this WSL2 disk) and then the
+  watermark file (mean 2.7 ms), in series. With 8 writers and about 4
+  records per commit, request latency is mostly this commit wait (p50
+  14.7-16.8 ms, 10.5 ms without the watermark sync). Removing only the
+  watermark sync, in a diagnostic build that weakens durability, restores
+  `4f3fb7b` throughput.
+- **CPU per record is 20-33% higher for spans and logs.** Without the
+  watermark sync the remaining difference is 6-16%; it is not attributed
+  (the old build was not profiled).
+- **Where CPU goes in `fef7106`:** flush 2.2-4.9 CPU s per million records
+  (sort, Parquet write, concat and split), conversion 1.1-1.7 at batch 500
+  and 4.6-8.0 at batch 50 (a fixed cost of 0.2-0.35 ms per request), WAL
+  payload encoding 0.5-0.9.
+- **Flush kept up:** no backpressure in any run. At about 290k records/s
+  (the old build, or the diagnostic build) memtables grow through the 3-4 s
+  batch-500 phases.
+- **Harness artifact:** the harness clones every request before ingest,
+  8-15% of sampled CPU in every build; CPU per record figures include it.
 
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 

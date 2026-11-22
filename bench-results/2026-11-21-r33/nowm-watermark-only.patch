@@ -1,0 +1,14 @@
+diff --git a/crates/vraxelith-wal/src/watermark.rs b/crates/vraxelith-wal/src/watermark.rs
+index 92e5e0d..51a4bde 100644
+--- a/crates/vraxelith-wal/src/watermark.rs
++++ b/crates/vraxelith-wal/src/watermark.rs
+@@ -222,7 +222,8 @@ impl WatermarkFile {
+                 msg.unwrap_or_else(|| "wal-watermark-sync".into()),
+             ))
+         });
+-        self.file.sync_data()?;
++        // DIAGNOSTIC ONLY (R-33): watermark fdatasync disabled. The slot is
++        // still written, but not durably; recovery guarantees do not hold.
+         self.counter = counter;
+         Ok(())
+     }

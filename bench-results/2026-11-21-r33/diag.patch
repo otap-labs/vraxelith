@@ -1,0 +1,682 @@
+diff --git a/crates/vraxelith-bench/src/main.rs b/crates/vraxelith-bench/src/main.rs
+index de98a8b..fcf3068 100644
+--- a/crates/vraxelith-bench/src/main.rs
++++ b/crates/vraxelith-bench/src/main.rs
+@@ -59,6 +59,14 @@ struct Args {
+     queries: usize,
+     #[arg(long)]
+     out: Option<PathBuf>,
++    /// Engine statistics sampling interval for the ingest timeline (ms).
++    #[arg(long, default_value_t = 100)]
++    sample_ms: u64,
++    /// CPU profile sampling frequency (Hz) during ingest; 0 disables it.
++    /// Needs the `profile` feature. Writes folded stacks per phase next to
++    /// `--out` (`OUT.SIGNAL.folded`).
++    #[arg(long, default_value_t = 0)]
++    profile_hz: i32,
+ }
+ 
+ #[derive(Serialize, Default)]
+@@ -66,6 +74,8 @@ struct Report {
+     args: Option<Args>,
+     environment: Environment,
+     ingest: Vec<IngestResult>,
++    /// Engine statistics sampled every `sample_ms` during ingest.
++    timeline: Vec<Sample>,
+     recovery: Option<RecoveryResult>,
+     storage: Option<StorageResult>,
+     queries: Vec<QueryResult>,
+@@ -94,6 +104,53 @@ struct IngestResult {
+     cpu_seconds_per_million_records: f64,
+     request_latency_ms_p50: f64,
+     request_latency_ms_p99: f64,
++    /// Retryable rejections (backpressure) retried by the harness.
++    retries: u64,
++    /// Engine counters over the phase (deltas) and memtable bytes at its
++    /// end and at the highest timeline sample within it. Flush work that
++    /// continues after a phase ends counts toward the next phase.
++    flushes: u64,
++    flushed_rows: u64,
++    backpressure_rejections: u64,
++    memtable_bytes_end: u64,
++    memtable_bytes_max: u64,
++    /// DIAGNOSTIC build only: WAL and engine timers over the phase.
++    wal_diag: serde_json::Value,
++}
++
++fn diag_snaps() -> Vec<vraxelith_wal::diag::Snap> {
++    vraxelith_wal::diag::all().iter().map(|(_, t)| t.snap()).collect()
++}
++
++fn diag_delta(before: &[vraxelith_wal::diag::Snap]) -> serde_json::Value {
++    let mut m = serde_json::Map::new();
++    for ((name, t), b) in vraxelith_wal::diag::all().iter().zip(before) {
++        let d = t.snap().since(b);
++        m.insert(
++            name.to_string(),
++            serde_json::json!({
++                "count": d.count,
++                "sum": d.sum,
++                "mean": d.mean(),
++                "p50": d.quantile(0.50),
++                "p90": d.quantile(0.90),
++                "p99": d.quantile(0.99),
++                "max_running": d.max,
++            }),
++        );
++    }
++    serde_json::Value::Object(m)
++}
++
++#[derive(Serialize, Clone)]
++struct Sample {
++    t_ms: u64,
++    phase: String,
++    memtable_bytes: u64,
++    flushes: u64,
++    flushed_rows: u64,
++    ingested_rows: u64,
++    cpu_seconds: f64,
+ }
+ 
+ #[derive(Serialize)]
+@@ -296,12 +353,24 @@ async fn ingest(
+     let otlp_bytes: u64 = reqs.iter().map(encoded_len).sum();
+     let n_req = reqs.len() as u64;
+     let queue = Arc::new(Mutex::new(reqs));
++    let retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
++    #[cfg(feature = "profile")]
++    let profiler = (args.profile_hz > 0)
++        .then(|| {
++            pprof::ProfilerGuardBuilder::default()
++                .frequency(args.profile_hz)
++                .build()
++        })
++        .transpose()?;
++    let st0 = engine.stats();
++    let diag0 = diag_snaps();
+     let cpu0 = cpu_seconds();
+     let t0 = Instant::now();
+     let mut tasks = Vec::new();
+     for _ in 0..args.concurrency {
+         let q = queue.clone();
+         let e = engine.clone();
++        let retries = retries.clone();
+         tasks.push(tokio::spawn(async move {
+             let mut lat = Vec::new();
+             loop {
+@@ -313,6 +382,7 @@ async fn ingest(
+                     match e.ingest("bench", r.clone()).await {
+                         Ok(_) => break,
+                         Err(err) if err.is_retryable() => {
++                            retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                             tokio::time::sleep(Duration::from_millis(5)).await
+                         }
+                         Err(err) => return Err(anyhow::anyhow!(err)),
+@@ -329,6 +399,12 @@ async fn ingest(
+     }
+     let wall = t0.elapsed().as_secs_f64();
+     let cpu = cpu_seconds() - cpu0;
++    let st1 = engine.stats();
++    #[cfg(feature = "profile")]
++    if let (Some(p), Some(out)) = (profiler, &args.out) {
++        let path = out.with_extension(format!("{signal}.folded"));
++        write_folded(&p.report().build()?, &path)?;
++    }
+     lat.sort_by(|a, b| a.total_cmp(b));
+     Ok((
+         IngestResult {
+@@ -343,11 +419,63 @@ async fn ingest(
+             cpu_seconds_per_million_records: cpu / (records as f64 / 1e6),
+             request_latency_ms_p50: pct(&lat, 0.50),
+             request_latency_ms_p99: pct(&lat, 0.99),
++            retries: retries.load(std::sync::atomic::Ordering::Relaxed),
++            flushes: st1.flushes - st0.flushes,
++            flushed_rows: st1.flushed_rows - st0.flushed_rows,
++            backpressure_rejections: st1.backpressure_rejections - st0.backpressure_rejections,
++            memtable_bytes_end: st1.memtable_bytes,
++            memtable_bytes_max: 0,
++            wal_diag: diag_delta(&diag0),
+         },
+         ids,
+     ))
+ }
+ 
++/// Write a CPU profile as folded stacks (`thread;root;...;leaf count`).
++#[cfg(feature = "profile")]
++fn write_folded(report: &pprof::Report, path: &Path) -> anyhow::Result<()> {
++    use std::fmt::Write as _;
++    let mut out = String::new();
++    for (frames, count) in &report.data {
++        out.push_str(&frames.thread_name);
++        for frame in frames.frames.iter().rev() {
++            for symbol in frame.iter().rev() {
++                let _ = write!(out, ";{}", symbol.name().replace(';', ":"));
++            }
++        }
++        let _ = writeln!(out, " {count}");
++    }
++    std::fs::write(path, out)?;
++    Ok(())
++}
++
++/// Sample engine statistics every `every` until `stop` is set.
++fn spawn_sampler(
++    engine: Arc<Engine>,
++    phase: Arc<Mutex<String>>,
++    stop: Arc<std::sync::atomic::AtomicBool>,
++    every: Duration,
++) -> tokio::task::JoinHandle<Vec<Sample>> {
++    tokio::spawn(async move {
++        let t0 = Instant::now();
++        let mut out = Vec::new();
++        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
++            let st = engine.stats();
++            out.push(Sample {
++                t_ms: t0.elapsed().as_millis() as u64,
++                phase: phase.lock().expect("phase lock").clone(),
++                memtable_bytes: st.memtable_bytes,
++                flushes: st.flushes,
++                flushed_rows: st.flushed_rows,
++                ingested_rows: st.ingested_rows,
++                cpu_seconds: cpu_seconds(),
++            });
++            tokio::time::sleep(every).await;
++        }
++        out
++    })
++}
++
+ fn rows(b: &[RecordBatch]) -> u64 {
+     b.iter().map(|b| b.num_rows() as u64).sum()
+ }
+@@ -421,24 +549,53 @@ async fn main() -> anyhow::Result<()> {
+     let (engine, _) = Engine::open(engine_config(&args)).await?;
+     let maint = tokio::spawn(engine.clone().run_maintenance(Duration::from_millis(200)));
+ 
++    #[cfg(not(feature = "profile"))]
++    anyhow::ensure!(
++        args.profile_hz == 0,
++        "--profile-hz needs the `profile` feature"
++    );
++    let phase = Arc::new(Mutex::new(String::from("start")));
++    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let sampler = spawn_sampler(
++        engine.clone(),
++        phase.clone(),
++        stop.clone(),
++        Duration::from_millis(args.sample_ms.max(1)),
++    );
+     let mut trace_ids = Vec::new();
+     for signal in [Signal::Traces, Signal::Logs, Signal::Metrics] {
++        *phase.lock().expect("phase lock") = signal.to_string();
+         let (r, ids) = ingest(&engine, &args, signal).await?;
+         eprintln!(
+-            "ingest {}: {} records in {:.2}s = {:.0}/s, {:.1} CPU-s per M records, request p50 {:.1} ms p99 {:.1} ms",
++            "ingest {}: {} records in {:.2}s = {:.0}/s, {:.1} CPU-s per M records, request p50 {:.1} ms p99 {:.1} ms, {} flushes, {} retries, memtable {} MB at end",
+             r.signal,
+             r.records,
+             r.wall_seconds,
+             r.records_per_second,
+             r.cpu_seconds_per_million_records,
+             r.request_latency_ms_p50,
+-            r.request_latency_ms_p99
++            r.request_latency_ms_p99,
++            r.flushes,
++            r.retries,
++            r.memtable_bytes_end / 1_000_000
+         );
+         if signal == Signal::Traces {
+             trace_ids = ids;
+         }
+         report.ingest.push(r);
+     }
++    stop.store(true, std::sync::atomic::Ordering::Relaxed);
++    report.timeline = sampler.await?;
++    for r in &mut report.ingest {
++        r.memtable_bytes_max = report
++            .timeline
++            .iter()
++            .filter(|s| s.phase == r.signal)
++            .map(|s| s.memtable_bytes)
++            .max()
++            .unwrap_or(0)
++            .max(r.memtable_bytes_end);
++    }
+     let wal_payload_bytes: u64 = engine.stats().ingest_bytes;
+ 
+     // Crash with unflushed data (drop without shutdown) and measure reopen.
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index c552323..3b6961d 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -602,7 +602,10 @@ impl Engine {
+         self.check_writable()?;
+         let signal = req.signal();
+         let ingest_ns = now_ns();
+-        let conv = req.convert(ingest_ns)?;
++        let cpu = vraxelith_wal::diag::thread_cpu_ns();
++        let conv = req.convert(ingest_ns);
++        vraxelith_wal::diag::CONVERT_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - cpu);
++        let conv = conv?;
+         self.counters
+             .ingest_requests
+             .fetch_add(1, Ordering::Relaxed);
+@@ -628,6 +631,7 @@ impl Engine {
+                 "memtable memory budget exceeded; retry later".into(),
+             ));
+         }
++        let cpu = vraxelith_wal::diag::thread_cpu_ns();
+         let payload = IngestPayload {
+             signal,
+             tenant: tenant.to_string(),
+@@ -635,6 +639,7 @@ impl Engine {
+             request: req.encode(),
+         }
+         .encode();
++        vraxelith_wal::diag::ENCODE_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - cpu);
+         if payload.len() > self.cfg.max_record_bytes {
+             return Err(Error::InvalidArgument(format!(
+                 "encoded request of {} bytes exceeds the {} byte limit",
+@@ -644,7 +649,10 @@ impl Engine {
+         }
+         let payload_len = payload.len() as u64;
+         let pending = {
++            let wait = std::time::Instant::now();
+             let _order = self.ingest_order.lock().await;
++            vraxelith_wal::diag::ORDER_WAIT.record_since(wait);
++            let hold = std::time::Instant::now();
+             self.check_writable()?;
+             let pending = match self.wal.submit(signal.as_u8(), payload).await {
+                 Ok(p) => p,
+@@ -656,12 +664,15 @@ impl Engine {
+             if self.insert_mem(StreamKey::new(tenant, signal), pending.seq(), conv.batch) {
+                 self.flush_needed.notify_one();
+             }
++            vraxelith_wal::diag::ORDER_HOLD.record_since(hold);
+             pending
+         };
++        let wait = std::time::Instant::now();
+         let seq = pending
+             .wait()
+             .await
+             .map_err(|e| self.set_fatal(format!("WAL commit failed: {e}")))?;
++        vraxelith_wal::diag::COMMIT_WAIT.record_since(wait);
+         self.counters
+             .ingested_rows
+             .fetch_add(outcome.accepted, Ordering::Relaxed);
+@@ -773,11 +784,15 @@ impl Engine {
+         let first_id = manifest.next_segment_id;
+         let mt2 = mt.clone();
+         let mut metas = tokio::task::spawn_blocking(move || -> Result<Vec<SegmentMeta>> {
++            let flush_cpu = vraxelith_wal::diag::thread_cpu_ns();
++            let flush_wall = std::time::Instant::now();
+             create_dir_durable(&dir.join(&rel_dir))?;
++            let cpu = vraxelith_wal::diag::thread_cpu_ns();
+             let batches: Vec<RecordBatch> = mt2.entries.iter().map(|(_, b)| b.clone()).collect();
+             let all = segment::concat(signal, &batches)?;
+             let mut out = Vec::new();
+             let parts = segment::split_by_partition(signal, &all, partition_ns)?;
++            vraxelith_wal::diag::FLUSH_CONCAT_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - cpu);
+             for (id, (partition_start, part)) in (first_id..).zip(parts) {
+                 out.push(write_segment(
+                     &dir,
+@@ -792,6 +807,8 @@ impl Engine {
+                     max_seq,
+                 )?);
+             }
++            vraxelith_wal::diag::FLUSH_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - flush_cpu);
++            vraxelith_wal::diag::FLUSH_WALL.record_since(flush_wall);
+             Ok(out)
+         })
+         .await
+@@ -1266,11 +1283,20 @@ fn write_segment(
+     min_seq: u64,
+     max_seq: u64,
+ ) -> Result<SegmentMeta> {
++    let cpu = vraxelith_wal::diag::thread_cpu_ns();
+     let sorted = segment::sort_batch(signal, batch)?;
++    vraxelith_wal::diag::FLUSH_SORT_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - cpu);
+     let (min_time, max_time) = segment::time_bounds(signal, &sorted).unwrap_or((0, 0));
+     let rel = format!("{rel_dir}/{id:016}.parquet");
++    let cpu = vraxelith_wal::diag::thread_cpu_ns();
++    let wall = std::time::Instant::now();
+     let written = segment::write_parquet(signal, &sorted, &dir.join(&rel), opts)?;
+-    let (trace_filter_path, trace_filter_crc32c) = match segment::build_trace_filter(&sorted)? {
++    vraxelith_wal::diag::FLUSH_PARQUET_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - cpu);
++    vraxelith_wal::diag::FLUSH_PARQUET_WALL.record_since(wall);
++    let cpu = vraxelith_wal::diag::thread_cpu_ns();
++    let filter = segment::build_trace_filter(&sorted);
++    vraxelith_wal::diag::FLUSH_FILTER_CPU.record(vraxelith_wal::diag::thread_cpu_ns() - cpu);
++    let (trace_filter_path, trace_filter_crc32c) = match filter? {
+         Some(bytes) => {
+             let frel = format!("{rel_dir}/{id:016}.tfilter");
+             let w = segment::write_trace_filter(&bytes, &dir.join(&frel))?;
+diff --git a/crates/vraxelith-wal/Cargo.toml b/crates/vraxelith-wal/Cargo.toml
+index 5964210..820eef3 100644
+--- a/crates/vraxelith-wal/Cargo.toml
++++ b/crates/vraxelith-wal/Cargo.toml
+@@ -7,6 +7,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++libc = "0.2"
+ bytes.workspace = true
+ crc32c.workspace = true
+ thiserror.workspace = true
+diff --git a/crates/vraxelith-wal/src/diag.rs b/crates/vraxelith-wal/src/diag.rs
+new file mode 100644
+index 0000000..d5007d6
+--- /dev/null
++++ b/crates/vraxelith-wal/src/diag.rs
+@@ -0,0 +1,201 @@
++//! DIAGNOSTIC ONLY: WAL timing counters for the R-33 measurement (PLAN step
++//! 12). Applied as a patch in a disposable build; not production code.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++const SUB: usize = 4; // sub-buckets per power of two
++const BUCKETS: usize = 64 * SUB;
++
++/// A lock-free histogram of nanosecond durations (about 19% resolution).
++pub struct Timer {
++    count: AtomicU64,
++    sum: AtomicU64,
++    max: AtomicU64,
++    buckets: [AtomicU64; BUCKETS],
++}
++
++#[derive(Clone, Debug)]
++pub struct Snap {
++    pub count: u64,
++    pub sum: u64,
++    pub max: u64,
++    pub buckets: Vec<u64>,
++}
++
++fn bucket(v: u64) -> usize {
++    if v < SUB as u64 {
++        return v as usize;
++    }
++    let p = 63 - v.leading_zeros() as usize; // floor(log2 v) >= 2
++    let sub = ((v >> (p - 2)) & 3) as usize;
++    p * SUB + sub
++}
++
++fn bucket_upper(i: usize) -> u64 {
++    if i < SUB {
++        return i as u64;
++    }
++    let p = i / SUB;
++    let sub = (i % SUB) as u64;
++    ((4 + sub + 1) << (p - 2)) - 1
++}
++
++impl Timer {
++    pub const fn new() -> Self {
++        Timer {
++            count: AtomicU64::new(0),
++            sum: AtomicU64::new(0),
++            max: AtomicU64::new(0),
++            buckets: [const { AtomicU64::new(0) }; BUCKETS],
++        }
++    }
++
++    pub fn record(&self, v: u64) {
++        self.count.fetch_add(1, Relaxed);
++        self.sum.fetch_add(v, Relaxed);
++        self.max.fetch_max(v, Relaxed);
++        self.buckets[bucket(v)].fetch_add(1, Relaxed);
++    }
++
++    pub fn record_since(&self, t: std::time::Instant) {
++        self.record(t.elapsed().as_nanos() as u64);
++    }
++
++    pub fn snap(&self) -> Snap {
++        Snap {
++            count: self.count.load(Relaxed),
++            sum: self.sum.load(Relaxed),
++            max: self.max.load(Relaxed),
++            buckets: self.buckets.iter().map(|b| b.load(Relaxed)).collect(),
++        }
++    }
++}
++
++impl Default for Timer {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Snap {
++    /// Counts since `earlier` (`max` is the running maximum, not a delta).
++    pub fn since(&self, earlier: &Snap) -> Snap {
++        Snap {
++            count: self.count - earlier.count,
++            sum: self.sum - earlier.sum,
++            max: self.max,
++            buckets: self
++                .buckets
++                .iter()
++                .zip(&earlier.buckets)
++                .map(|(a, b)| a - b)
++                .collect(),
++        }
++    }
++
++    /// Upper bound of the bucket holding quantile `q`.
++    pub fn quantile(&self, q: f64) -> u64 {
++        if self.count == 0 {
++            return 0;
++        }
++        let rank = ((self.count as f64) * q).ceil().max(1.0) as u64;
++        let mut seen = 0;
++        for (i, n) in self.buckets.iter().enumerate() {
++            seen += n;
++            if seen >= rank {
++                return bucket_upper(i);
++            }
++        }
++        self.max
++    }
++
++    pub fn mean(&self) -> f64 {
++        if self.count == 0 {
++            0.0
++        } else {
++            self.sum as f64 / self.count as f64
++        }
++    }
++}
++
++/// Wait for an in-flight permit in `submit` (WAL memory budget).
++pub static PERMIT_WAIT: Timer = Timer::new();
++/// From the send to the writer thread until the writer starts the batch
++/// holding the record (the group-commit queue).
++pub static QUEUE_WAIT: Timer = Timer::new();
++/// `write` of one batch.
++pub static WRITE: Timer = Timer::new();
++/// `fdatasync` of the active segment.
++pub static DATA_SYNC: Timer = Timer::new();
++/// Watermark slot write plus its `fdatasync`.
++pub static WATERMARK: Timer = Timer::new();
++/// Records per processed batch (a count, not a duration).
++pub static BATCH_RECORDS: Timer = Timer::new();
++/// From the send to the writer thread until the record is acknowledged.
++pub static COMMIT: Timer = Timer::new();
++
++/// Engine (storage crate) timers. `_cpu_ns` timers are thread CPU time
++/// (`CLOCK_THREAD_CPUTIME_ID`); the others are elapsed time.
++pub static CONVERT_CPU: Timer = Timer::new();
++pub static ENCODE_CPU: Timer = Timer::new();
++pub static ORDER_WAIT: Timer = Timer::new();
++pub static ORDER_HOLD: Timer = Timer::new();
++pub static COMMIT_WAIT: Timer = Timer::new();
++pub static FLUSH_CPU: Timer = Timer::new();
++pub static FLUSH_WALL: Timer = Timer::new();
++pub static FLUSH_CONCAT_CPU: Timer = Timer::new();
++pub static FLUSH_SORT_CPU: Timer = Timer::new();
++pub static FLUSH_PARQUET_CPU: Timer = Timer::new();
++pub static FLUSH_PARQUET_WALL: Timer = Timer::new();
++pub static FLUSH_FILTER_CPU: Timer = Timer::new();
++
++pub fn all() -> [(&'static str, &'static Timer); 19] {
++    [
++        ("permit_wait_ns", &PERMIT_WAIT),
++        ("queue_wait_ns", &QUEUE_WAIT),
++        ("write_ns", &WRITE),
++        ("data_sync_ns", &DATA_SYNC),
++        ("watermark_ns", &WATERMARK),
++        ("batch_records", &BATCH_RECORDS),
++        ("commit_ns", &COMMIT),
++        ("convert_cpu_ns", &CONVERT_CPU),
++        ("encode_cpu_ns", &ENCODE_CPU),
++        ("order_lock_wait_ns", &ORDER_WAIT),
++        ("order_lock_hold_ns", &ORDER_HOLD),
++        ("commit_wait_ns", &COMMIT_WAIT),
++        ("flush_cpu_ns", &FLUSH_CPU),
++        ("flush_wall_ns", &FLUSH_WALL),
++        ("flush_concat_split_cpu_ns", &FLUSH_CONCAT_CPU),
++        ("flush_sort_cpu_ns", &FLUSH_SORT_CPU),
++        ("flush_parquet_cpu_ns", &FLUSH_PARQUET_CPU),
++        ("flush_parquet_wall_ns", &FLUSH_PARQUET_WALL),
++        ("flush_filter_cpu_ns", &FLUSH_FILTER_CPU),
++    ]
++}
++
++/// CPU time consumed by the calling thread.
++pub fn thread_cpu_ns() -> u64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: clock_gettime only writes into the provided timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
++    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn buckets_bound_their_values() {
++        for v in [0u64, 1, 3, 4, 5, 7, 8, 100, 1_000, 123_456_789, u64::MAX / 4] {
++            let i = bucket(v);
++            assert!(bucket_upper(i) >= v, "{v}");
++            if i > 0 {
++                assert!(bucket_upper(i - 1) < v, "{v}");
++            }
++        }
++    }
++}
+diff --git a/crates/vraxelith-wal/src/lib.rs b/crates/vraxelith-wal/src/lib.rs
+index 2c704b3..1f43073 100644
+--- a/crates/vraxelith-wal/src/lib.rs
++++ b/crates/vraxelith-wal/src/lib.rs
+@@ -54,6 +54,7 @@
+ //! watermark existed) falls back to truncating an invalid suffix of the last
+ //! segment, with a warning; the watermark file is created on open.
+ 
++pub mod diag;
+ mod error;
+ pub mod format;
+ mod reader;
+@@ -166,6 +167,7 @@ enum Cmd {
+         payload: Bytes,
+         done: oneshot::Sender<Result<u64>>,
+         _permit: OwnedSemaphorePermit,
++        enqueued: Instant,
+     },
+     Sync {
+         done: oneshot::Sender<Result<u64>>,
+@@ -563,12 +565,14 @@ impl Wal {
+             return Err(e);
+         }
+         let cost = (payload.len() + RECORD_HEADER_LEN) as u32;
++        let permit_t = Instant::now();
+         let permit = self
+             .inflight
+             .clone()
+             .acquire_many_owned(cost)
+             .await
+             .map_err(|_| WalError::Closed)?;
++        diag::PERMIT_WAIT.record_since(permit_t);
+         let (done, rx) = oneshot::channel();
+         let mut st = self.submit.lock();
+         let seq = st.next_seq;
+@@ -579,6 +583,7 @@ impl Wal {
+             payload,
+             done,
+             _permit: permit,
++            enqueued: Instant::now(),
+         })
+         .map_err(|_| WalError::Closed)?;
+         st.next_seq += 1;
+@@ -820,6 +825,13 @@ impl Writer {
+     }
+ 
+     fn do_write(&mut self) -> std::io::Result<()> {
++        let t = Instant::now();
++        let r = self.do_write_inner();
++        diag::WRITE.record_since(t);
++        r
++    }
++
++    fn do_write_inner(&mut self) -> std::io::Result<()> {
+         failpoint!("wal-write");
+         #[cfg(feature = "failpoints")]
+         fail::fail_point!("wal-partial-write", |msg: Option<String>| {
+@@ -834,13 +846,18 @@ impl Writer {
+     /// to its current end (see `watermark` for the ordering argument).
+     fn do_sync(&mut self) -> std::io::Result<()> {
+         failpoint!("wal-sync");
++        let t = Instant::now();
+         self.file.sync_data()?;
++        diag::DATA_SYNC.record_since(t);
+         let base = *self.shared.segments.lock().last().expect("active segment");
+-        self.watermark.store(&Watermark {
++        let t = Instant::now();
++        let r = self.watermark.store(&Watermark {
+             segment_base: base,
+             offset: self.file_len,
+             last_seq: self.written_seq,
+-        })
++        });
++        diag::WATERMARK.record_since(t);
++        r
+     }
+ 
+     fn fail_batch(batch: &mut Vec<Cmd>, err: impl Fn() -> WalError) {
+@@ -865,6 +882,15 @@ impl Writer {
+         self.buf.clear();
+         let mut want_sync = force_sync || self.sync == SyncPolicy::Always;
+         let mut last = self.written_seq;
++        let picked = Instant::now();
++        let mut records = 0;
++        for c in batch.iter() {
++            if let Cmd::Append { enqueued, .. } = c {
++                diag::QUEUE_WAIT.record(picked.duration_since(*enqueued).as_nanos() as u64);
++                records += 1;
++            }
++        }
++        diag::BATCH_RECORDS.record(records);
+         for c in batch.iter() {
+             match c {
+                 Cmd::Append {
+@@ -905,7 +931,13 @@ impl Writer {
+         self.publish_committed(committed);
+         for c in batch.drain(..) {
+             match c {
+-                Cmd::Append { seq, done, .. } => {
++                Cmd::Append {
++                    seq,
++                    done,
++                    enqueued,
++                    ..
++                } => {
++                    diag::COMMIT.record_since(enqueued);
+                     let _ = done.send(Ok(seq));
+                 }
+                 Cmd::Sync { done } => {

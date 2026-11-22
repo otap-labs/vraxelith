@@ -301,7 +301,10 @@ improve throughput. Starts after 3A.
       redesign.
     - Real public datasets where licences allow.
     - Attribute the post-3B ingest regression (R-33): longer runs, a
-      converter profile, and a build without the watermark.
+      converter profile, and a build without the watermark. **Done**
+      (`bench-results/2026-11-21-r33/`): the watermark `fdatasync` on the
+      commit path explains the throughput loss; a 6-16% CPU residual is
+      not attributed yet.
     - With normal durability enabled, measure ingest-order lock wait and
       hold time, WAL queue wait, disk sync latency, and Parquet encoding CPU
       under sustained mixed load. WAL queue wait can overlap lock hold time.

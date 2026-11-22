@@ -124,8 +124,11 @@ both are fixed.
 
 In `PLAN.md` order:
 
-1. **4, PLAN step 12 first:** attribute and reduce the post-3B ingest
-   regression (R-33: 7-52% lower in-process throughput).
+1. **4, PLAN step 12 first:** reduce the post-3B ingest regression (R-33).
+   Attributed (`bench-results/2026-11-21-r33/`): the throughput loss of
+   13-31% is the watermark `fdatasync` on the group-commit path; a 6-16%
+   CPU-per-record residual is unattributed. Next: a change that keeps the
+   acknowledgement guarantee, measured on bare metal too.
 2. **4, PLAN steps 12-21:** benchmark methodology, global memory budget,
    then flush parallelization (bottleneck above ~250k records/s;
    BENCHMARKS.md) and trace-by-id scaling at 10^3-10^4 segments (ADR-0004

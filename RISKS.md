@@ -506,10 +506,18 @@ Short form. Full description and mitigation for each risk are in
   fix, short in-process runs show ingest throughput 7-52% lower and CPU per
   record up to ~50% higher (BENCHMARKS.md, "Milestone 3B + WAL watermark").
   The runs are too short (0.3-0.7 s per phase) to attribute the cost.
-- **Mitigation / next step:** PLAN step 12: longer runs, a converter
-  profile, and a test build without the watermark to split the cost; then
-  optimize the dominant part. Storage cost is unaffected (+0.7% bytes per
-  span).
+- **Attribution (2026-11-21, PLAN step 12;
+  `bench-results/2026-11-21-r33/`):** reproduced at -13% to -31% with
+  phases of 2-44 s. The throughput loss is the watermark `fdatasync`: it
+  runs after the data sync in every group commit (2.7 ms mean against
+  5.8 ms on this WSL2 disk), and a diagnostic build without it restores the
+  old throughput. CPU per record is 20-33% higher for spans and logs; 6-16%
+  remains without the watermark sync and is not attributed yet.
+- **Next step:** reduce the cost of the second sync on the commit path
+  without weakening the acknowledgement guarantee (for example, overlap or
+  amortize it), measured on bare metal as well (R-01); attribute the
+  residual CPU with a profile of the old build or a conversion
+  micro-benchmark. Storage cost is unaffected (+0.7% bytes per span).
 - **Related evidence (not an attribution):** the segment format benchmark
   (ADR-0009) measured Parquet segment encoding at 1.6-3.6 s of CPU per 1M
   rows on one thread, about 35% of it zstd for logs and spans. The flush
