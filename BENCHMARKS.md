@@ -283,12 +283,13 @@ Medians of 3 runs; ranges are in the results directory.
 
 Follow-up (same directory, quiet disk):
 
-- **32 writers, batch 500:** the watermark sync still costs 14-24% of
-  throughput (35-41% at 8 writers) and 5-13 ms of request p99. Group
-  commits carry 9-16 records instead of 4, which shares each watermark
-  sync. Flush fell behind in both builds (memtables grow through every
-  phase, up to about 860 MB of the 1 GiB limit) but caused no backpressure,
-  so it did not cause the narrowing; in longer runs it would cap both.
+- **32 writers, batch 500:** disabling the watermark sync increased
+  throughput by 14-24% relative to the durable build (35-41% at 8
+  writers); the durable build's request p99 was 5-13 ms higher. Larger
+  commit groups (9-16 records instead of 4) help explain the narrower gap.
+  Neither build hit admission backpressure, but both accumulated flush
+  backlog during the short runs (memtables grow through every phase, up to
+  about 860 MB of the 1 GiB limit).
 - **Matched profiles of both builds:** at batch 50 the CPU increase is
   mostly conversion (spans +3.55, logs +1.86 CPU s per million records),
   partly offset by fewer flushes. At batch 500 it is spread over flush,

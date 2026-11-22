@@ -169,23 +169,24 @@ Medians of 3 alternating runs (ranges in [`summary.md`](summary.md)).
 | metrics | 8 | 134,670 | 189,960 | +41% | 32.7 / 26.9 | 4.0 / 4.0 |
 | metrics | 32 | 442,401 | 550,458 | +24% | 40.1 / 35.2 | 15.9 / 15.5 |
 
-- **The gap narrows but does not close.** At 32 writers the watermark sync
-  still costs 14-24% of throughput, and adds 5-13 ms to the request p99.
-- **Group batching explains the narrowing.** With more writers, each group
+- **The gap narrows but does not close.** At 32 writers, disabling the
+  watermark sync increased throughput by 14-24% relative to the durable
+  build (35-41% at 8 writers); the durable build's request p99 was 5-13 ms
+  higher.
+- **Larger commit groups help explain the narrower gap.** With more writers, each group
   commit carries 9-16 records instead of 4, so one watermark sync is shared
   by more records. The slower `diag` commit cycle (data sync 7.0-8.8 ms
   plus watermark 2.6-2.7 ms) collects slightly larger groups than `nowm`,
   which offsets part of its cost. Throughput still equals group size times
   sync rate: for spans, 11.0 x 82 syncs/s against 9.1 x 110 syncs/s
   predicts a ratio of 1.11; measured 1.14.
-- **Flush fell behind in both builds, but did not limit throughput here.**
-  At 32 writers memtable bytes rise through every phase in both builds
-  (spans about 80 -> 350 MB, logs 300-360 -> 590-660 MB, metrics 620-670
-  -> 780-860 MB of the 1 GiB limit), with 0-2 flushes per phase. No run had
-  a retryable rejection, so the backlog never throttled ingest: these runs
-  rule out a flush cap as the cause of the narrowing. In longer runs the
-  backlog would reach the limit and flush would then cap both builds; the
-  3-6 s phases cannot show at what rate.
+- **Neither build hit admission backpressure, but both accumulated flush
+  backlog during the short runs.** At 32 writers memtable bytes rise
+  through every phase in both builds (spans about 80 -> 350 MB, logs
+  300-360 -> 590-660 MB, metrics 620-670 -> 780-860 MB of the 1 GiB
+  limit), with 0-2 flushes per phase, and no run had a retryable
+  rejection. The 3-6 s phases cannot show how the growing backlog would
+  affect either build, or the gap between them, in longer runs.
 - CPU per record is much higher at 32 writers (spans about 18 vs 10 CPU s
   per million records) in both builds; not investigated here.
 

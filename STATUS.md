@@ -126,8 +126,9 @@ In `PLAN.md` order:
 
 1. **4, PLAN step 12 first:** reduce the post-3B ingest regression (R-33).
    Attributed (`bench-results/2026-11-21-r33/`): the throughput loss of
-   13-31% is the watermark `fdatasync` on the group-commit path (14-24% at
-   32 writers, where group commits are larger). The CPU increase is mostly
+   13-31% is the watermark `fdatasync` on the group-commit path. At 32
+   writers, disabling it increased throughput by 14-24% relative to the
+   durable build (larger commit groups help explain the narrower gap). The CPU increase is mostly
    conversion at small batches. Next: a change that keeps the
    acknowledgement guarantee, measured on bare metal too, and a cheaper
    per-request conversion.

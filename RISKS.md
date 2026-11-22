@@ -511,8 +511,11 @@ Short form. Full description and mitigation for each risk are in
   phases of 2-44 s. The throughput loss is the watermark `fdatasync`: it
   runs after the data sync in every group commit (2.7 ms mean against
   5.8 ms on this WSL2 disk), and a diagnostic build without it restores the
-  old throughput. At 32 writers larger group commits share the watermark
-  sync and the loss shrinks to 14-24%. CPU per record is 20-33% higher for
+  old throughput. At 32 writers, disabling the watermark sync increased
+  throughput by 14-24% relative to the durable build (35-41% at 8
+  writers); larger commit groups help explain the narrower gap. Neither
+  build hit admission backpressure there, but both accumulated flush
+  backlog during the short runs. CPU per record is 20-33% higher for
   spans and logs: matched profiles put the batch-50 increase mostly in
   conversion (per-request fixed cost of the 3B converter); at batch 500 it
   is spread over flush, conversion and WAL encoding, and identical work
