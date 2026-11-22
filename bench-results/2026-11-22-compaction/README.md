@@ -106,34 +106,38 @@ the manifest lock, that whole time also blocks flushes (R-36).
 
 ## Recommendation
 
-**Smallest change: cap compaction input by rows, not only by compressed
-bytes.** Add `max_input_rows` to `CompactionOptions` and apply it in
-`pick_compaction` exactly as `max_input_bytes` is applied, using
-`SegmentMeta::rows`, which the manifest already records (no extra I/O):
+**Next change: release the decoded batches right after concatenation,
+before sorting.** In `Engine::merge` the decoded batches stay alive until
+the merge's blocking task returns, although nothing reads them after
+`concat`. Dropping them removes one of the three copies measured above
+without changing which segments are compacted. On this capture the
+expected peak falls from 13.0 GB to about the concat peak (8.8 GB: decoded
+plus concatenated), with sorting then holding the concatenated and sorted
+copies (about 8.2 GB). Verify by rerunning the same capture through the
+updated merge path: compare peak live heap and elapsed time, and check the
+output's row count, ordering and integrity (`verify`).
 
-- Every allocation that dominates (decoded batches, concat, sorted copy)
-  scales with input rows, so a row cap bounds all three. For these logs,
-  peak live heap is about 1.4 KB per input row (12,985 MB / 9.12 M rows):
-  1M rows -> about 1.4 GB, 2M rows -> about 2.8 GB. Merge time, and with it
-  the manifest-lock hold time, scales the same way (about 4 s per million
-  rows here).
-- Compaction keeps making progress: groups are still merged up to the cap,
-  and the existing rule that a merge needs at least two inputs means
-  segments near the cap simply stop being merged; no merge output can
-  exceed the cap. The cost is more segments per partition at the top level
-  (for example about 2M-row segments for logs), which queries and
-  trace-by-id must open (ADR-0004).
-- Bytes per decoded row differ by signal; spans and metrics should be
-  measured before choosing defaults (this probe can do it with a capture
-  from those streams).
+This removes a measured source of memory pressure; it is not a bound.
+R-28 (no process-wide memory bound) and R-36 (compaction delays flushes)
+stay open.
 
-Cheaper follow-ups that do not bound memory on their own:
+Bounding the size of one merge is a separate, larger decision:
 
-- Drop the decoded batches after `concat` and the concatenated batch after
-  sorting: the peak falls from three copies to two (about 8.8 GB here).
-- Structural fix (larger change): inputs are already sorted, so a streaming
-  k-way merge could write row groups with memory bounded per batch rather
-  than per merge.
+- **A row cap limits rows, not bytes.** About 1.4 KB of peak live heap and
+  4 us per input row are measurements of this log fixture only; wider log
+  bodies or nested attributes can use much more memory at the same row
+  count.
+- **It does not bound flush delay.** `Engine::compact` holds the manifest
+  lock across a whole round of merges, so shorter merges can still add up
+  to a long round.
+- **A naive cap can block eligible merges.** `pick_compaction` scans a
+  group's segments in id order and stops at the first input that would
+  exceed the cap; three of the four captured inputs already exceed
+  2M rows. If an oversized segment comes first, the group can be skipped
+  on every round even when two smaller segments later in it would fit.
+  Any cap needs a regression test for that case.
+- The structural fix is a streaming k-way merge of the already-sorted
+  inputs, with memory bounded per batch rather than per merge.
 
 ## Limitations
 

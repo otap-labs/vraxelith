@@ -576,11 +576,14 @@ Short form. Full description and mitigation for each risk are in
   busy on rejected retries. 50,000 records/s was stable.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
-  size), parallelize flush, and admit or reject before converting. The
-  smallest bound on a merge's memory and lock time is a row cap on its
-  inputs (`SegmentMeta::rows`, already in the manifest): merge memory and
-  time both scale with rows (about 1.4 KB and 4 us per row for logs,
-  `bench-results/2026-11-22-compaction/`). Measure
+  size), parallelize flush, and admit or reject before converting. Next
+  measured step (`bench-results/2026-11-22-compaction/`): release a
+  merge's decoded batches right after concatenation, which removes one of
+  three full copies without changing which segments are compacted; it
+  bounds neither memory nor flush delay. A per-merge row cap would limit
+  rows, not bytes, would not shorten a round of merges, and needs care
+  in `pick_compaction` not to skip groups whose first segment is
+  oversized. Measure
   again with realistic, less compressible data.
 
 ### R-35
