@@ -254,7 +254,8 @@ build must drain its WAL first (clean shutdown flushes).
       times, mixed temporalities), gaps, retried and conflicting points,
       arrival order, overlapping writers, the latest gauge value with
       lookback and no-recorded-value markers, and explicit-bucket histogram
-      merges. Fixtures run through ingest, flush and the SQL API in
+      merges (including a bounds change within a run). Integer counters
+      keep 64-bit precision. Fixtures run through ingest, flush and the SQL API in
       `crates/vraxelith-query/tests/metrics_semantics.rs`, which reads the
       queries from the document.
     - Exponential histograms: the merge rule is defined; its reference

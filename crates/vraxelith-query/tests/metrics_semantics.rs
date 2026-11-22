@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{AsArray, RecordBatch};
-use arrow::datatypes::Float64Type;
+use arrow::datatypes::{Float64Type, Int64Type};
 use arrow::util::display::array_value_to_string;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -96,8 +96,36 @@ fn request(service: &str, metrics: Vec<Metric>) -> OtlpRequest {
 }
 
 fn sum_request(service: &str, name: &str, temporality: i32, points: &[Pt]) -> OtlpRequest {
+    sum_request_points(service, name, temporality, number_points(&[], points))
+}
+
+/// A sum whose points carry the given values (integer or double).
+fn sum_request_values(
+    service: &str,
+    name: &str,
+    temporality: i32,
+    points: &[(Option<u64>, u64, number_data_point::Value)],
+) -> OtlpRequest {
+    let data_points = points
+        .iter()
+        .map(|&(start, t, v)| NumberDataPoint {
+            start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
+            time_unix_nano: T + t * SEC,
+            value: Some(v),
+            ..Default::default()
+        })
+        .collect();
+    sum_request_points(service, name, temporality, data_points)
+}
+
+fn sum_request_points(
+    service: &str,
+    name: &str,
+    temporality: i32,
+    data_points: Vec<NumberDataPoint>,
+) -> OtlpRequest {
     let data = Data::Sum(Sum {
-        data_points: number_points(&[], points),
+        data_points,
         aggregation_temporality: temporality,
         is_monotonic: true,
     });
@@ -157,6 +185,26 @@ async fn scalar(
     b.column(0).as_primitive::<Float64Type>().value(0)
 }
 
+/// The `sum-increase` result: (`increase_int`, `increase_double`).
+async fn increase(
+    q: &QueryEngine,
+    tenant: &str,
+    metric: &str,
+    from_s: u64,
+    to_s: u64,
+) -> (i64, f64) {
+    let batches = q
+        .sql(tenant, &doc_query("sum-increase", metric, from_s, to_s))
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    let b = batches.iter().find(|b| b.num_rows() == 1).unwrap();
+    (
+        b.column(0).as_primitive::<Int64Type>().value(0),
+        b.column(1).as_primitive::<Float64Type>().value(0),
+    )
+}
+
 /// The last column of each `sum-overlaps` row: what kind of overlap.
 async fn overlap_kinds(q: &QueryEngine, tenant: &str, metric: &str) -> Vec<String> {
     rows(q, tenant, "sum-overlaps", metric, 0, 0)
@@ -206,8 +254,8 @@ fn cumulative_reset_and_delta_increase() {
             .ingest("c", sum_request("api", M, CUMULATIVE, after))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 0, 60).await, 52.0);
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 20, 40).await, 20.0);
+        assert_eq!(increase(&q, "c", M, 0, 60).await, (52, 0.0));
+        assert_eq!(increase(&q, "c", M, 20, 40).await, (20, 0.0));
         // A restart that begins after the old run's last point is a reset,
         // not an overlap.
         assert!(overlap_kinds(&q, "c", M).await.is_empty());
@@ -216,8 +264,8 @@ fn cumulative_reset_and_delta_increase() {
             .ingest("d", sum_request("worker", M, DELTA, &DELTA_SERIES))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "d", "sum-increase", M, 0, 60).await, 12.0);
-        assert_eq!(scalar(&q, "d", "sum-increase", M, 20, 40).await, 5.0);
+        assert_eq!(increase(&q, "d", M, 0, 60).await, (12, 0.0));
+        assert_eq!(increase(&q, "d", M, 20, 40).await, (5, 0.0));
 
         // No start times: the first point has no baseline, and a decrease is
         // a reset.
@@ -231,7 +279,30 @@ fn cumulative_reset_and_delta_increase() {
             .ingest("l", sum_request("legacy", M, CUMULATIVE, &legacy))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "l", "sum-increase", M, 0, 60).await, 80.0);
+        assert_eq!(increase(&q, "l", M, 0, 60).await, (80, 0.0));
+
+        // The same reset fixture with double values.
+        use number_data_point::Value::{AsDouble, AsInt};
+        let doubles: Vec<_> = CUMULATIVE_WITH_RESET
+            .iter()
+            .map(|&(start, t, v)| (start, t, AsDouble(v.unwrap() as f64 + 0.5)))
+            .collect();
+        engine
+            .ingest("f", sum_request_values("api", M, CUMULATIVE, &doubles))
+            .await
+            .unwrap();
+        // 10.5 + 15 + 15 + 5.5 (new run) + 7
+        assert_eq!(increase(&q, "f", M, 0, 60).await, (0, 53.0));
+        assert_eq!(increase(&q, "f", M, 20, 40).await, (0, 20.5));
+
+        // A series switching from integer to double values is compared as
+        // doubles.
+        let mixed = [(Some(0), 10, AsInt(10)), (Some(0), 20, AsDouble(25.5))];
+        engine
+            .ingest("x", sum_request_values("api", M, CUMULATIVE, &mixed))
+            .await
+            .unwrap();
+        assert_eq!(increase(&q, "x", M, 0, 60).await, (10, 15.5));
     });
 }
 
@@ -257,8 +328,8 @@ fn mixed_temporalities_are_aggregated_per_series() {
             rows(&q, "t", "temporalities", M, 0, 0).await,
             ["1|1", "2|1"]
         );
-        assert_eq!(scalar(&q, "t", "sum-increase", M, 0, 60).await, 64.0);
-        assert_eq!(scalar(&q, "t", "sum-increase", M, 20, 40).await, 25.0);
+        assert_eq!(increase(&q, "t", M, 0, 60).await, (64, 0.0));
+        assert_eq!(increase(&q, "t", M, 20, 40).await, (25, 0.0));
         // The plausible wrong answer: cumulative running totals are added up.
         assert_eq!(scalar(&q, "t", "naive-sum", M, 0, 60).await, 104.0);
     });
@@ -274,15 +345,15 @@ fn gaps_move_cumulative_increase_and_lose_delta_increase() {
             .ingest("c", sum_request("api", M, CUMULATIVE, &c))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 0, 60).await, 52.0);
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 20, 40).await, 35.0);
+        assert_eq!(increase(&q, "c", M, 0, 60).await, (52, 0.0));
+        assert_eq!(increase(&q, "c", M, 20, 40).await, (35, 0.0));
 
         let d = without_time(&DELTA_SERIES, 20);
         engine
             .ingest("d", sum_request("worker", M, DELTA, &d))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "d", "sum-increase", M, 0, 60).await, 8.0);
+        assert_eq!(increase(&q, "d", M, 0, 60).await, (8, 0.0));
         let gaps = rows(&q, "d", "delta-gaps", M, 0, 0).await;
         assert_eq!(gaps.len(), 1);
         assert!(
@@ -311,7 +382,7 @@ fn retried_requests_count_once_and_conflicts_are_reported() {
                 .unwrap();
             engine.flush(true).await.unwrap();
         }
-        assert_eq!(scalar(&q, "t", "sum-increase", M, 0, 60).await, 64.0);
+        assert_eq!(increase(&q, "t", M, 0, 60).await, (64, 0.0));
         assert_eq!(scalar(&q, "t", "naive-sum", M, 0, 60).await, 208.0);
         assert!(overlap_kinds(&q, "t", M).await.is_empty());
 
@@ -345,8 +416,8 @@ fn arrival_order_does_not_change_answers() {
                 engine.flush(true).await.unwrap();
             }
         }
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 0, 60).await, 52.0);
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 20, 40).await, 20.0);
+        assert_eq!(increase(&q, "c", M, 0, 60).await, (52, 0.0));
+        assert_eq!(increase(&q, "c", M, 20, 40).await, (20, 0.0));
     });
 }
 
@@ -369,7 +440,7 @@ fn overlapping_writers_are_counted_per_run_and_reported() {
             .ingest("c", sum_request("api", M, CUMULATIVE, &b))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "c", "sum-increase", M, 0, 60).await, 38.0);
+        assert_eq!(increase(&q, "c", M, 0, 60).await, (38, 0.0));
         assert_eq!(
             overlap_kinds(&q, "c", M).await,
             ["cumulative run starts before an earlier run ended"]
@@ -403,7 +474,7 @@ fn overlapping_writers_are_counted_per_run_and_reported() {
             .ingest("d", sum_request("worker", M, DELTA, &b))
             .await
             .unwrap();
-        assert_eq!(scalar(&q, "d", "sum-increase", M, 0, 60).await, 9.0);
+        assert_eq!(increase(&q, "d", M, 0, 60).await, (9, 0.0));
         assert_eq!(
             overlap_kinds(&q, "d", M).await,
             ["delta interval overlaps the previous point"; 2]
@@ -439,8 +510,44 @@ fn latest_gauge_value_respects_lookback_and_markers() {
     });
 }
 
-/// A histogram point: (route, temporality, start, time, buckets, sum).
-type HistPt = (&'static str, i32, Option<u64>, u64, [u64; 3], f64);
+/// A histogram point: (route, temporality, start, time, bounds, buckets,
+/// sum).
+type HistPt = (
+    &'static str,
+    i32,
+    Option<u64>,
+    u64,
+    &'static [f64],
+    [u64; 3],
+    f64,
+);
+
+const B10: &[f64] = &[10.0, 100.0];
+const B5: &[f64] = &[5.0, 50.0];
+const B20: &[f64] = &[20.0, 200.0];
+
+async fn ingest_histograms(engine: &Engine, tenant: &str, name: &str, fixture: &[HistPt]) {
+    for &(route, temporality, start, t, bounds, buckets, sum) in fixture {
+        let p = HistogramDataPoint {
+            attributes: vec![kv_str("route", route)],
+            start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
+            time_unix_nano: T + t * SEC,
+            count: buckets.iter().sum(),
+            sum: Some(sum),
+            bucket_counts: buckets.to_vec(),
+            explicit_bounds: bounds.to_vec(),
+            ..Default::default()
+        };
+        let h = Data::Histogram(Histogram {
+            data_points: vec![p],
+            aggregation_temporality: temporality,
+        });
+        engine
+            .ingest(tenant, request("api", vec![metric(name, h)]))
+            .await
+            .unwrap();
+    }
+}
 
 #[test]
 fn histograms_merge_per_bucket_layout() {
@@ -448,41 +555,17 @@ fn histograms_merge_per_bucket_layout() {
     rt().block_on(async {
         let (engine, q) = open(d.path()).await;
         let fixture: [HistPt; 9] = [
-            ("/a", DELTA, Some(0), 10, [1, 2, 0], 60.0),
-            ("/a", DELTA, Some(10), 20, [0, 1, 1], 170.0),
-            ("/b", DELTA, Some(0), 10, [2, 0, 0], 8.0),
-            ("/c", CUMULATIVE, Some(0), 10, [1, 0, 0], 5.0),
-            ("/c", CUMULATIVE, Some(0), 20, [1, 1, 0], 55.0),
-            ("/c", CUMULATIVE, Some(25), 30, [0, 1, 0], 40.0),
-            ("/d", DELTA, Some(0), 10, [0, 3, 1], 300.0),
-            ("/e", CUMULATIVE, None, 10, [2, 0, 0], 10.0),
-            ("/e", CUMULATIVE, None, 20, [1, 0, 0], 3.0),
+            ("/a", DELTA, Some(0), 10, B10, [1, 2, 0], 60.0),
+            ("/a", DELTA, Some(10), 20, B10, [0, 1, 1], 170.0),
+            ("/b", DELTA, Some(0), 10, B10, [2, 0, 0], 8.0),
+            ("/c", CUMULATIVE, Some(0), 10, B10, [1, 0, 0], 5.0),
+            ("/c", CUMULATIVE, Some(0), 20, B10, [1, 1, 0], 55.0),
+            ("/c", CUMULATIVE, Some(25), 30, B10, [0, 1, 0], 40.0),
+            ("/d", DELTA, Some(0), 10, B5, [0, 3, 1], 300.0),
+            ("/e", CUMULATIVE, None, 10, B10, [2, 0, 0], 10.0),
+            ("/e", CUMULATIVE, None, 20, B10, [1, 0, 0], 3.0),
         ];
-        for (route, temporality, start, t, buckets, sum) in fixture {
-            let bounds = if route == "/d" {
-                vec![5.0, 50.0]
-            } else {
-                vec![10.0, 100.0]
-            };
-            let p = HistogramDataPoint {
-                attributes: vec![kv_str("route", route)],
-                start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
-                time_unix_nano: T + t * SEC,
-                count: buckets.iter().sum(),
-                sum: Some(sum),
-                bucket_counts: buckets.to_vec(),
-                explicit_bounds: bounds,
-                ..Default::default()
-            };
-            let h = Data::Histogram(Histogram {
-                data_points: vec![p],
-                aggregation_temporality: temporality,
-            });
-            engine
-                .ingest("t", request("api", vec![metric("latency_ms", h)]))
-                .await
-                .unwrap();
-        }
+        ingest_histograms(&engine, "t", "latency_ms", &fixture).await;
         assert_eq!(
             rows(&q, "t", "histogram-buckets", "latency_ms", 0, 60).await,
             [
@@ -497,6 +580,75 @@ fn histograms_merge_per_bucket_layout() {
         assert_eq!(
             rows(&q, "t", "histogram-sum", "latency_ms", 0, 60).await,
             ["10,100|336.0", "5,50|300.0"]
+        );
+    });
+}
+
+/// A cumulative histogram that changes its bucket bounds without a new start
+/// time. The first point with the new bounds has no comparable baseline, so
+/// its interval is unknown; the next point is compared with it.
+#[test]
+fn histogram_bounds_change_within_a_run_is_not_compared() {
+    let d = tempfile::tempdir().unwrap();
+    rt().block_on(async {
+        let (engine, q) = open(d.path()).await;
+        let fixture: [HistPt; 3] = [
+            ("/f", CUMULATIVE, Some(0), 10, B10, [1, 0, 0], 5.0),
+            ("/f", CUMULATIVE, Some(0), 20, B20, [2, 1, 0], 60.0),
+            ("/f", CUMULATIVE, Some(0), 30, B20, [3, 2, 1], 400.0),
+        ];
+        ingest_histograms(&engine, "t", "latency_ms", &fixture).await;
+        assert_eq!(
+            rows(&q, "t", "histogram-buckets", "latency_ms", 0, 60).await,
+            [
+                "10,100|1|1",
+                "10,100|2|0",
+                "10,100|3|0",
+                "20,200|1|1",
+                "20,200|2|1",
+                "20,200|3|1"
+            ]
+        );
+        assert_eq!(
+            rows(&q, "t", "histogram-sum", "latency_ms", 0, 60).await,
+            ["10,100|5.0", "20,200|340.0"]
+        );
+    });
+}
+
+/// Integer counters above 2^53 must not be rounded to doubles before they
+/// are deduplicated, compared or subtracted.
+#[test]
+fn integer_counters_keep_full_precision() {
+    const BIG: i64 = 9_007_199_254_740_992; // 2^53
+    let d = tempfile::tempdir().unwrap();
+    rt().block_on(async {
+        let (engine, q) = open(d.path()).await;
+        let points = [(Some(0), 10, Some(BIG)), (Some(0), 20, Some(BIG + 1))];
+        engine
+            .ingest("p", sum_request("api", M, CUMULATIVE, &points))
+            .await
+            .unwrap();
+        assert_eq!(increase(&q, "p", M, 10, 60).await, (1, 0.0));
+
+        let same_time = [(Some(0), 10, Some(BIG)), (Some(0), 10, Some(BIG + 1))];
+        engine
+            .ingest("c", sum_request("api", M, CUMULATIVE, &same_time))
+            .await
+            .unwrap();
+        assert_eq!(overlap_kinds(&q, "c", M).await, ["conflicting values"]);
+
+        // A decrease by 1 within a run is a reset (the point counts in full)
+        // and is reported; as doubles the two values would be equal.
+        let decrease = [(Some(0), 10, Some(BIG + 1)), (Some(0), 20, Some(BIG))];
+        engine
+            .ingest("r", sum_request("api", M, CUMULATIVE, &decrease))
+            .await
+            .unwrap();
+        assert_eq!(increase(&q, "r", M, 10, 60).await, (BIG, 0.0));
+        assert_eq!(
+            overlap_kinds(&q, "r", M).await,
+            ["cumulative value decreases within its run"]
         );
     });
 }

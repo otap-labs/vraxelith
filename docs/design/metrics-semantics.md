@@ -29,6 +29,7 @@ Placeholders in the queries: `$metric` (metric name), and `$from`/`$to`
   - [Overlapping writers](#overlapping-writers)
 - [Latest value of a gauge and staleness](#latest-value-of-a-gauge-and-staleness)
 - [Histogram aggregation](#histogram-aggregation)
+  - [Bounds change within a run](#bounds-change-within-a-run)
 - [Not covered yet](#not-covered-yet)
 
 ## Terms
@@ -66,31 +67,71 @@ even if it lies before the window. The window's increase is the sum over
 its points. Sums with unspecified temporality (0) and non-monotonic sums
 are excluded: they have no defined increase.
 
+Integer values (`value_int`) stay 64-bit integers through deduplication,
+comparison and subtraction. A double cannot represent every integer above
+2^53, so converting first would merge distinct values and lose increases.
+The query therefore returns two columns:
+
+- `increase_int`: the exact increase reported by integer points compared
+  with integer points;
+- `increase_double`: the increase reported by double points, and by points
+  compared across the two kinds (a series that switches between integer
+  and double values is compared as doubles).
+
+The increase is `increase_int + increase_double`. That sum is a double,
+so it is exact only below 2^53; read `increase_int` for exact integer
+counters.
+
 <!-- query: sum-increase -->
 ```sql
 WITH points AS (
   SELECT DISTINCT series_id, temporality, start_timestamp, "timestamp",
-         COALESCE(CAST(value_int AS DOUBLE), value_double) AS v
+         value_int AS vi, value_double AS vd
   FROM metrics
   WHERE metric_name = '$metric' AND metric_type = 'sum' AND is_monotonic
     AND temporality IN (1, 2)
     AND (value_int IS NOT NULL OR value_double IS NOT NULL)
     AND "timestamp" <= to_timestamp_nanos($to)
 ), steps AS (
-  SELECT "timestamp", temporality, start_timestamp, v,
-         LAG(v) OVER (PARTITION BY series_id, start_timestamp
-                      ORDER BY "timestamp") AS prev
+  SELECT "timestamp", vi, vd,
+         LAG(vi) OVER w AS prev_i,
+         LAG(COALESCE(CAST(vi AS DOUBLE), vd)) OVER w AS prev_v,
+         CASE
+           WHEN temporality = 1 THEN 'own'
+           WHEN LAG("timestamp") OVER w IS NULL AND start_timestamp IS NULL
+             THEN 'none'
+           WHEN LAG("timestamp") OVER w IS NULL THEN 'own'
+           WHEN vi IS NOT NULL AND LAG(vi) OVER w IS NOT NULL
+             THEN CASE WHEN vi < LAG(vi) OVER w THEN 'own' ELSE 'diff' END
+           WHEN COALESCE(CAST(vi AS DOUBLE), vd)
+                < LAG(COALESCE(CAST(vi AS DOUBLE), vd)) OVER w THEN 'own'
+           ELSE 'diff'
+         END AS mode
   FROM points
+  WINDOW w AS (PARTITION BY series_id, start_timestamp
+               ORDER BY "timestamp", vi, vd)
 )
-SELECT COALESCE(SUM(CASE
-    WHEN temporality = 1 THEN v
-    WHEN prev IS NULL AND start_timestamp IS NULL THEN 0
-    WHEN prev IS NULL OR v < prev THEN v
-    ELSE v - prev
-  END), 0) AS increase
+SELECT
+  COALESCE(SUM(CASE
+    WHEN vi IS NULL THEN NULL
+    WHEN mode = 'own' THEN vi
+    WHEN mode = 'diff' AND prev_i IS NOT NULL THEN vi - prev_i
+  END), 0) AS increase_int,
+  COALESCE(SUM(CASE
+    WHEN mode = 'own' AND vd IS NOT NULL THEN vd
+    WHEN mode = 'diff' AND (vi IS NULL OR prev_i IS NULL)
+      THEN COALESCE(CAST(vi AS DOUBLE), vd) - prev_v
+  END), 0) AS increase_double
 FROM steps
 WHERE "timestamp" > to_timestamp_nanos($from)
 ```
+
+Example: a cumulative integer counter at 9007199254740992 (2^53) and then
+9007199254740993. Over a window that contains only the second point, the
+increase is exactly **1** (`increase_int`); converted to doubles first,
+both values are 2^53 and the increase would be 0. The two values at the
+same timestamp are two distinct points, a
+[conflict](#overlapping-writers).
 
 ### Cumulative counter with a reset
 
@@ -309,7 +350,7 @@ point at 30.
 ```sql
 WITH points AS (
   SELECT DISTINCT series_id, temporality, start_timestamp, "timestamp",
-         COALESCE(CAST(value_int AS DOUBLE), value_double) AS v
+         value_int AS vi, value_double AS vd
   FROM metrics
   WHERE metric_name = '$metric' AND metric_type = 'sum'
     AND temporality IN (1, 2)
@@ -338,11 +379,14 @@ WITH points AS (
                                      AND 1 PRECEDING) AS prev_end
   FROM runs
 ), decreases AS (
-  SELECT series_id, start_timestamp, "timestamp", v,
-         LAG(v) OVER (PARTITION BY series_id, start_timestamp
-                      ORDER BY "timestamp") AS prev
+  SELECT series_id, start_timestamp, "timestamp", vi,
+         COALESCE(CAST(vi AS DOUBLE), vd) AS v,
+         LAG(vi) OVER w AS prev_i,
+         LAG(COALESCE(CAST(vi AS DOUBLE), vd)) OVER w AS prev
   FROM points
   WHERE temporality = 2 AND start_timestamp IS NOT NULL
+  WINDOW w AS (PARTITION BY series_id, start_timestamp
+               ORDER BY "timestamp", vi, vd)
 )
 SELECT series_id, start_timestamp, "timestamp", kind FROM conflicts
 UNION ALL
@@ -356,7 +400,8 @@ WHERE start_timestamp < prev_end
 UNION ALL
 SELECT series_id, start_timestamp, "timestamp",
        'cumulative value decreases within its run' FROM decreases
-WHERE v < prev
+WHERE CASE WHEN vi IS NOT NULL AND prev_i IS NOT NULL THEN vi < prev_i
+           ELSE v < prev END
 ORDER BY series_id, start_timestamp, "timestamp", kind
 ```
 
@@ -420,6 +465,12 @@ series in a window, for example to plot a latency distribution?
   their increase, with the counter rules above: runs share a start time,
   the first point of a run counts in full when its start time is known,
   and a decrease of `count` within a run is a reset.
+- A cumulative point whose bounds differ from the previous point of its
+  run has no comparable baseline: its buckets cannot be subtracted from
+  the old ones, and its full value would count earlier observations
+  again. Its interval is unknown and contributes nothing (the answer is a
+  lower bound); the next point with the same bounds is compared with it.
+  See [Bounds change within a run](#bounds-change-within-a-run).
 - `min` and `max` describe a point's own interval. Cumulative points do
   not give them for an arbitrary window, so they are not aggregated here.
 
@@ -441,8 +492,9 @@ WITH points AS (
            WHEN temporality = 1 THEN 'own'
            WHEN LAG("count") OVER w IS NULL AND start_timestamp IS NULL
              THEN 'none'
-           WHEN LAG("count") OVER w IS NULL
-             OR "count" < LAG("count") OVER w THEN 'own'
+           WHEN LAG("count") OVER w IS NULL THEN 'own'
+           WHEN bounds IS DISTINCT FROM LAG(bounds) OVER w THEN 'none'
+           WHEN "count" < LAG("count") OVER w THEN 'own'
            ELSE 'diff'
          END AS mode
   FROM points
@@ -479,7 +531,8 @@ WITH points AS (
     AND "timestamp" <= to_timestamp_nanos($to)
 ), steps AS (
   SELECT bounds, "timestamp", temporality, start_timestamp, "count", "sum",
-         LAG("count") OVER w AS prev_count, LAG("sum") OVER w AS prev_sum
+         LAG("count") OVER w AS prev_count, LAG("sum") OVER w AS prev_sum,
+         LAG(bounds) OVER w AS prev_bounds
   FROM points
   WINDOW w AS (PARTITION BY series_id, start_timestamp ORDER BY "timestamp")
 )
@@ -487,7 +540,9 @@ SELECT bounds,
   SUM(CASE
     WHEN temporality = 1 THEN "sum"
     WHEN prev_count IS NULL AND start_timestamp IS NULL THEN 0
-    WHEN prev_count IS NULL OR "count" < prev_count THEN "sum"
+    WHEN prev_count IS NULL THEN "sum"
+    WHEN bounds IS DISTINCT FROM prev_bounds THEN 0
+    WHEN "count" < prev_count THEN "sum"
     ELSE "sum" - prev_sum
   END) AS total
 FROM steps
@@ -524,6 +579,28 @@ in the second bucket and 50 at 20; and, after the restart at 25, 1 and
 2, 2, 0 for `/c`. Series `/e` has no start time: its first point gives no
 baseline and contributes nothing, and its `count` drops at 20 (a reset),
 so that point counts in full: 1, 0, 0 and a sum of 3.
+
+### Bounds change within a run
+
+Fixture: histogram `latency_ms`, series `/f`, cumulative, start time 0
+throughout, but the bounds change from `10,100` to `20,200` at 20.
+
+| Time | Bounds | Buckets | Count | Sum | Contributes |
+|---|---|---|---|---|---|
+| 10 | `10,100` | 1, 0, 0 | 1 | 5 | 1, 0, 0 and 5 (first point, start known) |
+| 20 | `20,200` | 2, 1, 0 | 3 | 60 | nothing: `(T+10, T+20]` is unknown |
+| 30 | `20,200` | 3, 2, 1 | 6 | 400 | 1, 1, 1 and 340 (compared with 20) |
+
+Expected over `(T, T+60]`:
+
+| Bounds | Buckets | Sum |
+|---|---|---|
+| `10,100` | 1, 0, 0 | 5 |
+| `20,200` | 1, 1, 1 | 340 |
+
+Subtracting the point at 10 from the point at 20 would mix bucket
+layouts and give 2, 2, 1 and a sum of 395 for `20,200`. Counting the
+point at 20 in full would count the observation at 10 again.
 
 ## Not covered yet
 

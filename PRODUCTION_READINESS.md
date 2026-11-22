@@ -241,7 +241,7 @@ Grouped by the `PLAN.md` milestone that closes them.
   gaps, retries, arrival order, overlapping writers, mixed temporalities,
   gauge staleness and explicit-bucket histogram merges
   ([`docs/design/metrics-semantics.md`](docs/design/metrics-semantics.md)).
-  Evidence: `crates/vraxelith-query/tests/metrics_semantics.rs` (8 tests
+  Evidence: `crates/vraxelith-query/tests/metrics_semantics.rs` (10 tests
   through ingest, flush and SQL). Query functions are PLAN step 23.
 
 ### Milestone 4: resource safety
