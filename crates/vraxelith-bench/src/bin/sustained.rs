@@ -36,6 +36,43 @@ use vraxelith_query::{QueryConfig, QueryEngine};
 use vraxelith_storage::{Engine, EngineConfig, OtlpRequest, SyncPolicy};
 
 const SEC: u64 = 1_000_000_000;
+
+/// Live heap bytes: the system allocator (glibc, as in production) wrapped
+/// with a counter, so the timeline can tell live data from memory the
+/// allocator keeps after it is freed (RSS minus live heap).
+struct Counting;
+static HEAP_LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if !p.is_null() {
+            HEAP_LIVE.fetch_add(l.size() as i64, Relaxed);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if !p.is_null() {
+            HEAP_LIVE.fetch_add(l.size() as i64, Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, l) };
+        HEAP_LIVE.fetch_sub(l.size() as i64, Relaxed);
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        if !q.is_null() {
+            HEAP_LIVE.fetch_add(n as i64 - l.size() as i64, Relaxed);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
 const TENANT: &str = "bench";
 
 #[derive(Parser, Debug, Clone, Serialize)]
@@ -86,6 +123,13 @@ struct Args {
     /// Abort when free disk space falls below this many GB.
     #[arg(long, default_value_t = 8)]
     min_free_gb: u64,
+    /// Safety stop: process RSS ceiling (GiB).
+    #[arg(long, default_value_t = 16.0)]
+    rss_limit_gib: f64,
+    /// Safety stop: minimum host MemAvailable and cgroup memory headroom
+    /// (GiB) to keep in reserve on this shared host.
+    #[arg(long, default_value_t = 6.0)]
+    reserve_gib: f64,
 }
 
 /// Records per request: logs 500 (one resource), spans 496 (62 traces of 8
@@ -126,6 +170,47 @@ fn rss_mb() -> f64 {
         })
         .map(|kb| kb / 1024.0)
         .unwrap_or(0.0)
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Host `MemAvailable` (GiB).
+fn mem_available_gib() -> f64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .map(|kb| kb * 1024.0 / GIB)
+        .unwrap_or(f64::INFINITY)
+}
+
+/// Smallest `memory.max - memory.current` over this process's cgroup (v2)
+/// and its ancestors (GiB); infinite when no limit is set.
+fn cgroup_headroom_gib() -> f64 {
+    let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return f64::INFINITY;
+    };
+    let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return f64::INFINITY;
+    };
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    let mut best = f64::INFINITY;
+    loop {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        if let (Some(max), Some(cur)) = (read("memory.max"), read("memory.current"))
+            && let (Ok(max), Ok(cur)) = (max.trim().parse::<f64>(), cur.trim().parse::<f64>())
+        {
+            best = best.min((max - cur) / GIB);
+        }
+        if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+            break;
+        }
+    }
+    best
 }
 
 fn free_gb(p: &std::path::Path) -> u64 {
@@ -287,6 +372,7 @@ struct Sample {
     ack_ms_max: f64,
     query_ms_max: f64,
     memtable_bytes: u64,
+    heap_live_mb: f64,
     flushes: u64,
     flushed_rows: u64,
     compactions: u64,
@@ -297,6 +383,8 @@ struct Sample {
     rss_mb: f64,
     cpu_seconds: f64,
     free_gb: u64,
+    mem_available_gib: f64,
+    cgroup_headroom_gib: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -325,6 +413,9 @@ struct StepResult {
     window_queries: usize,
     query_mismatches: Vec<String>,
     rss_mb_max: f64,
+    rss_mb_end: f64,
+    heap_live_mb_max: f64,
+    heap_live_mb_end: f64,
     memtable_mb_start: f64,
     memtable_mb_end: f64,
     memtable_mb_max: f64,
@@ -337,6 +428,8 @@ struct StepResult {
     segments_end: u64,
     segments_late_growth: i64,
     cpu_seconds_per_million_acked: f64,
+    /// Set when a safety stop ended the step early.
+    safety_stop: Option<String>,
     verdict: Verdict,
 }
 
@@ -358,6 +451,8 @@ struct Report {
     workload: serde_json::Value,
     criteria: serde_json::Value,
     fixtures: Vec<Fixture>,
+    headroom_before_start: serde_json::Value,
+    safety_stop: Option<String>,
     steps: Vec<StepResult>,
     timeline: Vec<Sample>,
 }
@@ -402,6 +497,18 @@ async fn main() -> anyhow::Result<()> {
         "signal shares must add up to 1"
     );
 
+    let pre = serde_json::json!({
+        "mem_available_gib": mem_available_gib(),
+        "cgroup_headroom_gib": Some(cgroup_headroom_gib()).filter(|h| h.is_finite()),
+        "free_disk_gb": free_gb(std::path::Path::new(".")),
+    });
+    eprintln!("headroom before start: {pre}");
+    anyhow::ensure!(
+        mem_available_gib() >= args.rss_limit_gib + args.reserve_gib
+            && cgroup_headroom_gib() >= args.rss_limit_gib + args.reserve_gib,
+        "not enough memory headroom to start: need {} GiB (RSS ceiling + reserve): {pre}",
+        args.rss_limit_gib + args.reserve_gib
+    );
     let mut cfg = EngineConfig::new(&args.dir);
     cfg.wal_sync = SyncPolicy::Always;
     let mem_limit = cfg.memtable_hard_limit_bytes;
@@ -426,7 +533,11 @@ async fn main() -> anyhow::Result<()> {
 
     // Sampler (own thread: keeps sampling if the runtime is saturated).
     let timeline: Arc<Mutex<Vec<Sample>>> = Arc::default();
+    let abort: Arc<Mutex<Option<String>>> = Arc::default();
+    let aborted = Arc::new(AtomicBool::new(false));
     let sampler = {
+        let (abort, aborted) = (abort.clone(), aborted.clone());
+        let (rss_limit, reserve) = (args.rss_limit_gib, args.reserve_gib);
         let (engine, c, stop, step, offered, timeline) = (
             engine.clone(),
             c.clone(),
@@ -455,6 +566,7 @@ async fn main() -> anyhow::Result<()> {
                         ack_ms_max: c.ack_max_us.swap(0, Relaxed) as f64 / 1e3,
                         query_ms_max: c.query_max_us.swap(0, Relaxed) as f64 / 1e3,
                         memtable_bytes: st.memtable_bytes,
+                        heap_live_mb: HEAP_LIVE.load(Relaxed) as f64 / 1e6,
                         flushes: st.flushes,
                         flushed_rows: st.flushed_rows,
                         compactions: st.compactions,
@@ -465,7 +577,32 @@ async fn main() -> anyhow::Result<()> {
                         rss_mb: rss_mb(),
                         cpu_seconds: cpu_seconds(),
                         free_gb: free_gb(&dir),
+                        mem_available_gib: mem_available_gib(),
+                        cgroup_headroom_gib: Some(cgroup_headroom_gib()).filter(|h| h.is_finite()),
                     };
+                    let rss_gib = sample.rss_mb * 1e6 / GIB;
+                    let reason = if rss_gib > rss_limit {
+                        Some(format!(
+                            "process RSS {rss_gib:.1} GiB above the {rss_limit} GiB ceiling"
+                        ))
+                    } else if sample.mem_available_gib < reserve {
+                        Some(format!(
+                            "host MemAvailable {:.1} GiB below the {reserve} GiB reserve",
+                            sample.mem_available_gib
+                        ))
+                    } else if sample.cgroup_headroom_gib.is_some_and(|h| h < reserve) {
+                        Some(format!("cgroup headroom below the {reserve} GiB reserve"))
+                    } else {
+                        None
+                    };
+                    if let Some(r) = reason {
+                        let mut a = abort.lock().unwrap();
+                        if a.is_none() {
+                            eprintln!("SAFETY STOP at {:.1} s: {r}", sample.t_s);
+                            *a = Some(format!("{r} (t = {:.1} s)", sample.t_s));
+                        }
+                        aborted.store(true, Relaxed);
+                    }
                     timeline.lock().unwrap().push(sample);
                     std::thread::sleep(every);
                 }
@@ -495,7 +632,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
                 let Some(fx) = fx else {
-                    tokio::time::sleep(pause).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let s = step.load(Relaxed) as usize;
@@ -539,7 +676,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 i += 1;
-                tokio::time::sleep(pause).await;
+                let until = Instant::now() + pause;
+                while !stop.load(Relaxed) && Instant::now() < until {
+                    tokio::time::sleep(pause.min(Duration::from_millis(100))).await;
+                }
             }
         })
     };
@@ -591,12 +731,13 @@ async fn main() -> anyhow::Result<()> {
         let cpu0 = cpu_seconds();
         // Generator: dedicated thread, fixed schedule per signal.
         let generator = {
-            let (c, logs, pool, rt, engine) = (
+            let (c, logs, pool, rt, engine, aborted) = (
                 c.clone(),
                 logs.clone(),
                 pool.clone(),
                 rt.clone(),
                 engine.clone(),
+                aborted.clone(),
             );
             let shares = [args.logs_share, args.spans_share, args.metrics_share];
             let (dur, max_inflight) = (Duration::from_secs(args.step_seconds), args.max_inflight);
@@ -615,7 +756,7 @@ async fn main() -> anyhow::Result<()> {
                     let mut next = [0u64; 3];
                     loop {
                         let el = start.elapsed();
-                        if el >= dur {
+                        if el >= dur || aborted.load(Relaxed) {
                             break;
                         }
                         for (k, sig) in Sig::ALL.iter().enumerate() {
@@ -725,10 +866,15 @@ async fn main() -> anyhow::Result<()> {
             res.segments_end,
             res.verdict.stable
         );
+        if let Some(r) = abort.lock().unwrap().clone() {
+            res.safety_stop = Some(r);
+            res.verdict.stable = false;
+        }
         let stable = res.verdict.stable;
+        let stop_now = res.safety_stop.is_some();
         steps.push(res);
         failures = if stable { 0 } else { failures + 1 };
-        if failures >= args.stop_after_failures {
+        if stop_now || failures >= args.stop_after_failures {
             break;
         }
     }
@@ -738,7 +884,11 @@ async fn main() -> anyhow::Result<()> {
     offered.store(0, Relaxed);
     current_step.store(ran as u64, Relaxed);
     let drain_start = t0.elapsed().as_secs_f64();
-    tokio::time::sleep(Duration::from_secs(args.drain_seconds)).await;
+    // After a safety stop, end at once instead of draining.
+    let until = Instant::now() + Duration::from_secs(args.drain_seconds);
+    while Instant::now() < until && !aborted.load(Relaxed) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let drain_end = t0.elapsed().as_secs_f64();
     stop.store(true, Relaxed);
     querier.await?;
@@ -780,7 +930,8 @@ async fn main() -> anyhow::Result<()> {
             "timestamps": "1 - late_fraction of requests: the minute before the step plus the step; late_fraction: 5-55 minutes before the step",
             "engine": format!("EngineConfig defaults (sync=always, synced watermark, partition 1 h, memtable flush {} MiB per stream, hard limit {} MiB, compaction min_segments {}), run_maintenance(1 s)", flush_bytes >> 20, mem_limit >> 20, min_segments),
             "queries": "back to back with query_pause_ms between pairs: QueryEngine::trace(fixture trace id) expecting 8 spans; SELECT count(*) FROM logs WHERE service_name = fixture AND timestamp in [from, to) expecting 200",
-            "harness_overhead": "each send clones a pooled request (the clone runs on the engine's runtime)",
+            "harness_overhead": "each send clones a pooled request (the clone runs on the engine's runtime); every allocation updates one shared live-heap counter",
+            "allocator": std::env::var("MALLOC_ARENA_MAX").map(|v| format!("glibc, MALLOC_ARENA_MAX={v}")).unwrap_or_else(|_| "glibc defaults".into()),
             "drain": drain,
         }),
         criteria: serde_json::json!({
@@ -791,8 +942,11 @@ async fn main() -> anyhow::Result<()> {
             "compaction_keeping_up": "live segments grow by at most 2 x min_segments x 3 streams over the last two thirds of the step",
             "queries_correct": "every fixture query returned the expected count",
             "stable": "all of the above",
+            "safety_stop": format!("the run ends at once (no drain) if process RSS exceeds {} GiB, or host MemAvailable or cgroup headroom falls below {} GiB; a run starts only with at least {} GiB of both", args.rss_limit_gib, args.reserve_gib, args.rss_limit_gib + args.reserve_gib),
         }),
         fixtures: fixtures.lock().unwrap().clone(),
+        headroom_before_start: pre.clone(),
+        safety_stop: abort.lock().unwrap().clone(),
         args: args.clone(),
         steps,
         timeline,
@@ -866,6 +1020,9 @@ fn summarize_step(
         window_queries: wq.len(),
         query_mismatches: mismatches.clone(),
         rss_mb_max: 0.0,
+        rss_mb_end: 0.0,
+        heap_live_mb_max: 0.0,
+        heap_live_mb_end: 0.0,
         memtable_mb_start: 0.0,
         memtable_mb_end: now.0 as f64 / 1e6,
         memtable_mb_max: 0.0,
@@ -876,6 +1033,7 @@ fn summarize_step(
         segments_end: 0,
         segments_late_growth: 0,
         cpu_seconds_per_million_acked: cpu / (acked_in_step as f64 / 1e6).max(1e-9),
+        safety_stop: None,
         verdict: Verdict {
             generator_kept_up: not_sent == 0 && lag_p99 <= 50.0,
             acknowledged_offered: acked_frac >= 0.98
@@ -908,6 +1066,9 @@ fn apply_timeline(
     let first = pts[0];
     let last = pts[pts.len() - 1];
     s.rss_mb_max = pts.iter().map(|x| x.rss_mb).fold(0.0, f64::max);
+    s.rss_mb_end = last.rss_mb;
+    s.heap_live_mb_max = pts.iter().map(|x| x.heap_live_mb).fold(0.0, f64::max);
+    s.heap_live_mb_end = last.heap_live_mb;
     s.memtable_mb_start = first.memtable_bytes as f64 / 1e6;
     s.memtable_mb_end = last.memtable_bytes as f64 / 1e6;
     s.memtable_mb_max = pts.iter().map(|x| x.memtable_bytes).max().unwrap_or(0) as f64 / 1e6;
@@ -938,5 +1099,6 @@ fn apply_timeline(
         && v.no_backpressure
         && v.memtable_not_growing
         && v.compaction_keeping_up
-        && v.queries_correct;
+        && v.queries_correct
+        && s.safety_stop.is_none();
 }
