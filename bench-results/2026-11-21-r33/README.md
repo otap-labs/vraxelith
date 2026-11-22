@@ -102,7 +102,8 @@ Raw results: `raw/*.json` (one per run), `raw/*.log`, `raw/runs.log`,
      record (fitted from the batch 50 and 500 runs: span requests hold 48
      and 496 spans, log requests 50 and 500 records). It dominates at
      batch 50.
-   - The sampled profile (`new-profile`, coverage 70-83%) agrees:
+   - The sampled profile (`new-profile`, coverage 70-83%; potentially
+     affected by cleanup, superseded by the matched profiles below) agrees:
      conversion 10-18% of samples at batch 500 and 21-27% at batch 50;
      flush (sort, Parquet encode, zstd, other) 25-53%.
    - **Harness artifact:** 8-15% of samples are the harness cloning each
@@ -134,3 +135,100 @@ Raw results: `raw/*.json` (one per run), `raw/*.log`, `raw/runs.log`,
 - The sampled profile loses 17-30% of samples (coalesced `SIGPROF`); use
   shares, not absolute counts.
 - In-process only (no gRPC decode or network), one machine.
+
+## Follow-up: concurrency 32 and matched profiles (2026-11-21, 22:09-22:31)
+
+Additional builds and commands:
+
+| Name | Source | Notes |
+|---|---|---|
+| `base-profile` | `4f3fb7b` + this harness, `--features profile` | Built from `.tmp/r33/wt-base` like `base` |
+
+```bash
+CONC=32 BATCHES=500 bench-results/2026-11-21-r33/run.sh full 3 diag nowm
+bench-results/2026-11-21-r33/run.sh matched 3 base-profile new-profile
+```
+
+`run.sh` now also logs, per run, all writes to the device
+(`disk_written_mb`, this run's included) and the change in free space after
+the run's data is deleted (`free_delta_mb`). Before each set, a 30 s idle
+check wrote 1-3 MB with no change in free space; during the runs
+`free_delta_mb` stayed between -8 and +1 MB (the run's own result files).
+The disk was quiet.
+
+### Concurrency 32, batch 500: `diag` vs `nowm`
+
+Medians of 3 alternating runs (ranges in [`summary.md`](summary.md)).
+
+| Signal | Concurrency | `diag` rec/s | `nowm` rec/s | Gap | Request p99 ms (`diag` / `nowm`) | Records per group commit (`diag` / `nowm`) |
+|---|---|---|---|---|---|---|
+| spans | 8 | 221,841 | 299,517 | +35% | 32.1 / 26.0 | 4.0 / 3.9 |
+| spans | 32 | 448,770 | 513,280 | +14% | 49.9 / 43.8 | 11.0 / 9.1 |
+| logs | 8 | 210,903 | 288,860 | +37% | 32.3 / 28.3 | 4.0 / 4.0 |
+| logs | 32 | 524,280 | 626,872 | +20% | 55.0 / 42.1 | 14.9 / 13.9 |
+| metrics | 8 | 134,670 | 189,960 | +41% | 32.7 / 26.9 | 4.0 / 4.0 |
+| metrics | 32 | 442,401 | 550,458 | +24% | 40.1 / 35.2 | 15.9 / 15.5 |
+
+- **The gap narrows but does not close.** At 32 writers the watermark sync
+  still costs 14-24% of throughput, and adds 5-13 ms to the request p99.
+- **Group batching explains the narrowing.** With more writers, each group
+  commit carries 9-16 records instead of 4, so one watermark sync is shared
+  by more records. The slower `diag` commit cycle (data sync 7.0-8.8 ms
+  plus watermark 2.6-2.7 ms) collects slightly larger groups than `nowm`,
+  which offsets part of its cost. Throughput still equals group size times
+  sync rate: for spans, 11.0 x 82 syncs/s against 9.1 x 110 syncs/s
+  predicts a ratio of 1.11; measured 1.14.
+- **Flush fell behind in both builds, but did not limit throughput here.**
+  At 32 writers memtable bytes rise through every phase in both builds
+  (spans about 80 -> 350 MB, logs 300-360 -> 590-660 MB, metrics 620-670
+  -> 780-860 MB of the 1 GiB limit), with 0-2 flushes per phase. No run had
+  a retryable rejection, so the backlog never throttled ingest: these runs
+  rule out a flush cap as the cause of the narrowing. In longer runs the
+  backlog would reach the limit and flush would then cap both builds; the
+  3-6 s phases cannot show at what rate.
+- CPU per record is much higher at 32 writers (spans about 18 vs 10 CPU s
+  per million records) in both builds; not investigated here.
+
+### Matched CPU profiles: `4f3fb7b` vs `fef7106`
+
+Same settings (`sync=always`, 8 tasks, full data, 99 Hz), 3 alternating
+runs per build and batch, quiet disk, coverage 72-89%. CPU per million
+records by category is the sampled share times the measured phase CPU
+(tables in [`summary.md`](summary.md)). Medians, spans and logs:
+
+| Batch | Signal | Total | Conversion | Flush (sort, encode, zstd, other) | WAL payload encode | WAL writer | Request clone (harness) + drop |
+|---|---|---|---|---|---|---|---|
+| 500 | spans | 8.11 -> 10.50 (+2.39) | +0.17 | +1.21 | +0.35 | +0.12 | +0.81 |
+| 500 | logs | 6.79 -> 8.65 (+1.86) | +0.30 | +0.75 | +0.26 | +0.06 | +0.47 |
+| 50 | spans | 19.34 -> 23.20 (+3.86) | +3.55 | -1.56 | +0.17 | +0.27 | +1.91 |
+| 50 | logs | 15.13 -> 18.83 (+3.70) | +1.86 | -1.27 | +0.28 | +0.67 | +2.48 |
+
+- **Batch 50: conversion is the main increase** (spans 3.29 -> 6.84,
+  logs 2.20 -> 4.06 CPU s per million records), consistent with the
+  per-request fixed cost of the 3B converter (typed attributes, complete
+  resource and scope columns). Fewer, larger flushes after the accounting
+  fix save 1.3-1.6.
+- **Batch 500: the increase is spread out.** Flush (mostly sort and
+  "other", which includes concat and split) +0.75 to +1.21, conversion
+  +0.17 to +0.30, WAL payload encoding +0.26 to +0.35.
+- **Identical code also got slower.** The harness clone and the drop of the
+  same request objects (identical bytes in both builds; the generator did
+  not change) cost 0.5-2.5 CPU s per million records more in `fef7106`.
+  That part of the residual is not new code; peak RSS is the same at batch
+  500 (1.65-1.73 GB in both builds), so memory size alone does not explain
+  it. The cause (allocator state, cache or TLB effects of larger
+  memtables, or CPU contention) is not identified by these runs.
+- The metrics phase rose 2% (batch 500) and 16% (batch 50); conversion
+  +0.13 to +0.41.
+
+### Earlier profile: potentially affected by cleanup
+
+During `full-new-profile-b50-1` free space on the disk rose by about 13 GB
+(33 -> 46 GB, `raw/runs.log`): a large deletion by another process
+overlapped the run. The quiet-disk repeat (`matched-new-profile-b50-*`)
+confirms that its spans and logs totals were within 5% (22.91 vs 23.11-24.04
+and 19.75 vs 17.87-19.26 CPU s per million records), but its metrics phase,
+the last one, was 42% higher (12.46 vs 8.71-9.21). Treat the earlier
+profile tables, and finding 4's sampled shares, as superseded by the matched
+profiles; the exact thread-CPU timers of finding 4 come from the `diag`
+runs, which did not overlap the cleanup.

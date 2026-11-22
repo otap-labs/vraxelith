@@ -1,0 +1,5699 @@
+{
+  "args": {
+    "dir": "/home/labhas/personal/vraxelith/.tmp/r33/data/matched-base-profile-b50-3",
+    "traces": 100000,
+    "spans_per_trace": 8,
+    "logs": 1000000,
+    "metric_series": 2000,
+    "metric_points": 60,
+    "batch": 50,
+    "concurrency": 8,
+    "sync": "always",
+    "hours": 6,
+    "queries": 10,
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-21-r33/raw/matched-base-profile-b50-3.json",
+    "sample_ms": 100,
+    "profile_hz": 99
+  },
+  "environment": {
+    "cpus": 16,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "mem_total_kb": 32841584,
+    "git_commit": "4f3fb7b",
+    "profile": "release"
+  },
+  "ingest": [
+    {
+      "signal": "spans",
+      "records": 800016,
+      "requests": 16667,
+      "otlp_bytes": 128112366,
+      "wall_seconds": 25.878470841,
+      "records_per_second": 30914.345940893534,
+      "otlp_mb_per_second": 4.950538491518128,
+      "cpu_seconds": 15.474082,
+      "cpu_seconds_per_million_records": 19.342215655686886,
+      "request_latency_ms_p50": 10.78829,
+      "request_latency_ms_p99": 26.675921,
+      "retries": 0,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "backpressure_rejections": 0,
+      "memtable_bytes_end": 11300616,
+      "memtable_bytes_max": 88035444
+    },
+    {
+      "signal": "logs",
+      "records": 1000000,
+      "requests": 20000,
+      "otlp_bytes": 179625818,
+      "wall_seconds": 29.677095226,
+      "records_per_second": 33696.02019283557,
+      "otlp_mb_per_second": 6.052675190482607,
+      "cpu_seconds": 15.899812999999998,
+      "cpu_seconds_per_million_records": 15.899812999999998,
+      "request_latency_ms_p50": 10.666789,
+      "request_latency_ms_p99": 24.836007,
+      "retries": 0,
+      "flushes": 33,
+      "flushed_rows": 976800,
+      "backpressure_rejections": 0,
+      "memtable_bytes_end": 63990920,
+      "memtable_bytes_max": 94519776
+    },
+    {
+      "signal": "metrics",
+      "records": 600000,
+      "requests": 2000,
+      "otlp_bytes": 57736134,
+      "wall_seconds": 3.661945052,
+      "records_per_second": 163847.35201646603,
+      "otlp_mb_per_second": 15.766521119279755,
+      "cpu_seconds": 4.725453000000002,
+      "cpu_seconds_per_million_records": 7.875755000000003,
+      "request_latency_ms_p50": 12.585104,
+      "request_latency_ms_p99": 31.139459000000002,
+      "retries": 0,
+      "flushes": 8,
+      "flushed_rows": 453600,
+      "backpressure_rejections": 0,
+      "memtable_bytes_end": 237488584,
+      "memtable_bytes_max": 300061512
+    }
+  ],
+  "timeline": [
+    {
+      "t_ms": 0,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.017262
+    },
+    {
+      "t_ms": 100,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.11599799999999999
+    },
+    {
+      "t_ms": 201,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.21625299999999997
+    },
+    {
+      "t_ms": 303,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.320583
+    },
+    {
+      "t_ms": 403,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.419412
+    },
+    {
+      "t_ms": 504,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.519225
+    },
+    {
+      "t_ms": 606,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.623165
+    },
+    {
+      "t_ms": 707,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.723298
+    },
+    {
+      "t_ms": 808,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.823099
+    },
+    {
+      "t_ms": 909,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 0.9231720000000001
+    },
+    {
+      "t_ms": 1011,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 1.027292
+    },
+    {
+      "t_ms": 1111,
+      "phase": "spans",
+      "memtable_bytes": 0,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 0,
+      "cpu_seconds": 1.1273840000000002
+    },
+    {
+      "t_ms": 1212,
+      "phase": "spans",
+      "memtable_bytes": 4556700,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 816,
+      "cpu_seconds": 1.219361
+    },
+    {
+      "t_ms": 1313,
+      "phase": "spans",
+      "memtable_bytes": 19138140,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 4656,
+      "cpu_seconds": 1.2779989999999999
+    },
+    {
+      "t_ms": 1414,
+      "phase": "spans",
+      "memtable_bytes": 32079168,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 8064,
+      "cpu_seconds": 1.3296139999999999
+    },
+    {
+      "t_ms": 1515,
+      "phase": "spans",
+      "memtable_bytes": 45384732,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 11568,
+      "cpu_seconds": 1.382318
+    },
+    {
+      "t_ms": 1617,
+      "phase": "spans",
+      "memtable_bytes": 58508028,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 15024,
+      "cpu_seconds": 1.43408
+    },
+    {
+      "t_ms": 1718,
+      "phase": "spans",
+      "memtable_bytes": 71449056,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 18432,
+      "cpu_seconds": 1.4980760000000002
+    },
+    {
+      "t_ms": 1820,
+      "phase": "spans",
+      "memtable_bytes": 83114208,
+      "flushes": 0,
+      "flushed_rows": 0,
+      "ingested_rows": 21504,
+      "cpu_seconds": 1.61219
+    },
+    {
+      "t_ms": 1922,
+      "phase": "spans",
+      "memtable_bytes": 26246592,
+      "flushes": 1,
+      "flushed_rows": 17712,
+      "ingested_rows": 24240,
+      "cpu_seconds": 1.651802
+    },
+    {
+      "t_ms": 2023,
+      "phase": "spans",
+      "memtable_bytes": 37911744,
+      "flushes": 1,
+      "flushed_rows": 17712,
+      "ingested_rows": 27312,
+      "cpu_seconds": 1.681821
+    },
+    {
+      "t_ms": 2124,
+      "phase": "spans",
+      "memtable_bytes": 52310916,
+      "flushes": 1,
+      "flushed_rows": 17712,
+      "ingested_rows": 31104,
+      "cpu_seconds": 1.712066
+    },
+    {
+      "t_ms": 2225,
+      "phase": "spans",
+      "memtable_bytes": 64158336,
+      "flushes": 1,
+      "flushed_rows": 17712,
+      "ingested_rows": 34224,
+      "cpu_seconds": 1.809291
+    },
+    {
+      "t_ms": 2326,
+      "phase": "spans",
+      "memtable_bytes": 77828436,
+      "flushes": 1,
+      "flushed_rows": 17712,
+      "ingested_rows": 38064,
+      "cpu_seconds": 1.928879
+    },
+    {
+      "t_ms": 2427,
+      "phase": "spans",
+      "memtable_bytes": 88035444,
+      "flushes": 1,
+      "flushed_rows": 17712,
+      "ingested_rows": 40512,
+      "cpu_seconds": 2.0127639999999998
+    },
+    {
+      "t_ms": 2528,
+      "phase": "spans",
+      "memtable_bytes": 32808240,
+      "flushes": 2,
+      "flushed_rows": 35424,
+      "ingested_rows": 43824,
+      "cpu_seconds": 2.052556
+    },
+    {
+      "t_ms": 2629,
+      "phase": "spans",
+      "memtable_bytes": 46478340,
+      "flushes": 2,
+      "flushed_rows": 35424,
+      "ingested_rows": 47280,
+      "cpu_seconds": 2.079458
+    },
+    {
+      "t_ms": 2730,
+      "phase": "spans",
+      "memtable_bytes": 59601636,
+      "flushes": 2,
+      "flushed_rows": 35424,
+      "ingested_rows": 50736,
+      "cpu_seconds": 2.1092760000000004
+    },
+    {
+      "t_ms": 2832,
+      "phase": "spans",
+      "memtable_bytes": 74547612,
+      "flushes": 2,
+      "flushed_rows": 35424,
+      "ingested_rows": 54720,
+      "cpu_seconds": 2.190744
+    },
+    {
+      "t_ms": 2934,
+      "phase": "spans",
+      "memtable_bytes": 17133192,
+      "flushes": 3,
+      "flushed_rows": 53136,
+      "ingested_rows": 57264,
+      "cpu_seconds": 2.255813
+    },
+    {
+      "t_ms": 3034,
+      "phase": "spans",
+      "memtable_bytes": 31714632,
+      "flushes": 3,
+      "flushed_rows": 53136,
+      "ingested_rows": 61104,
+      "cpu_seconds": 2.292113
+    },
+    {
+      "t_ms": 3135,
+      "phase": "spans",
+      "memtable_bytes": 43926588,
+      "flushes": 3,
+      "flushed_rows": 53136,
+      "ingested_rows": 64560,
+      "cpu_seconds": 2.3353450000000002
+    },
+    {
+      "t_ms": 3237,
+      "phase": "spans",
+      "memtable_bytes": 58508028,
+      "flushes": 3,
+      "flushed_rows": 53136,
+      "ingested_rows": 68160,
+      "cpu_seconds": 2.428083
+    },
+    {
+      "t_ms": 3338,
+      "phase": "spans",
+      "memtable_bytes": 72907200,
+      "flushes": 3,
+      "flushed_rows": 53136,
+      "ingested_rows": 72000,
+      "cpu_seconds": 2.5103609999999996
+    },
+    {
+      "t_ms": 3439,
+      "phase": "spans",
+      "memtable_bytes": 14581440,
+      "flushes": 4,
+      "flushed_rows": 70848,
+      "ingested_rows": 74304,
+      "cpu_seconds": 2.585779
+    },
+    {
+      "t_ms": 3540,
+      "phase": "spans",
+      "memtable_bytes": 29162880,
+      "flushes": 4,
+      "flushed_rows": 70848,
+      "ingested_rows": 78144,
+      "cpu_seconds": 2.631019
+    },
+    {
+      "t_ms": 3641,
+      "phase": "spans",
+      "memtable_bytes": 42286176,
+      "flushes": 4,
+      "flushed_rows": 70848,
+      "ingested_rows": 81600,
+      "cpu_seconds": 2.664044
+    },
+    {
+      "t_ms": 3743,
+      "phase": "spans",
+      "memtable_bytes": 56138544,
+      "flushes": 4,
+      "flushed_rows": 70848,
+      "ingested_rows": 85248,
+      "cpu_seconds": 2.699834
+    },
+    {
+      "t_ms": 3843,
+      "phase": "spans",
+      "memtable_bytes": 69990912,
+      "flushes": 4,
+      "flushed_rows": 70848,
+      "ingested_rows": 88896,
+      "cpu_seconds": 2.747472
+    },
+    {
+      "t_ms": 3944,
+      "phase": "spans",
+      "memtable_bytes": 81656064,
+      "flushes": 4,
+      "flushed_rows": 70848,
+      "ingested_rows": 91968,
+      "cpu_seconds": 2.854238
+    },
+    {
+      "t_ms": 4045,
+      "phase": "spans",
+      "memtable_bytes": 27522468,
+      "flushes": 5,
+      "flushed_rows": 88560,
+      "ingested_rows": 95424,
+      "cpu_seconds": 2.978509
+    },
+    {
+      "t_ms": 4147,
+      "phase": "spans",
+      "memtable_bytes": 40645764,
+      "flushes": 5,
+      "flushed_rows": 88560,
+      "ingested_rows": 98880,
+      "cpu_seconds": 3.1174280000000003
+    },
+    {
+      "t_ms": 4247,
+      "phase": "spans",
+      "memtable_bytes": 50852772,
+      "flushes": 5,
+      "flushed_rows": 88560,
+      "ingested_rows": 101568,
+      "cpu_seconds": 3.194213
+    },
+    {
+      "t_ms": 4348,
+      "phase": "spans",
+      "memtable_bytes": 62517924,
+      "flushes": 5,
+      "flushed_rows": 88560,
+      "ingested_rows": 104640,
+      "cpu_seconds": 3.2250110000000003
+    },
+    {
+      "t_ms": 4449,
+      "phase": "spans",
+      "memtable_bytes": 74183076,
+      "flushes": 5,
+      "flushed_rows": 88560,
+      "ingested_rows": 107712,
+      "cpu_seconds": 3.3043440000000004
+    },
+    {
+      "t_ms": 4550,
+      "phase": "spans",
+      "memtable_bytes": 14945976,
+      "flushes": 6,
+      "flushed_rows": 106272,
+      "ingested_rows": 109824,
+      "cpu_seconds": 3.358099
+    },
+    {
+      "t_ms": 4651,
+      "phase": "spans",
+      "memtable_bytes": 26064324,
+      "flushes": 6,
+      "flushed_rows": 106272,
+      "ingested_rows": 112896,
+      "cpu_seconds": 3.388002
+    },
+    {
+      "t_ms": 4753,
+      "phase": "spans",
+      "memtable_bytes": 37547208,
+      "flushes": 6,
+      "flushed_rows": 106272,
+      "ingested_rows": 115776,
+      "cpu_seconds": 3.427112
+    },
+    {
+      "t_ms": 4854,
+      "phase": "spans",
+      "memtable_bytes": 49941432,
+      "flushes": 6,
+      "flushed_rows": 106272,
+      "ingested_rows": 119040,
+      "cpu_seconds": 3.4673089999999998
+    },
+    {
+      "t_ms": 4956,
+      "phase": "spans",
+      "memtable_bytes": 61606584,
+      "flushes": 6,
+      "flushed_rows": 106272,
+      "ingested_rows": 122112,
+      "cpu_seconds": 3.501936
+    },
+    {
+      "t_ms": 5056,
+      "phase": "spans",
+      "memtable_bytes": 75458952,
+      "flushes": 6,
+      "flushed_rows": 106272,
+      "ingested_rows": 125760,
+      "cpu_seconds": 3.596807
+    },
+    {
+      "t_ms": 5158,
+      "phase": "spans",
+      "memtable_bytes": 17679996,
+      "flushes": 7,
+      "flushed_rows": 123984,
+      "ingested_rows": 128256,
+      "cpu_seconds": 3.656067
+    },
+    {
+      "t_ms": 5259,
+      "phase": "spans",
+      "memtable_bytes": 30803292,
+      "flushes": 7,
+      "flushed_rows": 123984,
+      "ingested_rows": 131712,
+      "cpu_seconds": 3.686408
+    },
+    {
+      "t_ms": 5360,
+      "phase": "spans",
+      "memtable_bytes": 43197516,
+      "flushes": 7,
+      "flushed_rows": 123984,
+      "ingested_rows": 134976,
+      "cpu_seconds": 3.723048
+    },
+    {
+      "t_ms": 5461,
+      "phase": "spans",
+      "memtable_bytes": 55591740,
+      "flushes": 7,
+      "flushed_rows": 123984,
+      "ingested_rows": 138240,
+      "cpu_seconds": 3.758845
+    },
+    {
+      "t_ms": 5562,
+      "phase": "spans",
+      "memtable_bytes": 69444108,
+      "flushes": 7,
+      "flushed_rows": 123984,
+      "ingested_rows": 141888,
+      "cpu_seconds": 3.8081959999999997
+    },
+    {
+      "t_ms": 5664,
+      "phase": "spans",
+      "memtable_bytes": 80380188,
+      "flushes": 7,
+      "flushed_rows": 123984,
+      "ingested_rows": 144768,
+      "cpu_seconds": 3.9124149999999998
+    },
+    {
+      "t_ms": 5765,
+      "phase": "spans",
+      "memtable_bytes": 25517520,
+      "flushes": 8,
+      "flushed_rows": 141696,
+      "ingested_rows": 148032,
+      "cpu_seconds": 3.95833
+    },
+    {
+      "t_ms": 5866,
+      "phase": "spans",
+      "memtable_bytes": 40098960,
+      "flushes": 8,
+      "flushed_rows": 141696,
+      "ingested_rows": 151872,
+      "cpu_seconds": 3.992036
+    },
+    {
+      "t_ms": 5967,
+      "phase": "spans",
+      "memtable_bytes": 51035040,
+      "flushes": 8,
+      "flushed_rows": 141696,
+      "ingested_rows": 154944,
+      "cpu_seconds": 4.024865999999999
+    },
+    {
+      "t_ms": 6068,
+      "phase": "spans",
+      "memtable_bytes": 66345552,
+      "flushes": 8,
+      "flushed_rows": 141696,
+      "ingested_rows": 158784,
+      "cpu_seconds": 4.063389
+    },
+    {
+      "t_ms": 6170,
+      "phase": "spans",
+      "memtable_bytes": 78739776,
+      "flushes": 8,
+      "flushed_rows": 141696,
+      "ingested_rows": 162048,
+      "cpu_seconds": 4.165150000000001
+    },
+    {
+      "t_ms": 6272,
+      "phase": "spans",
+      "memtable_bytes": 23877108,
+      "flushes": 9,
+      "flushed_rows": 159408,
+      "ingested_rows": 165456,
+      "cpu_seconds": 4.275303
+    },
+    {
+      "t_ms": 6373,
+      "phase": "spans",
+      "memtable_bytes": 38458548,
+      "flushes": 9,
+      "flushed_rows": 159408,
+      "ingested_rows": 169152,
+      "cpu_seconds": 4.4106559999999995
+    },
+    {
+      "t_ms": 6474,
+      "phase": "spans",
+      "memtable_bytes": 50123700,
+      "flushes": 9,
+      "flushed_rows": 159408,
+      "ingested_rows": 172224,
+      "cpu_seconds": 4.532665
+    },
+    {
+      "t_ms": 6575,
+      "phase": "spans",
+      "memtable_bytes": 58872564,
+      "flushes": 9,
+      "flushed_rows": 159408,
+      "ingested_rows": 174528,
+      "cpu_seconds": 4.560713
+    },
+    {
+      "t_ms": 6676,
+      "phase": "spans",
+      "memtable_bytes": 69808644,
+      "flushes": 9,
+      "flushed_rows": 159408,
+      "ingested_rows": 177408,
+      "cpu_seconds": 4.5923739999999995
+    },
+    {
+      "t_ms": 6778,
+      "phase": "spans",
+      "memtable_bytes": 79286580,
+      "flushes": 9,
+      "flushed_rows": 159408,
+      "ingested_rows": 179904,
+      "cpu_seconds": 4.669669
+    },
+    {
+      "t_ms": 6878,
+      "phase": "spans",
+      "memtable_bytes": 20049480,
+      "flushes": 10,
+      "flushed_rows": 177120,
+      "ingested_rows": 182016,
+      "cpu_seconds": 4.712629
+    },
+    {
+      "t_ms": 6980,
+      "phase": "spans",
+      "memtable_bytes": 31714632,
+      "flushes": 10,
+      "flushed_rows": 177120,
+      "ingested_rows": 185088,
+      "cpu_seconds": 4.742791
+    },
+    {
+      "t_ms": 7081,
+      "phase": "spans",
+      "memtable_bytes": 43379784,
+      "flushes": 10,
+      "flushed_rows": 177120,
+      "ingested_rows": 188160,
+      "cpu_seconds": 4.773045
+    },
+    {
+      "t_ms": 7182,
+      "phase": "spans",
+      "memtable_bytes": 54315864,
+      "flushes": 10,
+      "flushed_rows": 177120,
+      "ingested_rows": 191040,
+      "cpu_seconds": 4.848292000000001
+    },
+    {
+      "t_ms": 7282,
+      "phase": "spans",
+      "memtable_bytes": 66710088,
+      "flushes": 10,
+      "flushed_rows": 177120,
+      "ingested_rows": 194304,
+      "cpu_seconds": 4.902742
+    },
+    {
+      "t_ms": 7383,
+      "phase": "spans",
+      "memtable_bytes": 81291528,
+      "flushes": 10,
+      "flushed_rows": 177120,
+      "ingested_rows": 198144,
+      "cpu_seconds": 5.034508000000001
+    },
+    {
+      "t_ms": 7485,
+      "phase": "spans",
+      "memtable_bytes": 22783500,
+      "flushes": 11,
+      "flushed_rows": 194832,
+      "ingested_rows": 200448,
+      "cpu_seconds": 5.087125
+    },
+    {
+      "t_ms": 7586,
+      "phase": "spans",
+      "memtable_bytes": 35177724,
+      "flushes": 11,
+      "flushed_rows": 194832,
+      "ingested_rows": 203712,
+      "cpu_seconds": 5.1219149999999996
+    },
+    {
+      "t_ms": 7688,
+      "phase": "spans",
+      "memtable_bytes": 47571948,
+      "flushes": 11,
+      "flushed_rows": 194832,
+      "ingested_rows": 206976,
+      "cpu_seconds": 5.152597
+    },
+    {
+      "t_ms": 7788,
+      "phase": "spans",
+      "memtable_bytes": 61424316,
+      "flushes": 11,
+      "flushed_rows": 194832,
+      "ingested_rows": 210624,
+      "cpu_seconds": 5.190458
+    },
+    {
+      "t_ms": 7889,
+      "phase": "spans",
+      "memtable_bytes": 75276684,
+      "flushes": 11,
+      "flushed_rows": 194832,
+      "ingested_rows": 214416,
+      "cpu_seconds": 5.274296
+    },
+    {
+      "t_ms": 7991,
+      "phase": "spans",
+      "memtable_bytes": 17497728,
+      "flushes": 12,
+      "flushed_rows": 212544,
+      "ingested_rows": 216768,
+      "cpu_seconds": 5.319061
+    },
+    {
+      "t_ms": 8092,
+      "phase": "spans",
+      "memtable_bytes": 31350096,
+      "flushes": 12,
+      "flushed_rows": 212544,
+      "ingested_rows": 220416,
+      "cpu_seconds": 5.35072
+    },
+    {
+      "t_ms": 8193,
+      "phase": "spans",
+      "memtable_bytes": 43744320,
+      "flushes": 12,
+      "flushed_rows": 212544,
+      "ingested_rows": 223680,
+      "cpu_seconds": 5.426291
+    },
+    {
+      "t_ms": 8293,
+      "phase": "spans",
+      "memtable_bytes": 57596688,
+      "flushes": 12,
+      "flushed_rows": 212544,
+      "ingested_rows": 227520,
+      "cpu_seconds": 5.485944
+    },
+    {
+      "t_ms": 8395,
+      "phase": "spans",
+      "memtable_bytes": 71449056,
+      "flushes": 12,
+      "flushed_rows": 212544,
+      "ingested_rows": 230976,
+      "cpu_seconds": 5.552505999999999
+    },
+    {
+      "t_ms": 8496,
+      "phase": "spans",
+      "memtable_bytes": 83114208,
+      "flushes": 12,
+      "flushed_rows": 212544,
+      "ingested_rows": 234048,
+      "cpu_seconds": 5.6477710000000005
+    },
+    {
+      "t_ms": 8597,
+      "phase": "spans",
+      "memtable_bytes": 28251540,
+      "flushes": 13,
+      "flushed_rows": 230256,
+      "ingested_rows": 237312,
+      "cpu_seconds": 5.768362
+    },
+    {
+      "t_ms": 8698,
+      "phase": "spans",
+      "memtable_bytes": 41374836,
+      "flushes": 13,
+      "flushed_rows": 230256,
+      "ingested_rows": 240768,
+      "cpu_seconds": 5.909845
+    },
+    {
+      "t_ms": 8799,
+      "phase": "spans",
+      "memtable_bytes": 49576896,
+      "flushes": 13,
+      "flushed_rows": 230256,
+      "ingested_rows": 243072,
+      "cpu_seconds": 5.979953
+    },
+    {
+      "t_ms": 8901,
+      "phase": "spans",
+      "memtable_bytes": 60330708,
+      "flushes": 13,
+      "flushed_rows": 230256,
+      "ingested_rows": 245760,
+      "cpu_seconds": 6.008775
+    },
+    {
+      "t_ms": 9001,
+      "phase": "spans",
+      "memtable_bytes": 73454004,
+      "flushes": 13,
+      "flushed_rows": 230256,
+      "ingested_rows": 249216,
+      "cpu_seconds": 6.074293
+    },
+    {
+      "t_ms": 9102,
+      "phase": "spans",
+      "memtable_bytes": 15675048,
+      "flushes": 14,
+      "flushed_rows": 247968,
+      "ingested_rows": 251712,
+      "cpu_seconds": 6.133020999999999
+    },
+    {
+      "t_ms": 9204,
+      "phase": "spans",
+      "memtable_bytes": 28798344,
+      "flushes": 14,
+      "flushed_rows": 247968,
+      "ingested_rows": 255168,
+      "cpu_seconds": 6.209219
+    },
+    {
+      "t_ms": 9305,
+      "phase": "spans",
+      "memtable_bytes": 43379784,
+      "flushes": 14,
+      "flushed_rows": 247968,
+      "ingested_rows": 259008,
+      "cpu_seconds": 6.266544
+    },
+    {
+      "t_ms": 9406,
+      "phase": "spans",
+      "memtable_bytes": 57232152,
+      "flushes": 14,
+      "flushed_rows": 247968,
+      "ingested_rows": 262656,
+      "cpu_seconds": 6.315080999999999
+    },
+    {
+      "t_ms": 9508,
+      "phase": "spans",
+      "memtable_bytes": 71084520,
+      "flushes": 14,
+      "flushed_rows": 247968,
+      "ingested_rows": 266304,
+      "cpu_seconds": 6.37954
+    },
+    {
+      "t_ms": 9608,
+      "phase": "spans",
+      "memtable_bytes": 82749672,
+      "flushes": 14,
+      "flushed_rows": 247968,
+      "ingested_rows": 269376,
+      "cpu_seconds": 6.477266999999999
+    },
+    {
+      "t_ms": 9709,
+      "phase": "spans",
+      "memtable_bytes": 29345148,
+      "flushes": 15,
+      "flushed_rows": 265680,
+      "ingested_rows": 273024,
+      "cpu_seconds": 6.5290099999999995
+    },
+    {
+      "t_ms": 9810,
+      "phase": "spans",
+      "memtable_bytes": 40463496,
+      "flushes": 15,
+      "flushed_rows": 265680,
+      "ingested_rows": 276096,
+      "cpu_seconds": 6.561426
+    },
+    {
+      "t_ms": 9912,
+      "phase": "spans",
+      "memtable_bytes": 53951328,
+      "flushes": 15,
+      "flushed_rows": 265680,
+      "ingested_rows": 279552,
+      "cpu_seconds": 6.599389
+    },
+    {
+      "t_ms": 10012,
+      "phase": "spans",
+      "memtable_bytes": 65798748,
+      "flushes": 15,
+      "flushed_rows": 265680,
+      "ingested_rows": 282624,
+      "cpu_seconds": 6.629442
+    },
+    {
+      "t_ms": 10113,
+      "phase": "spans",
+      "memtable_bytes": 75276684,
+      "flushes": 15,
+      "flushed_rows": 265680,
+      "ingested_rows": 285120,
+      "cpu_seconds": 6.710492
+    },
+    {
+      "t_ms": 10214,
+      "phase": "spans",
+      "memtable_bytes": 15310512,
+      "flushes": 16,
+      "flushed_rows": 283392,
+      "ingested_rows": 287040,
+      "cpu_seconds": 6.813006
+    },
+    {
+      "t_ms": 10316,
+      "phase": "spans",
+      "memtable_bytes": 28433808,
+      "flushes": 16,
+      "flushed_rows": 283392,
+      "ingested_rows": 290496,
+      "cpu_seconds": 6.875043
+    },
+    {
+      "t_ms": 10417,
+      "phase": "spans",
+      "memtable_bytes": 40828032,
+      "flushes": 16,
+      "flushed_rows": 283392,
+      "ingested_rows": 293760,
+      "cpu_seconds": 6.90951
+    },
+    {
+      "t_ms": 10518,
+      "phase": "spans",
+      "memtable_bytes": 53951328,
+      "flushes": 16,
+      "flushed_rows": 283392,
+      "ingested_rows": 297216,
+      "cpu_seconds": 6.94292
+    },
+    {
+      "t_ms": 10620,
+      "phase": "spans",
+      "memtable_bytes": 67074624,
+      "flushes": 16,
+      "flushed_rows": 283392,
+      "ingested_rows": 300672,
+      "cpu_seconds": 6.9829159999999995
+    },
+    {
+      "t_ms": 10722,
+      "phase": "spans",
+      "memtable_bytes": 76552560,
+      "flushes": 16,
+      "flushed_rows": 283392,
+      "ingested_rows": 303168,
+      "cpu_seconds": 7.0561620000000005
+    },
+    {
+      "t_ms": 10822,
+      "phase": "spans",
+      "memtable_bytes": 16586388,
+      "flushes": 17,
+      "flushed_rows": 301104,
+      "ingested_rows": 305088,
+      "cpu_seconds": 7.118921
+    },
+    {
+      "t_ms": 10923,
+      "phase": "spans",
+      "memtable_bytes": 29891952,
+      "flushes": 17,
+      "flushed_rows": 301104,
+      "ingested_rows": 308736,
+      "cpu_seconds": 7.258062
+    },
+    {
+      "t_ms": 11024,
+      "phase": "spans",
+      "memtable_bytes": 44291124,
+      "flushes": 17,
+      "flushed_rows": 301104,
+      "ingested_rows": 312384,
+      "cpu_seconds": 7.3990279999999995
+    },
+    {
+      "t_ms": 11126,
+      "phase": "spans",
+      "memtable_bytes": 53769060,
+      "flushes": 17,
+      "flushed_rows": 301104,
+      "ingested_rows": 314928,
+      "cpu_seconds": 7.448259
+    },
+    {
+      "t_ms": 11226,
+      "phase": "spans",
+      "memtable_bytes": 66163284,
+      "flushes": 17,
+      "flushed_rows": 301104,
+      "ingested_rows": 318144,
+      "cpu_seconds": 7.531293
+    },
+    {
+      "t_ms": 11327,
+      "phase": "spans",
+      "memtable_bytes": 79286580,
+      "flushes": 17,
+      "flushed_rows": 301104,
+      "ingested_rows": 321744,
+      "cpu_seconds": 7.661555
+    },
+    {
+      "t_ms": 11428,
+      "phase": "spans",
+      "memtable_bytes": 21507624,
+      "flushes": 18,
+      "flushed_rows": 318816,
+      "ingested_rows": 324096,
+      "cpu_seconds": 7.715823
+    },
+    {
+      "t_ms": 11530,
+      "phase": "spans",
+      "memtable_bytes": 34630920,
+      "flushes": 18,
+      "flushed_rows": 318816,
+      "ingested_rows": 327552,
+      "cpu_seconds": 7.748128
+    },
+    {
+      "t_ms": 11631,
+      "phase": "spans",
+      "memtable_bytes": 47754216,
+      "flushes": 18,
+      "flushed_rows": 318816,
+      "ingested_rows": 331008,
+      "cpu_seconds": 7.7801219999999995
+    },
+    {
+      "t_ms": 11732,
+      "phase": "spans",
+      "memtable_bytes": 60148440,
+      "flushes": 18,
+      "flushed_rows": 318816,
+      "ingested_rows": 334272,
+      "cpu_seconds": 7.812656
+    },
+    {
+      "t_ms": 11833,
+      "phase": "spans",
+      "memtable_bytes": 72542664,
+      "flushes": 18,
+      "flushed_rows": 318816,
+      "ingested_rows": 337536,
+      "cpu_seconds": 7.874878
+    },
+    {
+      "t_ms": 11935,
+      "phase": "spans",
+      "memtable_bytes": 13305564,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 339648,
+      "cpu_seconds": 7.94397
+    },
+    {
+      "t_ms": 12035,
+      "phase": "spans",
+      "memtable_bytes": 26428860,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 343104,
+      "cpu_seconds": 7.984295
+    },
+    {
+      "t_ms": 12136,
+      "phase": "spans",
+      "memtable_bytes": 39552156,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 346752,
+      "cpu_seconds": 8.03059
+    },
+    {
+      "t_ms": 12237,
+      "phase": "spans",
+      "memtable_bytes": 50488236,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 349440,
+      "cpu_seconds": 8.096123
+    },
+    {
+      "t_ms": 12338,
+      "phase": "spans",
+      "memtable_bytes": 59237100,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 351744,
+      "cpu_seconds": 8.135714
+    },
+    {
+      "t_ms": 12439,
+      "phase": "spans",
+      "memtable_bytes": 71631324,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 355008,
+      "cpu_seconds": 8.210731
+    },
+    {
+      "t_ms": 12540,
+      "phase": "spans",
+      "memtable_bytes": 81109260,
+      "flushes": 19,
+      "flushed_rows": 336528,
+      "ingested_rows": 357504,
+      "cpu_seconds": 8.300447
+    },
+    {
+      "t_ms": 12641,
+      "phase": "spans",
+      "memtable_bytes": 24059376,
+      "flushes": 20,
+      "flushed_rows": 354240,
+      "ingested_rows": 360192,
+      "cpu_seconds": 8.413563
+    },
+    {
+      "t_ms": 12743,
+      "phase": "spans",
+      "memtable_bytes": 37182672,
+      "flushes": 20,
+      "flushed_rows": 354240,
+      "ingested_rows": 363648,
+      "cpu_seconds": 8.552278000000001
+    },
+    {
+      "t_ms": 12843,
+      "phase": "spans",
+      "memtable_bytes": 45931536,
+      "flushes": 20,
+      "flushed_rows": 354240,
+      "ingested_rows": 365952,
+      "cpu_seconds": 8.606964
+    },
+    {
+      "t_ms": 12945,
+      "phase": "spans",
+      "memtable_bytes": 59783904,
+      "flushes": 20,
+      "flushed_rows": 354240,
+      "ingested_rows": 369600,
+      "cpu_seconds": 8.644604000000001
+    },
+    {
+      "t_ms": 13046,
+      "phase": "spans",
+      "memtable_bytes": 72907200,
+      "flushes": 20,
+      "flushed_rows": 354240,
+      "ingested_rows": 373056,
+      "cpu_seconds": 8.699066
+    },
+    {
+      "t_ms": 13146,
+      "phase": "spans",
+      "memtable_bytes": 13670100,
+      "flushes": 21,
+      "flushed_rows": 371952,
+      "ingested_rows": 375168,
+      "cpu_seconds": 8.79426
+    },
+    {
+      "t_ms": 13247,
+      "phase": "spans",
+      "memtable_bytes": 25882056,
+      "flushes": 21,
+      "flushed_rows": 371952,
+      "ingested_rows": 378384,
+      "cpu_seconds": 8.897421
+    },
+    {
+      "t_ms": 13348,
+      "phase": "spans",
+      "memtable_bytes": 39005352,
+      "flushes": 21,
+      "flushed_rows": 371952,
+      "ingested_rows": 381840,
+      "cpu_seconds": 8.935641
+    },
+    {
+      "t_ms": 13449,
+      "phase": "spans",
+      "memtable_bytes": 52128648,
+      "flushes": 21,
+      "flushed_rows": 371952,
+      "ingested_rows": 385296,
+      "cpu_seconds": 8.971586
+    },
+    {
+      "t_ms": 13550,
+      "phase": "spans",
+      "memtable_bytes": 66163284,
+      "flushes": 21,
+      "flushed_rows": 371952,
+      "ingested_rows": 388992,
+      "cpu_seconds": 9.011883
+    },
+    {
+      "t_ms": 13652,
+      "phase": "spans",
+      "memtable_bytes": 78375240,
+      "flushes": 21,
+      "flushed_rows": 371952,
+      "ingested_rows": 392208,
+      "cpu_seconds": 9.110945
+    },
+    {
+      "t_ms": 13753,
+      "phase": "spans",
+      "memtable_bytes": 20778552,
+      "flushes": 22,
+      "flushed_rows": 389664,
+      "ingested_rows": 394752,
+      "cpu_seconds": 9.149535
+    },
+    {
+      "t_ms": 13855,
+      "phase": "spans",
+      "memtable_bytes": 32443704,
+      "flushes": 22,
+      "flushed_rows": 389664,
+      "ingested_rows": 397824,
+      "cpu_seconds": 9.182129
+    },
+    {
+      "t_ms": 13956,
+      "phase": "spans",
+      "memtable_bytes": 44108856,
+      "flushes": 22,
+      "flushed_rows": 389664,
+      "ingested_rows": 400896,
+      "cpu_seconds": 9.217756999999999
+    },
+    {
+      "t_ms": 14057,
+      "phase": "spans",
+      "memtable_bytes": 56320812,
+      "flushes": 22,
+      "flushed_rows": 389664,
+      "ingested_rows": 404112,
+      "cpu_seconds": 9.25778
+    },
+    {
+      "t_ms": 14159,
+      "phase": "spans",
+      "memtable_bytes": 66527820,
+      "flushes": 22,
+      "flushed_rows": 389664,
+      "ingested_rows": 406800,
+      "cpu_seconds": 9.324686
+    },
+    {
+      "t_ms": 14259,
+      "phase": "spans",
+      "memtable_bytes": 79651116,
+      "flushes": 22,
+      "flushed_rows": 389664,
+      "ingested_rows": 410256,
+      "cpu_seconds": 9.46729
+    },
+    {
+      "t_ms": 14360,
+      "phase": "spans",
+      "memtable_bytes": 19684944,
+      "flushes": 23,
+      "flushed_rows": 407376,
+      "ingested_rows": 412176,
+      "cpu_seconds": 9.529085
+    },
+    {
+      "t_ms": 14461,
+      "phase": "spans",
+      "memtable_bytes": 31350096,
+      "flushes": 23,
+      "flushed_rows": 407376,
+      "ingested_rows": 415248,
+      "cpu_seconds": 9.559548
+    },
+    {
+      "t_ms": 14562,
+      "phase": "spans",
+      "memtable_bytes": 42650712,
+      "flushes": 23,
+      "flushed_rows": 407376,
+      "ingested_rows": 418224,
+      "cpu_seconds": 9.590407
+    },
+    {
+      "t_ms": 14663,
+      "phase": "spans",
+      "memtable_bytes": 52675452,
+      "flushes": 23,
+      "flushed_rows": 407376,
+      "ingested_rows": 420864,
+      "cpu_seconds": 9.61418
+    },
+    {
+      "t_ms": 14764,
+      "phase": "spans",
+      "memtable_bytes": 65981016,
+      "flushes": 23,
+      "flushed_rows": 407376,
+      "ingested_rows": 424368,
+      "cpu_seconds": 9.644574
+    },
+    {
+      "t_ms": 14865,
+      "phase": "spans",
+      "memtable_bytes": 78922044,
+      "flushes": 23,
+      "flushed_rows": 407376,
+      "ingested_rows": 427776,
+      "cpu_seconds": 9.735619
+    },
+    {
+      "t_ms": 14967,
+      "phase": "spans",
+      "memtable_bytes": 21872160,
+      "flushes": 24,
+      "flushed_rows": 425088,
+      "ingested_rows": 430464,
+      "cpu_seconds": 9.821883
+    },
+    {
+      "t_ms": 15068,
+      "phase": "spans",
+      "memtable_bytes": 34995456,
+      "flushes": 24,
+      "flushed_rows": 425088,
+      "ingested_rows": 433920,
+      "cpu_seconds": 9.954145
+    },
+    {
+      "t_ms": 15169,
+      "phase": "spans",
+      "memtable_bytes": 46842876,
+      "flushes": 24,
+      "flushed_rows": 425088,
+      "ingested_rows": 437040,
+      "cpu_seconds": 10.07997
+    },
+    {
+      "t_ms": 15270,
+      "phase": "spans",
+      "memtable_bytes": 57049884,
+      "flushes": 24,
+      "flushed_rows": 425088,
+      "ingested_rows": 439728,
+      "cpu_seconds": 10.108103
+    },
+    {
+      "t_ms": 15371,
+      "phase": "spans",
+      "memtable_bytes": 70173180,
+      "flushes": 24,
+      "flushed_rows": 425088,
+      "ingested_rows": 443184,
+      "cpu_seconds": 10.149443
+    },
+    {
+      "t_ms": 15472,
+      "phase": "spans",
+      "memtable_bytes": 81473796,
+      "flushes": 24,
+      "flushed_rows": 425088,
+      "ingested_rows": 446208,
+      "cpu_seconds": 10.233015
+    },
+    {
+      "t_ms": 15573,
+      "phase": "spans",
+      "memtable_bytes": 24788448,
+      "flushes": 25,
+      "flushed_rows": 442800,
+      "ingested_rows": 448944,
+      "cpu_seconds": 10.270329
+    },
+    {
+      "t_ms": 15674,
+      "phase": "spans",
+      "memtable_bytes": 37911744,
+      "flushes": 25,
+      "flushed_rows": 442800,
+      "ingested_rows": 452400,
+      "cpu_seconds": 10.303396
+    },
+    {
+      "t_ms": 15776,
+      "phase": "spans",
+      "memtable_bytes": 50852772,
+      "flushes": 25,
+      "flushed_rows": 442800,
+      "ingested_rows": 455808,
+      "cpu_seconds": 10.332257
+    },
+    {
+      "t_ms": 15876,
+      "phase": "spans",
+      "memtable_bytes": 64158336,
+      "flushes": 25,
+      "flushed_rows": 442800,
+      "ingested_rows": 459312,
+      "cpu_seconds": 10.364812
+    },
+    {
+      "t_ms": 15977,
+      "phase": "spans",
+      "memtable_bytes": 72907200,
+      "flushes": 25,
+      "flushed_rows": 442800,
+      "ingested_rows": 461616,
+      "cpu_seconds": 10.417365
+    },
+    {
+      "t_ms": 16079,
+      "phase": "spans",
+      "memtable_bytes": 12758760,
+      "flushes": 26,
+      "flushed_rows": 460512,
+      "ingested_rows": 463488,
+      "cpu_seconds": 10.471558
+    },
+    {
+      "t_ms": 16182,
+      "phase": "spans",
+      "memtable_bytes": 24423912,
+      "flushes": 26,
+      "flushed_rows": 460512,
+      "ingested_rows": 466560,
+      "cpu_seconds": 10.550745
+    },
+    {
+      "t_ms": 16283,
+      "phase": "spans",
+      "memtable_bytes": 36089064,
+      "flushes": 26,
+      "flushed_rows": 460512,
+      "ingested_rows": 469632,
+      "cpu_seconds": 10.593675000000001
+    },
+    {
+      "t_ms": 16385,
+      "phase": "spans",
+      "memtable_bytes": 49212360,
+      "flushes": 26,
+      "flushed_rows": 460512,
+      "ingested_rows": 473088,
+      "cpu_seconds": 10.636028
+    },
+    {
+      "t_ms": 16486,
+      "phase": "spans",
+      "memtable_bytes": 61059780,
+      "flushes": 26,
+      "flushed_rows": 460512,
+      "ingested_rows": 476208,
+      "cpu_seconds": 10.677838
+    },
+    {
+      "t_ms": 16588,
+      "phase": "spans",
+      "memtable_bytes": 74000808,
+      "flushes": 26,
+      "flushed_rows": 460512,
+      "ingested_rows": 479616,
+      "cpu_seconds": 10.751597
+    },
+    {
+      "t_ms": 16689,
+      "phase": "spans",
+      "memtable_bytes": 15675048,
+      "flushes": 27,
+      "flushed_rows": 478224,
+      "ingested_rows": 481968,
+      "cpu_seconds": 10.820572
+    },
+    {
+      "t_ms": 16791,
+      "phase": "spans",
+      "memtable_bytes": 30074220,
+      "flushes": 27,
+      "flushed_rows": 478224,
+      "ingested_rows": 485760,
+      "cpu_seconds": 10.854708
+    },
+    {
+      "t_ms": 16892,
+      "phase": "spans",
+      "memtable_bytes": 42286176,
+      "flushes": 27,
+      "flushed_rows": 478224,
+      "ingested_rows": 489216,
+      "cpu_seconds": 10.883075
+    },
+    {
+      "t_ms": 16993,
+      "phase": "spans",
+      "memtable_bytes": 54862668,
+      "flushes": 27,
+      "flushed_rows": 478224,
+      "ingested_rows": 492288,
+      "cpu_seconds": 10.909801999999999
+    },
+    {
+      "t_ms": 17094,
+      "phase": "spans",
+      "memtable_bytes": 68168232,
+      "flushes": 27,
+      "flushed_rows": 478224,
+      "ingested_rows": 495792,
+      "cpu_seconds": 10.937176000000001
+    },
+    {
+      "t_ms": 17195,
+      "phase": "spans",
+      "memtable_bytes": 79833384,
+      "flushes": 27,
+      "flushed_rows": 478224,
+      "ingested_rows": 498864,
+      "cpu_seconds": 11.023689
+    },
+    {
+      "t_ms": 17296,
+      "phase": "spans",
+      "memtable_bytes": 24241644,
+      "flushes": 28,
+      "flushed_rows": 495936,
+      "ingested_rows": 501936,
+      "cpu_seconds": 11.128266
+    },
+    {
+      "t_ms": 17397,
+      "phase": "spans",
+      "memtable_bytes": 38640816,
+      "flushes": 28,
+      "flushed_rows": 495936,
+      "ingested_rows": 505728,
+      "cpu_seconds": 11.258966999999998
+    },
+    {
+      "t_ms": 17499,
+      "phase": "spans",
+      "memtable_bytes": 48847824,
+      "flushes": 28,
+      "flushed_rows": 495936,
+      "ingested_rows": 508416,
+      "cpu_seconds": 11.332806
+    },
+    {
+      "t_ms": 17601,
+      "phase": "spans",
+      "memtable_bytes": 60695244,
+      "flushes": 28,
+      "flushed_rows": 495936,
+      "ingested_rows": 511536,
+      "cpu_seconds": 11.359959
+    },
+    {
+      "t_ms": 17701,
+      "phase": "spans",
+      "memtable_bytes": 75276684,
+      "flushes": 28,
+      "flushed_rows": 495936,
+      "ingested_rows": 515376,
+      "cpu_seconds": 11.438458
+    },
+    {
+      "t_ms": 17802,
+      "phase": "spans",
+      "memtable_bytes": 15310512,
+      "flushes": 29,
+      "flushed_rows": 513648,
+      "ingested_rows": 517296,
+      "cpu_seconds": 11.479975
+    },
+    {
+      "t_ms": 17903,
+      "phase": "spans",
+      "memtable_bytes": 25882056,
+      "flushes": 29,
+      "flushed_rows": 513648,
+      "ingested_rows": 520320,
+      "cpu_seconds": 11.506909
+    },
+    {
+      "t_ms": 18004,
+      "phase": "spans",
+      "memtable_bytes": 38458548,
+      "flushes": 29,
+      "flushed_rows": 513648,
+      "ingested_rows": 523392,
+      "cpu_seconds": 11.535439
+    },
+    {
+      "t_ms": 18105,
+      "phase": "spans",
+      "memtable_bytes": 51581844,
+      "flushes": 29,
+      "flushed_rows": 513648,
+      "ingested_rows": 526848,
+      "cpu_seconds": 11.563748
+    },
+    {
+      "t_ms": 18206,
+      "phase": "spans",
+      "memtable_bytes": 63429264,
+      "flushes": 29,
+      "flushed_rows": 513648,
+      "ingested_rows": 529968,
+      "cpu_seconds": 11.643866
+    },
+    {
+      "t_ms": 18308,
+      "phase": "spans",
+      "memtable_bytes": 77828436,
+      "flushes": 29,
+      "flushed_rows": 513648,
+      "ingested_rows": 533760,
+      "cpu_seconds": 11.759553
+    },
+    {
+      "t_ms": 18409,
+      "phase": "spans",
+      "memtable_bytes": 18044532,
+      "flushes": 30,
+      "flushed_rows": 531360,
+      "ingested_rows": 535728,
+      "cpu_seconds": 11.802767
+    },
+    {
+      "t_ms": 18511,
+      "phase": "spans",
+      "memtable_bytes": 32443704,
+      "flushes": 30,
+      "flushed_rows": 531360,
+      "ingested_rows": 539520,
+      "cpu_seconds": 11.842305
+    },
+    {
+      "t_ms": 18612,
+      "phase": "spans",
+      "memtable_bytes": 45749268,
+      "flushes": 30,
+      "flushed_rows": 531360,
+      "ingested_rows": 543024,
+      "cpu_seconds": 11.871485
+    },
+    {
+      "t_ms": 18714,
+      "phase": "spans",
+      "memtable_bytes": 60148440,
+      "flushes": 30,
+      "flushed_rows": 531360,
+      "ingested_rows": 546816,
+      "cpu_seconds": 11.905014
+    },
+    {
+      "t_ms": 18815,
+      "phase": "spans",
+      "memtable_bytes": 71813592,
+      "flushes": 30,
+      "flushed_rows": 531360,
+      "ingested_rows": 549888,
+      "cpu_seconds": 11.961624
+    },
+    {
+      "t_ms": 18917,
+      "phase": "spans",
+      "memtable_bytes": 12029688,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 551856,
+      "cpu_seconds": 12.011168
+    },
+    {
+      "t_ms": 19017,
+      "phase": "spans",
+      "memtable_bytes": 23694840,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 554928,
+      "cpu_seconds": 12.046813
+    },
+    {
+      "t_ms": 19118,
+      "phase": "spans",
+      "memtable_bytes": 36635868,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 558336,
+      "cpu_seconds": 12.074869
+    },
+    {
+      "t_ms": 19219,
+      "phase": "spans",
+      "memtable_bytes": 48483288,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 561456,
+      "cpu_seconds": 12.152813
+    },
+    {
+      "t_ms": 19321,
+      "phase": "spans",
+      "memtable_bytes": 61606584,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 564912,
+      "cpu_seconds": 12.199254999999999
+    },
+    {
+      "t_ms": 19422,
+      "phase": "spans",
+      "memtable_bytes": 73271736,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 567984,
+      "cpu_seconds": 12.281772
+    },
+    {
+      "t_ms": 19524,
+      "phase": "spans",
+      "memtable_bytes": 80380188,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 569856,
+      "cpu_seconds": 12.34509
+    },
+    {
+      "t_ms": 19624,
+      "phase": "spans",
+      "memtable_bytes": 83478744,
+      "flushes": 31,
+      "flushed_rows": 549072,
+      "ingested_rows": 570672,
+      "cpu_seconds": 12.357042
+    },
+    {
+      "t_ms": 19725,
+      "phase": "spans",
+      "memtable_bytes": 27887004,
+      "flushes": 32,
+      "flushed_rows": 566784,
+      "ingested_rows": 573744,
+      "cpu_seconds": 12.474703
+    },
+    {
+      "t_ms": 19826,
+      "phase": "spans",
+      "memtable_bytes": 40828032,
+      "flushes": 32,
+      "flushed_rows": 566784,
+      "ingested_rows": 577152,
+      "cpu_seconds": 12.609655
+    },
+    {
+      "t_ms": 19928,
+      "phase": "spans",
+      "memtable_bytes": 49759164,
+      "flushes": 32,
+      "flushed_rows": 566784,
+      "ingested_rows": 579504,
+      "cpu_seconds": 12.680291
+    },
+    {
+      "t_ms": 20028,
+      "phase": "spans",
+      "memtable_bytes": 62700192,
+      "flushes": 32,
+      "flushed_rows": 566784,
+      "ingested_rows": 582912,
+      "cpu_seconds": 12.710314
+    },
+    {
+      "t_ms": 20132,
+      "phase": "spans",
+      "memtable_bytes": 77281632,
+      "flushes": 32,
+      "flushed_rows": 566784,
+      "ingested_rows": 586752,
+      "cpu_seconds": 12.804101
+    },
+    {
+      "t_ms": 20233,
+      "phase": "spans",
+      "memtable_bytes": 18955872,
+      "flushes": 33,
+      "flushed_rows": 584496,
+      "ingested_rows": 589104,
+      "cpu_seconds": 12.926407000000001
+    },
+    {
+      "t_ms": 20334,
+      "phase": "spans",
+      "memtable_bytes": 33355044,
+      "flushes": 33,
+      "flushed_rows": 584496,
+      "ingested_rows": 592896,
+      "cpu_seconds": 12.960076
+    },
+    {
+      "t_ms": 20435,
+      "phase": "spans",
+      "memtable_bytes": 47936484,
+      "flushes": 33,
+      "flushed_rows": 584496,
+      "ingested_rows": 596736,
+      "cpu_seconds": 12.99326
+    },
+    {
+      "t_ms": 20536,
+      "phase": "spans",
+      "memtable_bytes": 61242048,
+      "flushes": 33,
+      "flushed_rows": 584496,
+      "ingested_rows": 600240,
+      "cpu_seconds": 13.026381999999998
+    },
+    {
+      "t_ms": 20637,
+      "phase": "spans",
+      "memtable_bytes": 75641220,
+      "flushes": 33,
+      "flushed_rows": 584496,
+      "ingested_rows": 604032,
+      "cpu_seconds": 13.101965
+    },
+    {
+      "t_ms": 20738,
+      "phase": "spans",
+      "memtable_bytes": 17315460,
+      "flushes": 34,
+      "flushed_rows": 602208,
+      "ingested_rows": 606384,
+      "cpu_seconds": 13.16178
+    },
+    {
+      "t_ms": 20840,
+      "phase": "spans",
+      "memtable_bytes": 30438756,
+      "flushes": 34,
+      "flushed_rows": 602208,
+      "ingested_rows": 609840,
+      "cpu_seconds": 13.190287000000001
+    },
+    {
+      "t_ms": 20941,
+      "phase": "spans",
+      "memtable_bytes": 45020196,
+      "flushes": 34,
+      "flushed_rows": 602208,
+      "ingested_rows": 613680,
+      "cpu_seconds": 13.222187000000002
+    },
+    {
+      "t_ms": 21042,
+      "phase": "spans",
+      "memtable_bytes": 59419368,
+      "flushes": 34,
+      "flushed_rows": 602208,
+      "ingested_rows": 617472,
+      "cpu_seconds": 13.253192
+    },
+    {
+      "t_ms": 21143,
+      "phase": "spans",
+      "memtable_bytes": 72542664,
+      "flushes": 34,
+      "flushed_rows": 602208,
+      "ingested_rows": 620928,
+      "cpu_seconds": 13.307323
+    },
+    {
+      "t_ms": 21244,
+      "phase": "spans",
+      "memtable_bytes": 14216904,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 623280,
+      "cpu_seconds": 13.370714
+    },
+    {
+      "t_ms": 21345,
+      "phase": "spans",
+      "memtable_bytes": 28798344,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 627120,
+      "cpu_seconds": 13.505403
+    },
+    {
+      "t_ms": 21446,
+      "phase": "spans",
+      "memtable_bytes": 41921640,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 630576,
+      "cpu_seconds": 13.621514000000001
+    },
+    {
+      "t_ms": 21547,
+      "phase": "spans",
+      "memtable_bytes": 50670504,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 632880,
+      "cpu_seconds": 13.644033
+    },
+    {
+      "t_ms": 21648,
+      "phase": "spans",
+      "memtable_bytes": 59419368,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 635184,
+      "cpu_seconds": 13.662079
+    },
+    {
+      "t_ms": 21750,
+      "phase": "spans",
+      "memtable_bytes": 71084520,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 638256,
+      "cpu_seconds": 13.710041
+    },
+    {
+      "t_ms": 21850,
+      "phase": "spans",
+      "memtable_bytes": 78375240,
+      "flushes": 35,
+      "flushed_rows": 619920,
+      "ingested_rows": 640176,
+      "cpu_seconds": 13.764588
+    },
+    {
+      "t_ms": 21952,
+      "phase": "spans",
+      "memtable_bytes": 22783500,
+      "flushes": 36,
+      "flushed_rows": 637632,
+      "ingested_rows": 643248,
+      "cpu_seconds": 13.808278999999999
+    },
+    {
+      "t_ms": 22052,
+      "phase": "spans",
+      "memtable_bytes": 34448652,
+      "flushes": 36,
+      "flushed_rows": 637632,
+      "ingested_rows": 646320,
+      "cpu_seconds": 13.835691
+    },
+    {
+      "t_ms": 22153,
+      "phase": "spans",
+      "memtable_bytes": 48118752,
+      "flushes": 36,
+      "flushed_rows": 637632,
+      "ingested_rows": 650064,
+      "cpu_seconds": 13.907199
+    },
+    {
+      "t_ms": 22254,
+      "phase": "spans",
+      "memtable_bytes": 61788852,
+      "flushes": 36,
+      "flushed_rows": 637632,
+      "ingested_rows": 653520,
+      "cpu_seconds": 13.962016
+    },
+    {
+      "t_ms": 22355,
+      "phase": "spans",
+      "memtable_bytes": 75276684,
+      "flushes": 36,
+      "flushed_rows": 637632,
+      "ingested_rows": 657072,
+      "cpu_seconds": 14.052934
+    },
+    {
+      "t_ms": 22456,
+      "phase": "spans",
+      "memtable_bytes": 16768656,
+      "flushes": 37,
+      "flushed_rows": 655344,
+      "ingested_rows": 659376,
+      "cpu_seconds": 14.120695
+    },
+    {
+      "t_ms": 22557,
+      "phase": "spans",
+      "memtable_bytes": 29891952,
+      "flushes": 37,
+      "flushed_rows": 655344,
+      "ingested_rows": 662832,
+      "cpu_seconds": 14.148522
+    },
+    {
+      "t_ms": 22658,
+      "phase": "spans",
+      "memtable_bytes": 42650712,
+      "flushes": 37,
+      "flushed_rows": 655344,
+      "ingested_rows": 666192,
+      "cpu_seconds": 14.178556
+    },
+    {
+      "t_ms": 22759,
+      "phase": "spans",
+      "memtable_bytes": 54680400,
+      "flushes": 37,
+      "flushed_rows": 655344,
+      "ingested_rows": 669360,
+      "cpu_seconds": 14.205704
+    },
+    {
+      "t_ms": 22860,
+      "phase": "spans",
+      "memtable_bytes": 67803696,
+      "flushes": 37,
+      "flushed_rows": 655344,
+      "ingested_rows": 672816,
+      "cpu_seconds": 14.234695
+    },
+    {
+      "t_ms": 22961,
+      "phase": "spans",
+      "memtable_bytes": 78010704,
+      "flushes": 37,
+      "flushed_rows": 655344,
+      "ingested_rows": 675504,
+      "cpu_seconds": 14.321524
+    },
+    {
+      "t_ms": 23063,
+      "phase": "spans",
+      "memtable_bytes": 22054428,
+      "flushes": 38,
+      "flushed_rows": 673056,
+      "ingested_rows": 678480,
+      "cpu_seconds": 14.359065
+    },
+    {
+      "t_ms": 23163,
+      "phase": "spans",
+      "memtable_bytes": 32625972,
+      "flushes": 38,
+      "flushed_rows": 673056,
+      "ingested_rows": 681264,
+      "cpu_seconds": 14.416098
+    },
+    {
+      "t_ms": 23265,
+      "phase": "spans",
+      "memtable_bytes": 45202464,
+      "flushes": 38,
+      "flushed_rows": 673056,
+      "ingested_rows": 684576,
+      "cpu_seconds": 14.467254
+    },
+    {
+      "t_ms": 23365,
+      "phase": "spans",
+      "memtable_bytes": 58325760,
+      "flushes": 38,
+      "flushed_rows": 673056,
+      "ingested_rows": 688032,
+      "cpu_seconds": 14.509422
+    },
+    {
+      "t_ms": 23466,
+      "phase": "spans",
+      "memtable_bytes": 71449056,
+      "flushes": 38,
+      "flushed_rows": 673056,
+      "ingested_rows": 691488,
+      "cpu_seconds": 14.568902
+    },
+    {
+      "t_ms": 23567,
+      "phase": "spans",
+      "memtable_bytes": 82202868,
+      "flushes": 38,
+      "flushed_rows": 673056,
+      "ingested_rows": 694320,
+      "cpu_seconds": 14.651264999999999
+    },
+    {
+      "t_ms": 23668,
+      "phase": "spans",
+      "memtable_bytes": 26611128,
+      "flushes": 39,
+      "flushed_rows": 690768,
+      "ingested_rows": 697392,
+      "cpu_seconds": 14.769272
+    },
+    {
+      "t_ms": 23769,
+      "phase": "spans",
+      "memtable_bytes": 39734424,
+      "flushes": 39,
+      "flushed_rows": 690768,
+      "ingested_rows": 700848,
+      "cpu_seconds": 14.898781
+    },
+    {
+      "t_ms": 23870,
+      "phase": "spans",
+      "memtable_bytes": 49941432,
+      "flushes": 39,
+      "flushed_rows": 690768,
+      "ingested_rows": 703536,
+      "cpu_seconds": 14.983101999999999
+    },
+    {
+      "t_ms": 23971,
+      "phase": "spans",
+      "memtable_bytes": 60148440,
+      "flushes": 39,
+      "flushed_rows": 690768,
+      "ingested_rows": 706224,
+      "cpu_seconds": 15.013063
+    },
+    {
+      "t_ms": 24072,
+      "phase": "spans",
+      "memtable_bytes": 74183076,
+      "flushes": 39,
+      "flushed_rows": 690768,
+      "ingested_rows": 709920,
+      "cpu_seconds": 15.078857
+    },
+    {
+      "t_ms": 24173,
+      "phase": "spans",
+      "memtable_bytes": 82020600,
+      "flushes": 39,
+      "flushed_rows": 690768,
+      "ingested_rows": 711984,
+      "cpu_seconds": 15.132977
+    },
+    {
+      "t_ms": 24274,
+      "phase": "spans",
+      "memtable_bytes": 25882056,
+      "flushes": 40,
+      "flushed_rows": 708480,
+      "ingested_rows": 714912,
+      "cpu_seconds": 15.171674
+    },
+    {
+      "t_ms": 24375,
+      "phase": "spans",
+      "memtable_bytes": 38094012,
+      "flushes": 40,
+      "flushed_rows": 708480,
+      "ingested_rows": 718128,
+      "cpu_seconds": 15.198666
+    },
+    {
+      "t_ms": 24477,
+      "phase": "spans",
+      "memtable_bytes": 49759164,
+      "flushes": 40,
+      "flushed_rows": 708480,
+      "ingested_rows": 721200,
+      "cpu_seconds": 15.223054999999999
+    },
+    {
+      "t_ms": 24578,
+      "phase": "spans",
+      "memtable_bytes": 64340604,
+      "flushes": 40,
+      "flushed_rows": 708480,
+      "ingested_rows": 725040,
+      "cpu_seconds": 15.253765999999999
+    },
+    {
+      "t_ms": 24678,
+      "phase": "spans",
+      "memtable_bytes": 74547612,
+      "flushes": 40,
+      "flushed_rows": 708480,
+      "ingested_rows": 727728,
+      "cpu_seconds": 15.334814000000001
+    },
+    {
+      "t_ms": 24780,
+      "phase": "spans",
+      "memtable_bytes": 16039584,
+      "flushes": 41,
+      "flushed_rows": 726192,
+      "ingested_rows": 730176,
+      "cpu_seconds": 15.3698
+    },
+    {
+      "t_ms": 24881,
+      "phase": "spans",
+      "memtable_bytes": 29162880,
+      "flushes": 41,
+      "flushed_rows": 726192,
+      "ingested_rows": 733488,
+      "cpu_seconds": 15.399534
+    },
+    {
+      "t_ms": 24982,
+      "phase": "spans",
+      "memtable_bytes": 41739372,
+      "flushes": 41,
+      "flushed_rows": 726192,
+      "ingested_rows": 736800,
+      "cpu_seconds": 15.429088
+    },
+    {
+      "t_ms": 25084,
+      "phase": "spans",
+      "memtable_bytes": 53951328,
+      "flushes": 41,
+      "flushed_rows": 726192,
+      "ingested_rows": 740016,
+      "cpu_seconds": 15.455719000000002
+    },
+    {
+      "t_ms": 25186,
+      "phase": "spans",
+      "memtable_bytes": 65069676,
+      "flushes": 41,
+      "flushed_rows": 726192,
+      "ingested_rows": 742944,
+      "cpu_seconds": 15.520255
+    },
+    {
+      "t_ms": 25286,
+      "phase": "spans",
+      "memtable_bytes": 77463900,
+      "flushes": 41,
+      "flushed_rows": 726192,
+      "ingested_rows": 746400,
+      "cpu_seconds": 15.63147
+    },
+    {
+      "t_ms": 25387,
+      "phase": "spans",
+      "memtable_bytes": 20231748,
+      "flushes": 42,
+      "flushed_rows": 743904,
+      "ingested_rows": 748848,
+      "cpu_seconds": 15.691955
+    },
+    {
+      "t_ms": 25488,
+      "phase": "spans",
+      "memtable_bytes": 32808240,
+      "flushes": 42,
+      "flushed_rows": 743904,
+      "ingested_rows": 752160,
+      "cpu_seconds": 15.719504
+    },
+    {
+      "t_ms": 25590,
+      "phase": "spans",
+      "memtable_bytes": 46478340,
+      "flushes": 42,
+      "flushed_rows": 743904,
+      "ingested_rows": 755760,
+      "cpu_seconds": 15.749598
+    },
+    {
+      "t_ms": 25690,
+      "phase": "spans",
+      "memtable_bytes": 59054832,
+      "flushes": 42,
+      "flushed_rows": 743904,
+      "ingested_rows": 759072,
+      "cpu_seconds": 15.786389
+    },
+    {
+      "t_ms": 25791,
+      "phase": "spans",
+      "memtable_bytes": 71266788,
+      "flushes": 42,
+      "flushed_rows": 743904,
+      "ingested_rows": 762288,
+      "cpu_seconds": 15.837586
+    },
+    {
+      "t_ms": 25892,
+      "phase": "spans",
+      "memtable_bytes": 12758760,
+      "flushes": 43,
+      "flushed_rows": 761616,
+      "ingested_rows": 764592,
+      "cpu_seconds": 15.904039000000001
+    },
+    {
+      "t_ms": 25994,
+      "phase": "spans",
+      "memtable_bytes": 25335252,
+      "flushes": 43,
+      "flushed_rows": 761616,
+      "ingested_rows": 767904,
+      "cpu_seconds": 16.034804
+    },
+    {
+      "t_ms": 26094,
+      "phase": "spans",
+      "memtable_bytes": 38458548,
+      "flushes": 43,
+      "flushed_rows": 761616,
+      "ingested_rows": 771360,
+      "cpu_seconds": 16.168546
+    },
+    {
+      "t_ms": 26195,
+      "phase": "spans",
+      "memtable_bytes": 47025144,
+      "flushes": 43,
+      "flushed_rows": 761616,
+      "ingested_rows": 773616,
+      "cpu_seconds": 16.261309
+    },
+    {
+      "t_ms": 26296,
+      "phase": "spans",
+      "memtable_bytes": 60877512,
+      "flushes": 43,
+      "flushed_rows": 761616,
+      "ingested_rows": 777264,
+      "cpu_seconds": 16.306494999999998
+    },
+    {
+      "t_ms": 26398,
+      "phase": "spans",
+      "memtable_bytes": 75276684,
+      "flushes": 43,
+      "flushed_rows": 761616,
+      "ingested_rows": 781104,
+      "cpu_seconds": 16.394561
+    },
+    {
+      "t_ms": 26499,
+      "phase": "spans",
+      "memtable_bytes": 16950924,
+      "flushes": 44,
+      "flushed_rows": 779328,
+      "ingested_rows": 783408,
+      "cpu_seconds": 16.462392
+    },
+    {
+      "t_ms": 26600,
+      "phase": "spans",
+      "memtable_bytes": 30074220,
+      "flushes": 44,
+      "flushed_rows": 779328,
+      "ingested_rows": 786864,
+      "cpu_seconds": 16.491974
+    },
+    {
+      "t_ms": 26702,
+      "phase": "spans",
+      "memtable_bytes": 42468444,
+      "flushes": 44,
+      "flushed_rows": 779328,
+      "ingested_rows": 790128,
+      "cpu_seconds": 16.520286
+    },
+    {
+      "t_ms": 26803,
+      "phase": "spans",
+      "memtable_bytes": 53039988,
+      "flushes": 44,
+      "flushed_rows": 779328,
+      "ingested_rows": 793008,
+      "cpu_seconds": 16.543441
+    },
+    {
+      "t_ms": 26904,
+      "phase": "spans",
+      "memtable_bytes": 65798748,
+      "flushes": 44,
+      "flushed_rows": 779328,
+      "ingested_rows": 796272,
+      "cpu_seconds": 16.572544
+    },
+    {
+      "t_ms": 27005,
+      "phase": "spans",
+      "memtable_bytes": 76734828,
+      "flushes": 44,
+      "flushed_rows": 779328,
+      "ingested_rows": 799152,
+      "cpu_seconds": 16.657211
+    },
+    {
+      "t_ms": 27107,
+      "phase": "spans",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 16.728373
+    },
+    {
+      "t_ms": 27208,
+      "phase": "spans",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 16.828449
+    },
+    {
+      "t_ms": 27310,
+      "phase": "spans",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 16.92865
+    },
+    {
+      "t_ms": 27411,
+      "phase": "spans",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.032775
+    },
+    {
+      "t_ms": 27513,
+      "phase": "spans",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.132959
+    },
+    {
+      "t_ms": 27613,
+      "phase": "logs",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.233046
+    },
+    {
+      "t_ms": 27715,
+      "phase": "logs",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.337175000000002
+    },
+    {
+      "t_ms": 27815,
+      "phase": "logs",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.437278
+    },
+    {
+      "t_ms": 27916,
+      "phase": "logs",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.53747
+    },
+    {
+      "t_ms": 28018,
+      "phase": "logs",
+      "memtable_bytes": 11300616,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800016,
+      "cpu_seconds": 17.637511
+    },
+    {
+      "t_ms": 28119,
+      "phase": "logs",
+      "memtable_bytes": 13231936,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 800466,
+      "cpu_seconds": 17.729758
+    },
+    {
+      "t_ms": 28220,
+      "phase": "logs",
+      "memtable_bytes": 22202376,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 804416,
+      "cpu_seconds": 17.798424999999998
+    },
+    {
+      "t_ms": 28321,
+      "phase": "logs",
+      "memtable_bytes": 30489728,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 808066,
+      "cpu_seconds": 17.834091
+    },
+    {
+      "t_ms": 28423,
+      "phase": "logs",
+      "memtable_bytes": 38665280,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 811666,
+      "cpu_seconds": 17.870013
+    },
+    {
+      "t_ms": 28525,
+      "phase": "logs",
+      "memtable_bytes": 47634696,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 815616,
+      "cpu_seconds": 17.902959
+    },
+    {
+      "t_ms": 28626,
+      "phase": "logs",
+      "memtable_bytes": 56718984,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 819616,
+      "cpu_seconds": 17.934992
+    },
+    {
+      "t_ms": 28726,
+      "phase": "logs",
+      "memtable_bytes": 64097600,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 822866,
+      "cpu_seconds": 17.961068
+    },
+    {
+      "t_ms": 28828,
+      "phase": "logs",
+      "memtable_bytes": 73067016,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 826816,
+      "cpu_seconds": 17.993608000000002
+    },
+    {
+      "t_ms": 28929,
+      "phase": "logs",
+      "memtable_bytes": 81239496,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 830416,
+      "cpu_seconds": 18.044137
+    },
+    {
+      "t_ms": 29031,
+      "phase": "logs",
+      "memtable_bytes": 89529920,
+      "flushes": 45,
+      "flushed_rows": 797040,
+      "ingested_rows": 834066,
+      "cpu_seconds": 18.16072
+    },
+    {
+      "t_ms": 29132,
+      "phase": "logs",
+      "memtable_bytes": 27765568,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 836516,
+      "cpu_seconds": 18.194554
+    },
+    {
+      "t_ms": 29233,
+      "phase": "logs",
+      "memtable_bytes": 34919560,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 839616,
+      "cpu_seconds": 18.266177
+    },
+    {
+      "t_ms": 29333,
+      "phase": "logs",
+      "memtable_bytes": 44000776,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 843616,
+      "cpu_seconds": 18.310003
+    },
+    {
+      "t_ms": 29434,
+      "phase": "logs",
+      "memtable_bytes": 51495288,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 846916,
+      "cpu_seconds": 18.334037000000002
+    },
+    {
+      "t_ms": 29535,
+      "phase": "logs",
+      "memtable_bytes": 59670840,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 850516,
+      "cpu_seconds": 18.358082
+    },
+    {
+      "t_ms": 29637,
+      "phase": "logs",
+      "memtable_bytes": 67616648,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 854016,
+      "cpu_seconds": 18.385559999999998
+    },
+    {
+      "t_ms": 29738,
+      "phase": "logs",
+      "memtable_bytes": 75108088,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 857316,
+      "cpu_seconds": 18.412219
+    },
+    {
+      "t_ms": 29840,
+      "phase": "logs",
+      "memtable_bytes": 83060040,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 860816,
+      "cpu_seconds": 18.484778
+    },
+    {
+      "t_ms": 29941,
+      "phase": "logs",
+      "memtable_bytes": 89644792,
+      "flushes": 46,
+      "flushed_rows": 826640,
+      "ingested_rows": 863716,
+      "cpu_seconds": 18.565621999999998
+    },
+    {
+      "t_ms": 30043,
+      "phase": "logs",
+      "memtable_bytes": 27653768,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 866016,
+      "cpu_seconds": 18.596643
+    },
+    {
+      "t_ms": 30145,
+      "phase": "logs",
+      "memtable_bytes": 35144184,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 869316,
+      "cpu_seconds": 18.630753
+    },
+    {
+      "t_ms": 30246,
+      "phase": "logs",
+      "memtable_bytes": 43094088,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 872916,
+      "cpu_seconds": 18.702148
+    },
+    {
+      "t_ms": 30347,
+      "phase": "logs",
+      "memtable_bytes": 51494264,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 876516,
+      "cpu_seconds": 18.733958
+    },
+    {
+      "t_ms": 30448,
+      "phase": "logs",
+      "memtable_bytes": 58760056,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 879716,
+      "cpu_seconds": 18.760324
+    },
+    {
+      "t_ms": 30550,
+      "phase": "logs",
+      "memtable_bytes": 67279200,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 883616,
+      "cpu_seconds": 18.785025
+    },
+    {
+      "t_ms": 30652,
+      "phase": "logs",
+      "memtable_bytes": 76019896,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 887316,
+      "cpu_seconds": 18.809235
+    },
+    {
+      "t_ms": 30753,
+      "phase": "logs",
+      "memtable_bytes": 83965704,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 890816,
+      "cpu_seconds": 18.893038
+    },
+    {
+      "t_ms": 30855,
+      "phase": "logs",
+      "memtable_bytes": 86690888,
+      "flushes": 47,
+      "flushed_rows": 856240,
+      "ingested_rows": 892016,
+      "cpu_seconds": 18.923018
+    },
+    {
+      "t_ms": 30955,
+      "phase": "logs",
+      "memtable_bytes": 26746056,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 895216,
+      "cpu_seconds": 18.954293999999997
+    },
+    {
+      "t_ms": 31056,
+      "phase": "logs",
+      "memtable_bytes": 34918536,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 898816,
+      "cpu_seconds": 18.975841000000003
+    },
+    {
+      "t_ms": 31158,
+      "phase": "logs",
+      "memtable_bytes": 42072528,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 901966,
+      "cpu_seconds": 19.041239
+    },
+    {
+      "t_ms": 31260,
+      "phase": "logs",
+      "memtable_bytes": 50245008,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 905566,
+      "cpu_seconds": 19.08362
+    },
+    {
+      "t_ms": 31360,
+      "phase": "logs",
+      "memtable_bytes": 58420560,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 909166,
+      "cpu_seconds": 19.116808
+    },
+    {
+      "t_ms": 31462,
+      "phase": "logs",
+      "memtable_bytes": 65687376,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 912366,
+      "cpu_seconds": 19.1506
+    },
+    {
+      "t_ms": 31563,
+      "phase": "logs",
+      "memtable_bytes": 72500848,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 915566,
+      "cpu_seconds": 19.184413
+    },
+    {
+      "t_ms": 31664,
+      "phase": "logs",
+      "memtable_bytes": 81130768,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 919166,
+      "cpu_seconds": 19.234797
+    },
+    {
+      "t_ms": 31766,
+      "phase": "logs",
+      "memtable_bytes": 87489872,
+      "flushes": 48,
+      "flushed_rows": 885840,
+      "ingested_rows": 921966,
+      "cpu_seconds": 19.332997
+    },
+    {
+      "t_ms": 31866,
+      "phase": "logs",
+      "memtable_bytes": 26632208,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 924766,
+      "cpu_seconds": 19.365847
+    },
+    {
+      "t_ms": 31967,
+      "phase": "logs",
+      "memtable_bytes": 34581088,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 928366,
+      "cpu_seconds": 19.387948
+    },
+    {
+      "t_ms": 32069,
+      "phase": "logs",
+      "memtable_bytes": 42414072,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 931716,
+      "cpu_seconds": 19.410469
+    },
+    {
+      "t_ms": 32169,
+      "phase": "logs",
+      "memtable_bytes": 50361928,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 935216,
+      "cpu_seconds": 19.478003
+    },
+    {
+      "t_ms": 32270,
+      "phase": "logs",
+      "memtable_bytes": 58537480,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 938816,
+      "cpu_seconds": 19.520296000000002
+    },
+    {
+      "t_ms": 32372,
+      "phase": "logs",
+      "memtable_bytes": 66715080,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 942416,
+      "cpu_seconds": 19.554024
+    },
+    {
+      "t_ms": 32472,
+      "phase": "logs",
+      "memtable_bytes": 75570648,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 946316,
+      "cpu_seconds": 19.590215
+    },
+    {
+      "t_ms": 32573,
+      "phase": "logs",
+      "memtable_bytes": 83063112,
+      "flushes": 49,
+      "flushed_rows": 915440,
+      "ingested_rows": 949616,
+      "cpu_seconds": 19.661955
+    },
+    {
+      "t_ms": 32675,
+      "phase": "logs",
+      "memtable_bytes": 21974680,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 952316,
+      "cpu_seconds": 19.724873
+    },
+    {
+      "t_ms": 32775,
+      "phase": "logs",
+      "memtable_bytes": 29469192,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 955616,
+      "cpu_seconds": 19.846515
+    },
+    {
+      "t_ms": 32876,
+      "phase": "logs",
+      "memtable_bytes": 36959608,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 959066,
+      "cpu_seconds": 19.967452
+    },
+    {
+      "t_ms": 32977,
+      "phase": "logs",
+      "memtable_bytes": 45589528,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 962716,
+      "cpu_seconds": 20.093273
+    },
+    {
+      "t_ms": 33079,
+      "phase": "logs",
+      "memtable_bytes": 53083016,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 966016,
+      "cpu_seconds": 20.219563
+    },
+    {
+      "t_ms": 33179,
+      "phase": "logs",
+      "memtable_bytes": 58532360,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 968416,
+      "cpu_seconds": 20.31164
+    },
+    {
+      "t_ms": 33280,
+      "phase": "logs",
+      "memtable_bytes": 65800200,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 971616,
+      "cpu_seconds": 20.345683
+    },
+    {
+      "t_ms": 33381,
+      "phase": "logs",
+      "memtable_bytes": 73406512,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 974966,
+      "cpu_seconds": 20.377596
+    },
+    {
+      "t_ms": 33483,
+      "phase": "logs",
+      "memtable_bytes": 81582064,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 978566,
+      "cpu_seconds": 20.441205
+    },
+    {
+      "t_ms": 33583,
+      "phase": "logs",
+      "memtable_bytes": 87033456,
+      "flushes": 50,
+      "flushed_rows": 945040,
+      "ingested_rows": 980966,
+      "cpu_seconds": 20.517772
+    },
+    {
+      "t_ms": 33684,
+      "phase": "logs",
+      "memtable_bytes": 26744008,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 984016,
+      "cpu_seconds": 20.547689
+    },
+    {
+      "t_ms": 33785,
+      "phase": "logs",
+      "memtable_bytes": 34348272,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 987366,
+      "cpu_seconds": 20.567372
+    },
+    {
+      "t_ms": 33886,
+      "phase": "logs",
+      "memtable_bytes": 42523824,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 990966,
+      "cpu_seconds": 20.588949
+    },
+    {
+      "t_ms": 33988,
+      "phase": "logs",
+      "memtable_bytes": 50698352,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 994566,
+      "cpu_seconds": 20.611745
+    },
+    {
+      "t_ms": 34089,
+      "phase": "logs",
+      "memtable_bytes": 58534408,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 998016,
+      "cpu_seconds": 20.634651
+    },
+    {
+      "t_ms": 34190,
+      "phase": "logs",
+      "memtable_bytes": 66481240,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 1001516,
+      "cpu_seconds": 20.707955
+    },
+    {
+      "t_ms": 34291,
+      "phase": "logs",
+      "memtable_bytes": 74657816,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 1005116,
+      "cpu_seconds": 20.750855
+    },
+    {
+      "t_ms": 34392,
+      "phase": "logs",
+      "memtable_bytes": 83396464,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 1008966,
+      "cpu_seconds": 20.825506
+    },
+    {
+      "t_ms": 34494,
+      "phase": "logs",
+      "memtable_bytes": 89754544,
+      "flushes": 51,
+      "flushed_rows": 974640,
+      "ingested_rows": 1011766,
+      "cpu_seconds": 20.908711
+    },
+    {
+      "t_ms": 34595,
+      "phase": "logs",
+      "memtable_bytes": 27647624,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1014166,
+      "cpu_seconds": 20.951
+    },
+    {
+      "t_ms": 34695,
+      "phase": "logs",
+      "memtable_bytes": 36506264,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1017916,
+      "cpu_seconds": 20.977681
+    },
+    {
+      "t_ms": 34796,
+      "phase": "logs",
+      "memtable_bytes": 44343344,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1021366,
+      "cpu_seconds": 20.999587
+    },
+    {
+      "t_ms": 34897,
+      "phase": "logs",
+      "memtable_bytes": 52861464,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1025116,
+      "cpu_seconds": 21.024850999999998
+    },
+    {
+      "t_ms": 34998,
+      "phase": "logs",
+      "memtable_bytes": 60807272,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1028716,
+      "cpu_seconds": 21.050632
+    },
+    {
+      "t_ms": 35100,
+      "phase": "logs",
+      "memtable_bytes": 68302808,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1031916,
+      "cpu_seconds": 21.073055
+    },
+    {
+      "t_ms": 35202,
+      "phase": "logs",
+      "memtable_bytes": 76362464,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1035466,
+      "cpu_seconds": 21.156594
+    },
+    {
+      "t_ms": 35304,
+      "phase": "logs",
+      "memtable_bytes": 84876488,
+      "flushes": 52,
+      "flushed_rows": 1004240,
+      "ingested_rows": 1039216,
+      "cpu_seconds": 21.263723
+    },
+    {
+      "t_ms": 35406,
+      "phase": "logs",
+      "memtable_bytes": 24017800,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1042016,
+      "cpu_seconds": 21.34423
+    },
+    {
+      "t_ms": 35507,
+      "phase": "logs",
+      "memtable_bytes": 32760544,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1045866,
+      "cpu_seconds": 21.380832
+    },
+    {
+      "t_ms": 35608,
+      "phase": "logs",
+      "memtable_bytes": 41046872,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1049616,
+      "cpu_seconds": 21.403976
+    },
+    {
+      "t_ms": 35709,
+      "phase": "logs",
+      "memtable_bytes": 49107552,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1053066,
+      "cpu_seconds": 21.431008
+    },
+    {
+      "t_ms": 35810,
+      "phase": "logs",
+      "memtable_bytes": 57274912,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1056666,
+      "cpu_seconds": 21.463259
+    },
+    {
+      "t_ms": 35911,
+      "phase": "logs",
+      "memtable_bytes": 64998144,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1060266,
+      "cpu_seconds": 21.487128
+    },
+    {
+      "t_ms": 36013,
+      "phase": "logs",
+      "memtable_bytes": 73627040,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1063866,
+      "cpu_seconds": 21.51253
+    },
+    {
+      "t_ms": 36113,
+      "phase": "logs",
+      "memtable_bytes": 81802592,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1067466,
+      "cpu_seconds": 21.559620000000002
+    },
+    {
+      "t_ms": 36214,
+      "phase": "logs",
+      "memtable_bytes": 88503240,
+      "flushes": 53,
+      "flushed_rows": 1033840,
+      "ingested_rows": 1070416,
+      "cpu_seconds": 21.641002
+    },
+    {
+      "t_ms": 36316,
+      "phase": "logs",
+      "memtable_bytes": 28219936,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1073466,
+      "cpu_seconds": 21.672874
+    },
+    {
+      "t_ms": 36416,
+      "phase": "logs",
+      "memtable_bytes": 35822152,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1076816,
+      "cpu_seconds": 21.693338999999998
+    },
+    {
+      "t_ms": 36518,
+      "phase": "logs",
+      "memtable_bytes": 43658208,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1080266,
+      "cpu_seconds": 21.71488
+    },
+    {
+      "t_ms": 36619,
+      "phase": "logs",
+      "memtable_bytes": 52174280,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1084016,
+      "cpu_seconds": 21.738797
+    },
+    {
+      "t_ms": 36719,
+      "phase": "logs",
+      "memtable_bytes": 60346760,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1087616,
+      "cpu_seconds": 21.762279
+    },
+    {
+      "t_ms": 36820,
+      "phase": "logs",
+      "memtable_bytes": 68523336,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1091216,
+      "cpu_seconds": 21.787828
+    },
+    {
+      "t_ms": 36921,
+      "phase": "logs",
+      "memtable_bytes": 76693768,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1094816,
+      "cpu_seconds": 21.812973
+    },
+    {
+      "t_ms": 37022,
+      "phase": "logs",
+      "memtable_bytes": 84869320,
+      "flushes": 54,
+      "flushed_rows": 1063440,
+      "ingested_rows": 1098416,
+      "cpu_seconds": 21.90608
+    },
+    {
+      "t_ms": 37123,
+      "phase": "logs",
+      "memtable_bytes": 24018824,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1101216,
+      "cpu_seconds": 21.97577
+    },
+    {
+      "t_ms": 37225,
+      "phase": "logs",
+      "memtable_bytes": 32194376,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1104816,
+      "cpu_seconds": 22.104408
+    },
+    {
+      "t_ms": 37326,
+      "phase": "logs",
+      "memtable_bytes": 40030432,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1108266,
+      "cpu_seconds": 22.234104
+    },
+    {
+      "t_ms": 37427,
+      "phase": "logs",
+      "memtable_bytes": 46385440,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1111066,
+      "cpu_seconds": 22.307198
+    },
+    {
+      "t_ms": 37528,
+      "phase": "logs",
+      "memtable_bytes": 53649184,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1114266,
+      "cpu_seconds": 22.32795
+    },
+    {
+      "t_ms": 37629,
+      "phase": "logs",
+      "memtable_bytes": 61820640,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1117866,
+      "cpu_seconds": 22.350330999999997
+    },
+    {
+      "t_ms": 37730,
+      "phase": "logs",
+      "memtable_bytes": 69085408,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1121066,
+      "cpu_seconds": 22.372133
+    },
+    {
+      "t_ms": 37831,
+      "phase": "logs",
+      "memtable_bytes": 76693768,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1124416,
+      "cpu_seconds": 22.399213
+    },
+    {
+      "t_ms": 37933,
+      "phase": "logs",
+      "memtable_bytes": 84866248,
+      "flushes": 55,
+      "flushed_rows": 1093040,
+      "ingested_rows": 1128016,
+      "cpu_seconds": 22.499105
+    },
+    {
+      "t_ms": 38033,
+      "phase": "logs",
+      "memtable_bytes": 22196232,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1130016,
+      "cpu_seconds": 22.53902
+    },
+    {
+      "t_ms": 38134,
+      "phase": "logs",
+      "memtable_bytes": 28212768,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1132816,
+      "cpu_seconds": 22.56792
+    },
+    {
+      "t_ms": 38235,
+      "phase": "logs",
+      "memtable_bytes": 28553288,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1132816,
+      "cpu_seconds": 22.574188999999997
+    },
+    {
+      "t_ms": 38336,
+      "phase": "logs",
+      "memtable_bytes": 33095944,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1134816,
+      "cpu_seconds": 22.61591
+    },
+    {
+      "t_ms": 38437,
+      "phase": "logs",
+      "memtable_bytes": 40360712,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1138016,
+      "cpu_seconds": 22.661927
+    },
+    {
+      "t_ms": 38538,
+      "phase": "logs",
+      "memtable_bytes": 48188576,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1141466,
+      "cpu_seconds": 22.691966
+    },
+    {
+      "t_ms": 38639,
+      "phase": "logs",
+      "memtable_bytes": 56365152,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1145066,
+      "cpu_seconds": 22.720677000000002
+    },
+    {
+      "t_ms": 38740,
+      "phase": "logs",
+      "memtable_bytes": 63970440,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1148416,
+      "cpu_seconds": 22.746501000000002
+    },
+    {
+      "t_ms": 38842,
+      "phase": "logs",
+      "memtable_bytes": 72715232,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1152266,
+      "cpu_seconds": 22.778146
+    },
+    {
+      "t_ms": 38942,
+      "phase": "logs",
+      "memtable_bytes": 80891808,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1155866,
+      "cpu_seconds": 22.828282
+    },
+    {
+      "t_ms": 39043,
+      "phase": "logs",
+      "memtable_bytes": 86681672,
+      "flushes": 56,
+      "flushed_rows": 1122640,
+      "ingested_rows": 1158416,
+      "cpu_seconds": 22.909715
+    },
+    {
+      "t_ms": 39145,
+      "phase": "logs",
+      "memtable_bytes": 25830152,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1161216,
+      "cpu_seconds": 22.97365
+    },
+    {
+      "t_ms": 39246,
+      "phase": "logs",
+      "memtable_bytes": 33663136,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1164666,
+      "cpu_seconds": 23.038591
+    },
+    {
+      "t_ms": 39347,
+      "phase": "logs",
+      "memtable_bytes": 41838688,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1168266,
+      "cpu_seconds": 23.076177
+    },
+    {
+      "t_ms": 39448,
+      "phase": "logs",
+      "memtable_bytes": 50013216,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1171866,
+      "cpu_seconds": 23.109326
+    },
+    {
+      "t_ms": 39550,
+      "phase": "logs",
+      "memtable_bytes": 57620552,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1175216,
+      "cpu_seconds": 23.137712
+    },
+    {
+      "t_ms": 39651,
+      "phase": "logs",
+      "memtable_bytes": 65795080,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1178816,
+      "cpu_seconds": 23.165571
+    },
+    {
+      "t_ms": 39753,
+      "phase": "logs",
+      "memtable_bytes": 73855760,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1182416,
+      "cpu_seconds": 23.192645
+    },
+    {
+      "t_ms": 39855,
+      "phase": "logs",
+      "memtable_bytes": 81236424,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1185616,
+      "cpu_seconds": 23.243772999999997
+    },
+    {
+      "t_ms": 39956,
+      "phase": "logs",
+      "memtable_bytes": 87255008,
+      "flushes": 57,
+      "flushed_rows": 1152240,
+      "ingested_rows": 1188266,
+      "cpu_seconds": 23.320335999999998
+    },
+    {
+      "t_ms": 40056,
+      "phase": "logs",
+      "memtable_bytes": 24922440,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1190416,
+      "cpu_seconds": 23.35513
+    },
+    {
+      "t_ms": 40157,
+      "phase": "logs",
+      "memtable_bytes": 32190280,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1193616,
+      "cpu_seconds": 23.412933000000002
+    },
+    {
+      "t_ms": 40258,
+      "phase": "logs",
+      "memtable_bytes": 39457096,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1196816,
+      "cpu_seconds": 23.456828
+    },
+    {
+      "t_ms": 40359,
+      "phase": "logs",
+      "memtable_bytes": 47633672,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1200416,
+      "cpu_seconds": 23.491069
+    },
+    {
+      "t_ms": 40460,
+      "phase": "logs",
+      "memtable_bytes": 54898440,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1203616,
+      "cpu_seconds": 23.521507
+    },
+    {
+      "t_ms": 40561,
+      "phase": "logs",
+      "memtable_bytes": 62277056,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1206866,
+      "cpu_seconds": 23.550746
+    },
+    {
+      "t_ms": 40662,
+      "phase": "logs",
+      "memtable_bytes": 70452608,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1210466,
+      "cpu_seconds": 23.579290999999998
+    },
+    {
+      "t_ms": 40763,
+      "phase": "logs",
+      "memtable_bytes": 78515336,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1214016,
+      "cpu_seconds": 23.612076
+    },
+    {
+      "t_ms": 40864,
+      "phase": "logs",
+      "memtable_bytes": 85897024,
+      "flushes": 58,
+      "flushed_rows": 1181840,
+      "ingested_rows": 1217266,
+      "cpu_seconds": 23.722371
+    },
+    {
+      "t_ms": 40965,
+      "phase": "logs",
+      "memtable_bytes": 25040384,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1220066,
+      "cpu_seconds": 23.756663
+    },
+    {
+      "t_ms": 41066,
+      "phase": "logs",
+      "memtable_bytes": 34011848,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1224016,
+      "cpu_seconds": 23.779837999999998
+    },
+    {
+      "t_ms": 41168,
+      "phase": "logs",
+      "memtable_bytes": 41279688,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1227216,
+      "cpu_seconds": 23.875479
+    },
+    {
+      "t_ms": 41268,
+      "phase": "logs",
+      "memtable_bytes": 49455240,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1230816,
+      "cpu_seconds": 23.919297
+    },
+    {
+      "t_ms": 41370,
+      "phase": "logs",
+      "memtable_bytes": 57743616,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1234466,
+      "cpu_seconds": 23.953646
+    },
+    {
+      "t_ms": 41471,
+      "phase": "logs",
+      "memtable_bytes": 65805320,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1238016,
+      "cpu_seconds": 23.985587000000002
+    },
+    {
+      "t_ms": 41572,
+      "phase": "logs",
+      "memtable_bytes": 74091648,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1241666,
+      "cpu_seconds": 24.014265
+    },
+    {
+      "t_ms": 41674,
+      "phase": "logs",
+      "memtable_bytes": 83057992,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1245616,
+      "cpu_seconds": 24.093575
+    },
+    {
+      "t_ms": 41774,
+      "phase": "logs",
+      "memtable_bytes": 89419144,
+      "flushes": 59,
+      "flushed_rows": 1211440,
+      "ingested_rows": 1248416,
+      "cpu_seconds": 24.162219
+    },
+    {
+      "t_ms": 41875,
+      "phase": "logs",
+      "memtable_bytes": 28673280,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1251266,
+      "cpu_seconds": 24.197435
+    },
+    {
+      "t_ms": 41976,
+      "phase": "logs",
+      "memtable_bytes": 35827272,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1254416,
+      "cpu_seconds": 24.227086
+    },
+    {
+      "t_ms": 42077,
+      "phase": "logs",
+      "memtable_bytes": 44115648,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1258066,
+      "cpu_seconds": 24.258465
+    },
+    {
+      "t_ms": 42179,
+      "phase": "logs",
+      "memtable_bytes": 51381440,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1261266,
+      "cpu_seconds": 24.337217000000003
+    },
+    {
+      "t_ms": 42280,
+      "phase": "logs",
+      "memtable_bytes": 59555968,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1264866,
+      "cpu_seconds": 24.390423
+    },
+    {
+      "t_ms": 42381,
+      "phase": "logs",
+      "memtable_bytes": 68521288,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1268816,
+      "cpu_seconds": 24.434236
+    },
+    {
+      "t_ms": 42483,
+      "phase": "logs",
+      "memtable_bytes": 74995264,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1271666,
+      "cpu_seconds": 24.467232000000003
+    },
+    {
+      "t_ms": 42585,
+      "phase": "logs",
+      "memtable_bytes": 83055944,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1275216,
+      "cpu_seconds": 24.554619000000002
+    },
+    {
+      "t_ms": 42686,
+      "phase": "logs",
+      "memtable_bytes": 88505288,
+      "flushes": 60,
+      "flushed_rows": 1241040,
+      "ingested_rows": 1277616,
+      "cpu_seconds": 24.626988
+    },
+    {
+      "t_ms": 42787,
+      "phase": "logs",
+      "memtable_bytes": 28670208,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1280866,
+      "cpu_seconds": 24.759973000000002
+    },
+    {
+      "t_ms": 42889,
+      "phase": "logs",
+      "memtable_bytes": 37641672,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1284816,
+      "cpu_seconds": 24.895199
+    },
+    {
+      "t_ms": 42991,
+      "phase": "logs",
+      "memtable_bytes": 45933120,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1288466,
+      "cpu_seconds": 25.033568
+    },
+    {
+      "t_ms": 43092,
+      "phase": "logs",
+      "memtable_bytes": 52178376,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1291216,
+      "cpu_seconds": 25.097779
+    },
+    {
+      "t_ms": 43193,
+      "phase": "logs",
+      "memtable_bytes": 59560064,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1294466,
+      "cpu_seconds": 25.17801
+    },
+    {
+      "t_ms": 43294,
+      "phase": "logs",
+      "memtable_bytes": 68643328,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1298466,
+      "cpu_seconds": 25.229557999999997
+    },
+    {
+      "t_ms": 43396,
+      "phase": "logs",
+      "memtable_bytes": 77611720,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1302466,
+      "cpu_seconds": 25.273705
+    },
+    {
+      "t_ms": 43496,
+      "phase": "logs",
+      "memtable_bytes": 85786248,
+      "flushes": 61,
+      "flushed_rows": 1270640,
+      "ingested_rows": 1306016,
+      "cpu_seconds": 25.395626999999998
+    },
+    {
+      "t_ms": 43598,
+      "phase": "logs",
+      "memtable_bytes": 24016776,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1308416,
+      "cpu_seconds": 25.453439
+    },
+    {
+      "t_ms": 43699,
+      "phase": "logs",
+      "memtable_bytes": 32189256,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1312016,
+      "cpu_seconds": 25.488016
+    },
+    {
+      "t_ms": 43800,
+      "phase": "logs",
+      "memtable_bytes": 39796592,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1315466,
+      "cpu_seconds": 25.516364
+    },
+    {
+      "t_ms": 43901,
+      "phase": "logs",
+      "memtable_bytes": 47743424,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1318966,
+      "cpu_seconds": 25.554933
+    },
+    {
+      "t_ms": 44002,
+      "phase": "logs",
+      "memtable_bytes": 56712840,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1322816,
+      "cpu_seconds": 25.590303999999996
+    },
+    {
+      "t_ms": 44103,
+      "phase": "logs",
+      "memtable_bytes": 64884296,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1326416,
+      "cpu_seconds": 25.623442999999998
+    },
+    {
+      "t_ms": 44204,
+      "phase": "logs",
+      "memtable_bytes": 71240328,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1329216,
+      "cpu_seconds": 25.702644999999997
+    },
+    {
+      "t_ms": 44306,
+      "phase": "logs",
+      "memtable_bytes": 78623040,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1332466,
+      "cpu_seconds": 25.740406
+    },
+    {
+      "t_ms": 44406,
+      "phase": "logs",
+      "memtable_bytes": 86798592,
+      "flushes": 62,
+      "flushed_rows": 1300240,
+      "ingested_rows": 1336066,
+      "cpu_seconds": 25.871904999999998
+    },
+    {
+      "t_ms": 44507,
+      "phase": "logs",
+      "memtable_bytes": 25039360,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1338466,
+      "cpu_seconds": 25.910876
+    },
+    {
+      "t_ms": 44608,
+      "phase": "logs",
+      "memtable_bytes": 34005704,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1342466,
+      "cpu_seconds": 25.947609
+    },
+    {
+      "t_ms": 44709,
+      "phase": "logs",
+      "memtable_bytes": 42293056,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1346066,
+      "cpu_seconds": 25.983609
+    },
+    {
+      "t_ms": 44810,
+      "phase": "logs",
+      "memtable_bytes": 51259400,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1350016,
+      "cpu_seconds": 26.017557
+    },
+    {
+      "t_ms": 44911,
+      "phase": "logs",
+      "memtable_bytes": 58634944,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1353266,
+      "cpu_seconds": 26.04791
+    },
+    {
+      "t_ms": 45012,
+      "phase": "logs",
+      "memtable_bytes": 67718208,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1357266,
+      "cpu_seconds": 26.084325
+    },
+    {
+      "t_ms": 45114,
+      "phase": "logs",
+      "memtable_bytes": 77598408,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1361616,
+      "cpu_seconds": 26.122979
+    },
+    {
+      "t_ms": 45216,
+      "phase": "logs",
+      "memtable_bytes": 84977024,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1364866,
+      "cpu_seconds": 26.292877999999998
+    },
+    {
+      "t_ms": 45316,
+      "phase": "logs",
+      "memtable_bytes": 91337152,
+      "flushes": 63,
+      "flushed_rows": 1329840,
+      "ingested_rows": 1367666,
+      "cpu_seconds": 26.386784
+    },
+    {
+      "t_ms": 45417,
+      "phase": "logs",
+      "memtable_bytes": 29353296,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1369966,
+      "cpu_seconds": 26.423464000000003
+    },
+    {
+      "t_ms": 45518,
+      "phase": "logs",
+      "memtable_bytes": 37753472,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1373666,
+      "cpu_seconds": 26.456931
+    },
+    {
+      "t_ms": 45620,
+      "phase": "logs",
+      "memtable_bytes": 46836736,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1377666,
+      "cpu_seconds": 26.493614
+    },
+    {
+      "t_ms": 45720,
+      "phase": "logs",
+      "memtable_bytes": 55920000,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1381666,
+      "cpu_seconds": 26.534783
+    },
+    {
+      "t_ms": 45821,
+      "phase": "logs",
+      "memtable_bytes": 63865808,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1385166,
+      "cpu_seconds": 26.574711
+    },
+    {
+      "t_ms": 45923,
+      "phase": "logs",
+      "memtable_bytes": 72269056,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1388866,
+      "cpu_seconds": 26.608183
+    },
+    {
+      "t_ms": 46023,
+      "phase": "logs",
+      "memtable_bytes": 79537920,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1392066,
+      "cpu_seconds": 26.646822
+    },
+    {
+      "t_ms": 46124,
+      "phase": "logs",
+      "memtable_bytes": 86807808,
+      "flushes": 64,
+      "flushed_rows": 1359440,
+      "ingested_rows": 1395266,
+      "cpu_seconds": 26.751518
+    },
+    {
+      "t_ms": 46225,
+      "phase": "logs",
+      "memtable_bytes": 26859904,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1398466,
+      "cpu_seconds": 26.888378
+    },
+    {
+      "t_ms": 46327,
+      "phase": "logs",
+      "memtable_bytes": 35942144,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1402466,
+      "cpu_seconds": 26.925522
+    },
+    {
+      "t_ms": 46428,
+      "phase": "logs",
+      "memtable_bytes": 43885904,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1405966,
+      "cpu_seconds": 26.959213
+    },
+    {
+      "t_ms": 46528,
+      "phase": "logs",
+      "memtable_bytes": 52291200,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1409666,
+      "cpu_seconds": 26.992115
+    },
+    {
+      "t_ms": 46630,
+      "phase": "logs",
+      "memtable_bytes": 61031896,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1413566,
+      "cpu_seconds": 27.025735
+    },
+    {
+      "t_ms": 46730,
+      "phase": "logs",
+      "memtable_bytes": 69548992,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1417266,
+      "cpu_seconds": 27.060221
+    },
+    {
+      "t_ms": 46831,
+      "phase": "logs",
+      "memtable_bytes": 77496848,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1420766,
+      "cpu_seconds": 27.092771
+    },
+    {
+      "t_ms": 46932,
+      "phase": "logs",
+      "memtable_bytes": 86576016,
+      "flushes": 65,
+      "flushed_rows": 1389040,
+      "ingested_rows": 1424766,
+      "cpu_seconds": 27.210071
+    },
+    {
+      "t_ms": 47033,
+      "phase": "logs",
+      "memtable_bytes": 25717328,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1427566,
+      "cpu_seconds": 27.250066
+    },
+    {
+      "t_ms": 47135,
+      "phase": "logs",
+      "memtable_bytes": 34117504,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1431566,
+      "cpu_seconds": 27.29441
+    },
+    {
+      "t_ms": 47237,
+      "phase": "logs",
+      "memtable_bytes": 42747424,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1435066,
+      "cpu_seconds": 27.367614
+    },
+    {
+      "t_ms": 47338,
+      "phase": "logs",
+      "memtable_bytes": 51376320,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1438866,
+      "cpu_seconds": 27.409166
+    },
+    {
+      "t_ms": 47439,
+      "phase": "logs",
+      "memtable_bytes": 58187744,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1441866,
+      "cpu_seconds": 27.444704
+    },
+    {
+      "t_ms": 47540,
+      "phase": "logs",
+      "memtable_bytes": 66363296,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1445616,
+      "cpu_seconds": 27.493872
+    },
+    {
+      "t_ms": 47641,
+      "phase": "logs",
+      "memtable_bytes": 73290616,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1448666,
+      "cpu_seconds": 27.527828999999997
+    },
+    {
+      "t_ms": 47742,
+      "phase": "logs",
+      "memtable_bytes": 80897952,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1452066,
+      "cpu_seconds": 27.589561999999997
+    },
+    {
+      "t_ms": 47843,
+      "phase": "logs",
+      "memtable_bytes": 87712448,
+      "flushes": 66,
+      "flushed_rows": 1418640,
+      "ingested_rows": 1454866,
+      "cpu_seconds": 27.684867
+    },
+    {
+      "t_ms": 47944,
+      "phase": "logs",
+      "memtable_bytes": 27765568,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1458066,
+      "cpu_seconds": 27.793314000000002
+    },
+    {
+      "t_ms": 48045,
+      "phase": "logs",
+      "memtable_bytes": 36847808,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1462166,
+      "cpu_seconds": 27.928047
+    },
+    {
+      "t_ms": 48146,
+      "phase": "logs",
+      "memtable_bytes": 45931072,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1466066,
+      "cpu_seconds": 28.070206
+    },
+    {
+      "t_ms": 48247,
+      "phase": "logs",
+      "memtable_bytes": 53651232,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1469466,
+      "cpu_seconds": 28.182355
+    },
+    {
+      "t_ms": 48349,
+      "phase": "logs",
+      "memtable_bytes": 60918048,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1472666,
+      "cpu_seconds": 28.219786
+    },
+    {
+      "t_ms": 48451,
+      "phase": "logs",
+      "memtable_bytes": 70000288,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1476666,
+      "cpu_seconds": 28.25619
+    },
+    {
+      "t_ms": 48552,
+      "phase": "logs",
+      "memtable_bytes": 78173792,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1480266,
+      "cpu_seconds": 28.289296
+    },
+    {
+      "t_ms": 48654,
+      "phase": "logs",
+      "memtable_bytes": 86347296,
+      "flushes": 67,
+      "flushed_rows": 1448240,
+      "ingested_rows": 1483866,
+      "cpu_seconds": 28.400772
+    },
+    {
+      "t_ms": 48755,
+      "phase": "logs",
+      "memtable_bytes": 25946048,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1486866,
+      "cpu_seconds": 28.445954
+    },
+    {
+      "t_ms": 48856,
+      "phase": "logs",
+      "memtable_bytes": 34574944,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1490866,
+      "cpu_seconds": 28.480150000000002
+    },
+    {
+      "t_ms": 48958,
+      "phase": "logs",
+      "memtable_bytes": 43204864,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1494466,
+      "cpu_seconds": 28.514874
+    },
+    {
+      "t_ms": 49058,
+      "phase": "logs",
+      "memtable_bytes": 50925024,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1497866,
+      "cpu_seconds": 28.545150999999997
+    },
+    {
+      "t_ms": 49159,
+      "phase": "logs",
+      "memtable_bytes": 59327248,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1501616,
+      "cpu_seconds": 28.618727
+    },
+    {
+      "t_ms": 49260,
+      "phase": "logs",
+      "memtable_bytes": 66823808,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1505016,
+      "cpu_seconds": 28.665048
+    },
+    {
+      "t_ms": 49361,
+      "phase": "logs",
+      "memtable_bytes": 75793224,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1508816,
+      "cpu_seconds": 28.711829
+    },
+    {
+      "t_ms": 49462,
+      "phase": "logs",
+      "memtable_bytes": 82149256,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1511616,
+      "cpu_seconds": 28.793709
+    },
+    {
+      "t_ms": 49563,
+      "phase": "logs",
+      "memtable_bytes": 88051944,
+      "flushes": 68,
+      "flushed_rows": 1477840,
+      "ingested_rows": 1514216,
+      "cpu_seconds": 28.887352
+    },
+    {
+      "t_ms": 49664,
+      "phase": "logs",
+      "memtable_bytes": 25830152,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1516416,
+      "cpu_seconds": 28.925510000000003
+    },
+    {
+      "t_ms": 49765,
+      "phase": "logs",
+      "memtable_bytes": 33548264,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1519816,
+      "cpu_seconds": 28.958049000000003
+    },
+    {
+      "t_ms": 49867,
+      "phase": "logs",
+      "memtable_bytes": 42178184,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1523616,
+      "cpu_seconds": 28.992396999999997
+    },
+    {
+      "t_ms": 49969,
+      "phase": "logs",
+      "memtable_bytes": 51256328,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1527616,
+      "cpu_seconds": 29.032027
+    },
+    {
+      "t_ms": 50070,
+      "phase": "logs",
+      "memtable_bytes": 58975464,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1531166,
+      "cpu_seconds": 29.061988
+    },
+    {
+      "t_ms": 50171,
+      "phase": "logs",
+      "memtable_bytes": 65786888,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1534016,
+      "cpu_seconds": 29.155592
+    },
+    {
+      "t_ms": 50272,
+      "phase": "logs",
+      "memtable_bytes": 74415784,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1537816,
+      "cpu_seconds": 29.205720999999997
+    },
+    {
+      "t_ms": 50373,
+      "phase": "logs",
+      "memtable_bytes": 82705184,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1541616,
+      "cpu_seconds": 29.294289
+    },
+    {
+      "t_ms": 50474,
+      "phase": "logs",
+      "memtable_bytes": 89403784,
+      "flushes": 69,
+      "flushed_rows": 1507440,
+      "ingested_rows": 1544416,
+      "cpu_seconds": 29.389246
+    },
+    {
+      "t_ms": 50575,
+      "phase": "logs",
+      "memtable_bytes": 29919464,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1547816,
+      "cpu_seconds": 29.435740000000003
+    },
+    {
+      "t_ms": 50676,
+      "phase": "logs",
+      "memtable_bytes": 39000680,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1551816,
+      "cpu_seconds": 29.469926
+    },
+    {
+      "t_ms": 50777,
+      "phase": "logs",
+      "memtable_bytes": 47745472,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1555816,
+      "cpu_seconds": 29.504245
+    },
+    {
+      "t_ms": 50878,
+      "phase": "logs",
+      "memtable_bytes": 56260520,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1559416,
+      "cpu_seconds": 29.54009
+    },
+    {
+      "t_ms": 50979,
+      "phase": "logs",
+      "memtable_bytes": 64883272,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1563216,
+      "cpu_seconds": 29.572832
+    },
+    {
+      "t_ms": 51081,
+      "phase": "logs",
+      "memtable_bytes": 73514216,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1567216,
+      "cpu_seconds": 29.606694
+    },
+    {
+      "t_ms": 51182,
+      "phase": "logs",
+      "memtable_bytes": 81690792,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1570616,
+      "cpu_seconds": 29.713254
+    },
+    {
+      "t_ms": 51283,
+      "phase": "logs",
+      "memtable_bytes": 89859176,
+      "flushes": 70,
+      "flushed_rows": 1537040,
+      "ingested_rows": 1574216,
+      "cpu_seconds": 29.852308
+    },
+    {
+      "t_ms": 51385,
+      "phase": "logs",
+      "memtable_bytes": 28214816,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1576666,
+      "cpu_seconds": 29.891633
+    },
+    {
+      "t_ms": 51486,
+      "phase": "logs",
+      "memtable_bytes": 36278568,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1580216,
+      "cpu_seconds": 29.92642
+    },
+    {
+      "t_ms": 51587,
+      "phase": "logs",
+      "memtable_bytes": 45357736,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1584216,
+      "cpu_seconds": 29.957085
+    },
+    {
+      "t_ms": 51687,
+      "phase": "logs",
+      "memtable_bytes": 54443048,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1588216,
+      "cpu_seconds": 29.987408000000002
+    },
+    {
+      "t_ms": 51788,
+      "phase": "logs",
+      "memtable_bytes": 62846296,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1592166,
+      "cpu_seconds": 30.012783000000002
+    },
+    {
+      "t_ms": 51890,
+      "phase": "logs",
+      "memtable_bytes": 71812640,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1595866,
+      "cpu_seconds": 30.044004
+    },
+    {
+      "t_ms": 51991,
+      "phase": "logs",
+      "memtable_bytes": 79078432,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1599066,
+      "cpu_seconds": 30.06699
+    },
+    {
+      "t_ms": 52091,
+      "phase": "logs",
+      "memtable_bytes": 87139112,
+      "flushes": 71,
+      "flushed_rows": 1566640,
+      "ingested_rows": 1602616,
+      "cpu_seconds": 30.17714
+    },
+    {
+      "t_ms": 52192,
+      "phase": "logs",
+      "memtable_bytes": 26287592,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1605416,
+      "cpu_seconds": 30.272022999999997
+    },
+    {
+      "t_ms": 52293,
+      "phase": "logs",
+      "memtable_bytes": 34464168,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1609016,
+      "cpu_seconds": 30.396614
+    },
+    {
+      "t_ms": 52395,
+      "phase": "logs",
+      "memtable_bytes": 43546408,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1613016,
+      "cpu_seconds": 30.530645999999997
+    },
+    {
+      "t_ms": 52497,
+      "phase": "logs",
+      "memtable_bytes": 48202912,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1615066,
+      "cpu_seconds": 30.572082
+    },
+    {
+      "t_ms": 52598,
+      "phase": "logs",
+      "memtable_bytes": 57172328,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1619016,
+      "cpu_seconds": 30.603976000000003
+    },
+    {
+      "t_ms": 52699,
+      "phase": "logs",
+      "memtable_bytes": 66255592,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1623016,
+      "cpu_seconds": 30.63295
+    },
+    {
+      "t_ms": 52800,
+      "phase": "logs",
+      "memtable_bytes": 74433192,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1626616,
+      "cpu_seconds": 30.659838999999998
+    },
+    {
+      "t_ms": 52901,
+      "phase": "logs",
+      "memtable_bytes": 82725664,
+      "flushes": 72,
+      "flushed_rows": 1596240,
+      "ingested_rows": 1630266,
+      "cpu_seconds": 30.724391
+    },
+    {
+      "t_ms": 53003,
+      "phase": "logs",
+      "memtable_bytes": 20954144,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1632666,
+      "cpu_seconds": 30.792967
+    },
+    {
+      "t_ms": 53105,
+      "phase": "logs",
+      "memtable_bytes": 30037408,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1636666,
+      "cpu_seconds": 30.823515999999998
+    },
+    {
+      "t_ms": 53207,
+      "phase": "logs",
+      "memtable_bytes": 38096040,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1640216,
+      "cpu_seconds": 30.929198999999997
+    },
+    {
+      "t_ms": 53309,
+      "phase": "logs",
+      "memtable_bytes": 47180328,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1644216,
+      "cpu_seconds": 30.971156
+    },
+    {
+      "t_ms": 53411,
+      "phase": "logs",
+      "memtable_bytes": 56262568,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1648216,
+      "cpu_seconds": 31.01598
+    },
+    {
+      "t_ms": 53511,
+      "phase": "logs",
+      "memtable_bytes": 64437096,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1651816,
+      "cpu_seconds": 31.047582000000002
+    },
+    {
+      "t_ms": 53612,
+      "phase": "logs",
+      "memtable_bytes": 73521384,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1655816,
+      "cpu_seconds": 31.07766
+    },
+    {
+      "t_ms": 53713,
+      "phase": "logs",
+      "memtable_bytes": 82604648,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1659816,
+      "cpu_seconds": 31.139032999999998
+    },
+    {
+      "t_ms": 53815,
+      "phase": "logs",
+      "memtable_bytes": 88963752,
+      "flushes": 73,
+      "flushed_rows": 1625840,
+      "ingested_rows": 1662616,
+      "cpu_seconds": 31.211886
+    },
+    {
+      "t_ms": 53916,
+      "phase": "logs",
+      "memtable_bytes": 30035360,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1666266,
+      "cpu_seconds": 31.250129
+    },
+    {
+      "t_ms": 54018,
+      "phase": "logs",
+      "memtable_bytes": 39116576,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1670266,
+      "cpu_seconds": 31.275869999999998
+    },
+    {
+      "t_ms": 54118,
+      "phase": "logs",
+      "memtable_bytes": 48199840,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1674266,
+      "cpu_seconds": 31.304802000000002
+    },
+    {
+      "t_ms": 54219,
+      "phase": "logs",
+      "memtable_bytes": 56712840,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1678116,
+      "cpu_seconds": 31.41993
+    },
+    {
+      "t_ms": 54320,
+      "phase": "logs",
+      "memtable_bytes": 65681232,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1682116,
+      "cpu_seconds": 31.46378
+    },
+    {
+      "t_ms": 54421,
+      "phase": "logs",
+      "memtable_bytes": 73630112,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1685566,
+      "cpu_seconds": 31.512824000000002
+    },
+    {
+      "t_ms": 54522,
+      "phase": "logs",
+      "memtable_bytes": 82369784,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1689316,
+      "cpu_seconds": 31.592023
+    },
+    {
+      "t_ms": 54624,
+      "phase": "logs",
+      "memtable_bytes": 89068384,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1692266,
+      "cpu_seconds": 31.696944000000002
+    },
+    {
+      "t_ms": 54725,
+      "phase": "logs",
+      "memtable_bytes": 94519776,
+      "flushes": 74,
+      "flushed_rows": 1655440,
+      "ingested_rows": 1694666,
+      "cpu_seconds": 31.764889
+    },
+    {
+      "t_ms": 54827,
+      "phase": "logs",
+      "memtable_bytes": 33670304,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1697466,
+      "cpu_seconds": 31.842976
+    },
+    {
+      "t_ms": 54927,
+      "phase": "logs",
+      "memtable_bytes": 41845856,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1701066,
+      "cpu_seconds": 31.888881
+    },
+    {
+      "t_ms": 55028,
+      "phase": "logs",
+      "memtable_bytes": 50246032,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1704916,
+      "cpu_seconds": 31.934390999999998
+    },
+    {
+      "t_ms": 55129,
+      "phase": "logs",
+      "memtable_bytes": 58761080,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1708516,
+      "cpu_seconds": 31.971787
+    },
+    {
+      "t_ms": 55231,
+      "phase": "logs",
+      "memtable_bytes": 66823808,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1712066,
+      "cpu_seconds": 32.074591
+    },
+    {
+      "t_ms": 55334,
+      "phase": "logs",
+      "memtable_bytes": 73860880,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1715266,
+      "cpu_seconds": 32.124454
+    },
+    {
+      "t_ms": 55434,
+      "phase": "logs",
+      "memtable_bytes": 82262080,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1718866,
+      "cpu_seconds": 32.209741
+    },
+    {
+      "t_ms": 55535,
+      "phase": "logs",
+      "memtable_bytes": 89075552,
+      "flushes": 75,
+      "flushed_rows": 1685040,
+      "ingested_rows": 1721866,
+      "cpu_seconds": 32.308604
+    },
+    {
+      "t_ms": 55637,
+      "phase": "logs",
+      "memtable_bytes": 30035360,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1725466,
+      "cpu_seconds": 32.34838
+    },
+    {
+      "t_ms": 55738,
+      "phase": "logs",
+      "memtable_bytes": 38664256,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1729266,
+      "cpu_seconds": 32.376395
+    },
+    {
+      "t_ms": 55839,
+      "phase": "logs",
+      "memtable_bytes": 45928000,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1732466,
+      "cpu_seconds": 32.405673
+    },
+    {
+      "t_ms": 55940,
+      "phase": "logs",
+      "memtable_bytes": 55009216,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1736466,
+      "cpu_seconds": 32.440408
+    },
+    {
+      "t_ms": 56042,
+      "phase": "logs",
+      "memtable_bytes": 64094528,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1740466,
+      "cpu_seconds": 32.470445
+    },
+    {
+      "t_ms": 56151,
+      "phase": "logs",
+      "memtable_bytes": 72610600,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1744466,
+      "cpu_seconds": 32.549351
+    },
+    {
+      "t_ms": 56252,
+      "phase": "logs",
+      "memtable_bytes": 81691816,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1748216,
+      "cpu_seconds": 32.634176
+    },
+    {
+      "t_ms": 56354,
+      "phase": "logs",
+      "memtable_bytes": 89864296,
+      "flushes": 76,
+      "flushed_rows": 1714640,
+      "ingested_rows": 1751816,
+      "cpu_seconds": 32.754327
+    },
+    {
+      "t_ms": 56455,
+      "phase": "logs",
+      "memtable_bytes": 29010728,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1754616,
+      "cpu_seconds": 32.795176999999995
+    },
+    {
+      "t_ms": 56556,
+      "phase": "logs",
+      "memtable_bytes": 36276520,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1757816,
+      "cpu_seconds": 32.817561
+    },
+    {
+      "t_ms": 56656,
+      "phase": "logs",
+      "memtable_bytes": 44226424,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1761416,
+      "cpu_seconds": 32.844699
+    },
+    {
+      "t_ms": 56757,
+      "phase": "logs",
+      "memtable_bytes": 53308664,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1765416,
+      "cpu_seconds": 32.875378
+    },
+    {
+      "t_ms": 56858,
+      "phase": "logs",
+      "memtable_bytes": 61709864,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1769016,
+      "cpu_seconds": 32.906581
+    },
+    {
+      "t_ms": 56959,
+      "phase": "logs",
+      "memtable_bytes": 70792104,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1773016,
+      "cpu_seconds": 32.938296
+    },
+    {
+      "t_ms": 57061,
+      "phase": "logs",
+      "memtable_bytes": 78967656,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1776616,
+      "cpu_seconds": 32.966398
+    },
+    {
+      "t_ms": 57162,
+      "phase": "logs",
+      "memtable_bytes": 87142184,
+      "flushes": 77,
+      "flushed_rows": 1744240,
+      "ingested_rows": 1780216,
+      "cpu_seconds": 33.077470000000005
+    },
+    {
+      "t_ms": 57262,
+      "phase": "logs",
+      "memtable_bytes": 26742984,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1783216,
+      "cpu_seconds": 33.163754999999995
+    },
+    {
+      "t_ms": 57363,
+      "phase": "logs",
+      "memtable_bytes": 34465192,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1786616,
+      "cpu_seconds": 33.295055
+    },
+    {
+      "t_ms": 57465,
+      "phase": "logs",
+      "memtable_bytes": 42188424,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1790016,
+      "cpu_seconds": 33.421005
+    },
+    {
+      "t_ms": 57566,
+      "phase": "logs",
+      "memtable_bytes": 48999848,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1793016,
+      "cpu_seconds": 33.522013
+    },
+    {
+      "t_ms": 57667,
+      "phase": "logs",
+      "memtable_bytes": 55813320,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1796016,
+      "cpu_seconds": 33.551363
+    },
+    {
+      "t_ms": 57768,
+      "phase": "logs",
+      "memtable_bytes": 63990920,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1799816,
+      "cpu_seconds": 33.609002000000004
+    },
+    {
+      "t_ms": 57869,
+      "phase": "logs",
+      "memtable_bytes": 63990920,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1800016,
+      "cpu_seconds": 33.712452
+    },
+    {
+      "t_ms": 57971,
+      "phase": "logs",
+      "memtable_bytes": 63990920,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1800016,
+      "cpu_seconds": 33.816537
+    },
+    {
+      "t_ms": 58071,
+      "phase": "metrics",
+      "memtable_bytes": 63990920,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1800016,
+      "cpu_seconds": 33.916705
+    },
+    {
+      "t_ms": 58172,
+      "phase": "metrics",
+      "memtable_bytes": 63990920,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1800016,
+      "cpu_seconds": 34.016801
+    },
+    {
+      "t_ms": 58274,
+      "phase": "metrics",
+      "memtable_bytes": 78212040,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1809616,
+      "cpu_seconds": 34.11075
+    },
+    {
+      "t_ms": 58376,
+      "phase": "metrics",
+      "memtable_bytes": 101676888,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1829416,
+      "cpu_seconds": 34.17234
+    },
+    {
+      "t_ms": 58477,
+      "phase": "metrics",
+      "memtable_bytes": 124430680,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1848616,
+      "cpu_seconds": 34.241784
+    },
+    {
+      "t_ms": 58578,
+      "phase": "metrics",
+      "memtable_bytes": 150028696,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1870216,
+      "cpu_seconds": 34.379986
+    },
+    {
+      "t_ms": 58679,
+      "phase": "metrics",
+      "memtable_bytes": 169938264,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1888816,
+      "cpu_seconds": 34.504774
+    },
+    {
+      "t_ms": 58780,
+      "phase": "metrics",
+      "memtable_bytes": 186292552,
+      "flushes": 78,
+      "flushed_rows": 1773840,
+      "ingested_rows": 1901416,
+      "cpu_seconds": 34.613282999999996
+    },
+    {
+      "t_ms": 58881,
+      "phase": "metrics",
+      "memtable_bytes": 144694752,
+      "flushes": 79,
+      "flushed_rows": 1830540,
+      "ingested_rows": 1922416,
+      "cpu_seconds": 34.735003000000006
+    },
+    {
+      "t_ms": 58983,
+      "phase": "metrics",
+      "memtable_bytes": 167448544,
+      "flushes": 79,
+      "flushed_rows": 1830540,
+      "ingested_rows": 1941616,
+      "cpu_seconds": 34.864249
+    },
+    {
+      "t_ms": 59083,
+      "phase": "metrics",
+      "memtable_bytes": 183796688,
+      "flushes": 79,
+      "flushed_rows": 1830540,
+      "ingested_rows": 1956016,
+      "cpu_seconds": 34.95734
+    },
+    {
+      "t_ms": 59184,
+      "phase": "metrics",
+      "memtable_bytes": 135455120,
+      "flushes": 80,
+      "flushed_rows": 1887240,
+      "ingested_rows": 1971316,
+      "cpu_seconds": 35.114064
+    },
+    {
+      "t_ms": 59285,
+      "phase": "metrics",
+      "memtable_bytes": 158208912,
+      "flushes": 80,
+      "flushed_rows": 1887240,
+      "ingested_rows": 1990516,
+      "cpu_seconds": 35.27706
+    },
+    {
+      "t_ms": 59386,
+      "phase": "metrics",
+      "memtable_bytes": 172430032,
+      "flushes": 80,
+      "flushed_rows": 1887240,
+      "ingested_rows": 2002516,
+      "cpu_seconds": 35.370496
+    },
+    {
+      "t_ms": 59487,
+      "phase": "metrics",
+      "memtable_bytes": 186651152,
+      "flushes": 80,
+      "flushed_rows": 1887240,
+      "ingested_rows": 2016616,
+      "cpu_seconds": 35.464988
+    },
+    {
+      "t_ms": 59588,
+      "phase": "metrics",
+      "memtable_bytes": 139369000,
+      "flushes": 81,
+      "flushed_rows": 1943940,
+      "ingested_rows": 2031316,
+      "cpu_seconds": 35.575355
+    },
+    {
+      "t_ms": 59689,
+      "phase": "metrics",
+      "memtable_bytes": 156075744,
+      "flushes": 81,
+      "flushed_rows": 1943940,
+      "ingested_rows": 2045416,
+      "cpu_seconds": 35.675827999999996
+    },
+    {
+      "t_ms": 59791,
+      "phase": "metrics",
+      "memtable_bytes": 167811240,
+      "flushes": 81,
+      "flushed_rows": 1943940,
+      "ingested_rows": 2057416,
+      "cpu_seconds": 35.756944000000004
+    },
+    {
+      "t_ms": 59892,
+      "phase": "metrics",
+      "memtable_bytes": 117313976,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2069416,
+      "cpu_seconds": 35.843513
+    },
+    {
+      "t_ms": 59993,
+      "phase": "metrics",
+      "memtable_bytes": 131893696,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2082016,
+      "cpu_seconds": 35.954015
+    },
+    {
+      "t_ms": 60094,
+      "phase": "metrics",
+      "memtable_bytes": 149317640,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2098516,
+      "cpu_seconds": 36.082802
+    },
+    {
+      "t_ms": 60195,
+      "phase": "metrics",
+      "memtable_bytes": 174557056,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2117716,
+      "cpu_seconds": 36.247624
+    },
+    {
+      "t_ms": 60297,
+      "phase": "metrics",
+      "memtable_bytes": 197310848,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2136916,
+      "cpu_seconds": 36.398967999999996
+    },
+    {
+      "t_ms": 60397,
+      "phase": "metrics",
+      "memtable_bytes": 220064640,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2156116,
+      "cpu_seconds": 36.559219999999996
+    },
+    {
+      "t_ms": 60499,
+      "phase": "metrics",
+      "memtable_bytes": 242818432,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2175316,
+      "cpu_seconds": 36.747138
+    },
+    {
+      "t_ms": 60600,
+      "phase": "metrics",
+      "memtable_bytes": 257398152,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2187616,
+      "cpu_seconds": 36.842036
+    },
+    {
+      "t_ms": 60701,
+      "phase": "metrics",
+      "memtable_bytes": 280151944,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2206816,
+      "cpu_seconds": 37.046167
+    },
+    {
+      "t_ms": 60802,
+      "phase": "metrics",
+      "memtable_bytes": 300061512,
+      "flushes": 82,
+      "flushed_rows": 2000640,
+      "ingested_rows": 2223616,
+      "cpu_seconds": 37.207434
+    },
+    {
+      "t_ms": 60906,
+      "phase": "metrics",
+      "memtable_bytes": 252058064,
+      "flushes": 83,
+      "flushed_rows": 2057340,
+      "ingested_rows": 2240116,
+      "cpu_seconds": 37.358841
+    },
+    {
+      "t_ms": 61006,
+      "phase": "metrics",
+      "memtable_bytes": 272684832,
+      "flushes": 83,
+      "flushed_rows": 2057340,
+      "ingested_rows": 2257216,
+      "cpu_seconds": 37.493387
+    },
+    {
+      "t_ms": 61107,
+      "phase": "metrics",
+      "memtable_bytes": 292594400,
+      "flushes": 83,
+      "flushed_rows": 2057340,
+      "ingested_rows": 2274016,
+      "cpu_seconds": 37.615023
+    },
+    {
+      "t_ms": 61208,
+      "phase": "metrics",
+      "memtable_bytes": 245304056,
+      "flushes": 84,
+      "flushed_rows": 2114040,
+      "ingested_rows": 2290816,
+      "cpu_seconds": 37.829735
+    },
+    {
+      "t_ms": 61310,
+      "phase": "metrics",
+      "memtable_bytes": 269115216,
+      "flushes": 84,
+      "flushed_rows": 2114040,
+      "ingested_rows": 2312416,
+      "cpu_seconds": 38.017694999999996
+    },
+    {
+      "t_ms": 61411,
+      "phase": "metrics",
+      "memtable_bytes": 288676424,
+      "flushes": 84,
+      "flushed_rows": 2114040,
+      "ingested_rows": 2327416,
+      "cpu_seconds": 38.152434
+    },
+    {
+      "t_ms": 61513,
+      "phase": "metrics",
+      "memtable_bytes": 237847184,
+      "flushes": 85,
+      "flushed_rows": 2170740,
+      "ingested_rows": 2341216,
+      "cpu_seconds": 38.271035
+    },
+    {
+      "t_ms": 61614,
+      "phase": "metrics",
+      "memtable_bytes": 261309984,
+      "flushes": 85,
+      "flushed_rows": 2170740,
+      "ingested_rows": 2361016,
+      "cpu_seconds": 38.46164
+    },
+    {
+      "t_ms": 61715,
+      "phase": "metrics",
+      "memtable_bytes": 277666320,
+      "flushes": 85,
+      "flushed_rows": 2170740,
+      "ingested_rows": 2374816,
+      "cpu_seconds": 38.571656000000004
+    },
+    {
+      "t_ms": 61816,
+      "phase": "metrics",
+      "memtable_bytes": 292596448,
+      "flushes": 85,
+      "flushed_rows": 2170740,
+      "ingested_rows": 2387416,
+      "cpu_seconds": 38.676848
+    },
+    {
+      "t_ms": 61917,
+      "phase": "metrics",
+      "memtable_bytes": 237488584,
+      "flushes": 86,
+      "flushed_rows": 2227440,
+      "ingested_rows": 2400016,
+      "cpu_seconds": 38.846698
+    },
+    {
+      "t_ms": 62019,
+      "phase": "metrics",
+      "memtable_bytes": 237488584,
+      "flushes": 86,
+      "flushed_rows": 2227440,
+      "ingested_rows": 2400016,
+      "cpu_seconds": 39.022091
+    }
+  ],
+  "recovery": {
+    "memtable_bytes_at_crash": 237488584,
+    "wal_records_replayed": 1014,
+    "wal_records_skipped": 28965,
+    "open_seconds": 0.500721178
+  },
+  "storage": {
+    "flush_seconds": 0.98990006,
+    "compaction_seconds": 0.605710654,
+    "compaction_merges": 5,
+    "segments": 61,
+    "segment_bytes": 86822661,
+    "trace_filter_bytes": 1045664,
+    "bytes_per_span": 47.92815893682126,
+    "bytes_per_log": 47.261628,
+    "bytes_per_metric_point": 2.029565,
+    "otlp_bytes_total": 365474318,
+    "compression_ratio_vs_otlp": 4.209434654392821,
+    "wal_payload_bytes_written": 366170324,
+    "segment_bytes_written_flush": 88862007,
+    "segment_bytes_written_compaction": 64456872,
+    "write_amplification_vs_otlp": 1.4214109649149136,
+    "peak_rss_mb": 1705.1953125
+  },
+  "queries": [
+    {
+      "name": "trace_by_id",
+      "sql_example": "SELECT * FROM spans WHERE trace_id = 'f465b9a16a9e786e4f450980185dc406' ORDER BY start_time",
+      "runs": 10,
+      "p50_ms": 27.519429000000002,
+      "p95_ms": 35.312095,
+      "p99_ms": 35.312095,
+      "max_ms": 35.312095,
+      "rows_last": 8
+    },
+    {
+      "name": "logs_15min_one_service_count",
+      "sql_example": "SELECT count(*) FROM logs WHERE service_name = 'checkout' AND timestamp >= to_timestamp_nanos(1700000000000000000) AND timestamp < to_timestamp_nanos(1700000900000000000)",
+      "runs": 10,
+      "p50_ms": 10.156184,
+      "p95_ms": 13.413012,
+      "p99_ms": 13.413012,
+      "max_ms": 13.413012,
+      "rows_last": 1
+    },
+    {
+      "name": "logs_errors_by_service_all_time",
+      "sql_example": "SELECT service_name, count(*) AS n FROM logs WHERE severity_number >= 17 GROUP BY service_name ORDER BY n DESC",
+      "runs": 10,
+      "p50_ms": 26.130718,
+      "p95_ms": 29.063642,
+      "p99_ms": 29.063642,
+      "max_ms": 29.063642,
+      "rows_last": 8
+    },
+    {
+      "name": "spans_p99_duration_by_service_1h",
+      "sql_example": "SELECT service_name, approx_percentile_cont(duration_ns, 0.99) AS p99 FROM spans WHERE start_time >= to_timestamp_nanos(1700000000000000000) AND start_time < to_timestamp_nanos(1700003600000000000) GROUP BY service_name",
+      "runs": 10,
+      "p50_ms": 20.935575,
+      "p95_ms": 23.721197999999998,
+      "p99_ms": 23.721197999999998,
+      "max_ms": 23.721197999999998,
+      "rows_last": 8
+    },
+    {
+      "name": "logs_needle_user_id_all_time",
+      "sql_example": "SELECT count(*) FROM logs WHERE attributes['user.id'] = 'u0'",
+      "runs": 10,
+      "p50_ms": 32.44127,
+      "p95_ms": 34.179085,
+      "p99_ms": 34.179085,
+      "max_ms": 34.179085,
+      "rows_last": 1
+    },
+    {
+      "name": "metrics_one_metric_by_series",
+      "sql_example": "SELECT series_id, max(value_double) FROM metrics WHERE metric_name = 'system.cpu.utilization' AND attributes['shard'] = '0' GROUP BY series_id",
+      "runs": 10,
+      "p50_ms": 24.880708000000002,
+      "p95_ms": 27.283727,
+      "p99_ms": 27.283727,
+      "max_ms": 27.283727,
+      "rows_last": 8
+    }
+  ]
+}

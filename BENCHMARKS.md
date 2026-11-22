@@ -281,6 +281,21 @@ Medians of 3 runs; ranges are in the results directory.
 - **Harness artifact:** the harness clones every request before ingest,
   8-15% of sampled CPU in every build; CPU per record figures include it.
 
+Follow-up (same directory, quiet disk):
+
+- **32 writers, batch 500:** the watermark sync still costs 14-24% of
+  throughput (35-41% at 8 writers) and 5-13 ms of request p99. Group
+  commits carry 9-16 records instead of 4, which shares each watermark
+  sync. Flush fell behind in both builds (memtables grow through every
+  phase, up to about 860 MB of the 1 GiB limit) but caused no backpressure,
+  so it did not cause the narrowing; in longer runs it would cap both.
+- **Matched profiles of both builds:** at batch 50 the CPU increase is
+  mostly conversion (spans +3.55, logs +1.86 CPU s per million records),
+  partly offset by fewer flushes. At batch 500 it is spread over flush,
+  conversion and WAL payload encoding. Identical work (the harness clone
+  and the request drop) also costs 0.5-2.5 more in `fef7106`; that cause is
+  not identified.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

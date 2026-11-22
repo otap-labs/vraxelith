@@ -1,0 +1,13 @@
+environment: {"cpus":16,"kernel":"6.18.58.1-microsoft-standard-WSL2","cpu_model":"AMD EPYC 7763 64-Core Processor","mem_total_kb":32841584,"git_commit":"4f3fb7b","profile":"release"}
+ingest spans: 800016 records in 25.88s = 30914/s, 19.3 CPU-s per M records, request p50 10.8 ms p99 26.7 ms, 45 flushes, 0 retries, memtable 11 MB at end
+ingest logs: 1000000 records in 29.68s = 33696/s, 15.9 CPU-s per M records, request p50 10.7 ms p99 24.8 ms, 33 flushes, 0 retries, memtable 63 MB at end
+ingest metrics: 600000 records in 3.66s = 163847/s, 7.9 CPU-s per M records, request p50 12.6 ms p99 31.1 ms, 8 flushes, 0 retries, memtable 237 MB at end
+recovery: replayed 1014 WAL records in 0.50s
+storage: {"flush_seconds":0.98990006,"compaction_seconds":0.605710654,"compaction_merges":5,"segments":61,"segment_bytes":86822661,"trace_filter_bytes":1045664,"bytes_per_span":47.92815893682126,"bytes_per_log":47.261628,"bytes_per_metric_point":2.029565,"otlp_bytes_total":365474318,"compression_ratio_vs_otlp":4.209434654392821,"wal_payload_bytes_written":366170324,"segment_bytes_written_flush":88862007,"segment_bytes_written_compaction":64456872,"write_amplification_vs_otlp":1.4214109649149136,"peak_rss_mb":1705.1953125}
+query trace_by_id: p50 27.52 ms, p95 35.31 ms, p99 35.31 ms (rows 8)
+query logs_15min_one_service_count: p50 10.16 ms, p95 13.41 ms, p99 13.41 ms (rows 1)
+query logs_errors_by_service_all_time: p50 26.13 ms, p95 29.06 ms, p99 29.06 ms (rows 8)
+query spans_p99_duration_by_service_1h: p50 20.94 ms, p95 23.72 ms, p99 23.72 ms (rows 8)
+query logs_needle_user_id_all_time: p50 32.44 ms, p95 34.18 ms, p99 34.18 ms (rows 1)
+query metrics_one_metric_by_series: p50 24.88 ms, p95 27.28 ms, p99 27.28 ms (rows 8)
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-21-r33/raw/matched-base-profile-b50-3.json

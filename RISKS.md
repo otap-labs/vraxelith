@@ -511,13 +511,16 @@ Short form. Full description and mitigation for each risk are in
   phases of 2-44 s. The throughput loss is the watermark `fdatasync`: it
   runs after the data sync in every group commit (2.7 ms mean against
   5.8 ms on this WSL2 disk), and a diagnostic build without it restores the
-  old throughput. CPU per record is 20-33% higher for spans and logs; 6-16%
-  remains without the watermark sync and is not attributed yet.
+  old throughput. At 32 writers larger group commits share the watermark
+  sync and the loss shrinks to 14-24%. CPU per record is 20-33% higher for
+  spans and logs: matched profiles put the batch-50 increase mostly in
+  conversion (per-request fixed cost of the 3B converter); at batch 500 it
+  is spread over flush, conversion and WAL encoding, and identical work
+  (request clone and drop) also got slower for an unidentified reason.
 - **Next step:** reduce the cost of the second sync on the commit path
   without weakening the acknowledgement guarantee (for example, overlap or
-  amortize it), measured on bare metal as well (R-01); attribute the
-  residual CPU with a profile of the old build or a conversion
-  micro-benchmark. Storage cost is unaffected (+0.7% bytes per span).
+  amortize it), measured on bare metal as well (R-01); reduce the
+  converter's per-request fixed cost. Storage cost is unaffected (+0.7% bytes per span).
 - **Related evidence (not an attribution):** the segment format benchmark
   (ADR-0009) measured Parquet segment encoding at 1.6-3.6 s of CPU per 1M
   rows on one thread, about 35% of it zstd for logs and spans. The flush

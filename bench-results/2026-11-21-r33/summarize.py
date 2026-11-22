@@ -14,7 +14,9 @@ import statistics
 import sys
 
 RAW = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "raw")
-NAME = re.compile(r"(?P<set>reduced|full)-(?P<build>[a-z-]+)-b(?P<batch>\d+)-(?P<run>\d+)\.json$")
+NAME = re.compile(
+    r"(?P<set>reduced|full|matched)-(?P<build>[a-z-]+?)(?:-c(?P<conc>\d+))?-b(?P<batch>\d+)-(?P<run>\d+)\.json$"
+)
 SIGNALS = ["spans", "logs", "metrics"]
 
 
@@ -25,7 +27,8 @@ def load():
         if not m:
             continue
         with open(path) as f:
-            runs[(m["set"], m["build"], int(m["batch"]))].append(json.load(f))
+            build = m["build"] + (f"-c{m['conc']}" if m["conc"] else "")
+            runs[(m["set"], build, int(m["batch"]))].append(json.load(f))
     return runs
 
 
@@ -83,6 +86,42 @@ def flush(runs, dataset, builds):
                     f"{rng([p['memtable_bytes_end'] / 1e6 for p in ps])} | "
                     f"{rng([p['memtable_bytes_max'] / 1e6 for p in ps])} |"
                 )
+
+
+def quarters(report, signal):
+    tl = [x for x in report["timeline"] if x["phase"] == signal and x["ingested_rows"] > 0]
+    n = len(tl)
+    if n < 4:
+        return None
+    return [max(x["memtable_bytes"] for x in tl[i * n // 4:(i + 1) * n // 4]) // 1_000_000 for i in range(4)]
+
+
+def concurrency(runs):
+    builds = [b for b in ("diag", "nowm", "diag-c32", "nowm-c32") if runs.get(("full", b, 500))]
+    if not any(b.endswith("-c32") for b in builds):
+        return
+    print("\n### full, batch 500: concurrency 8 vs 32 (diagnostic builds)\n")
+    print("Min-max across runs (median). Request p99 is the harness acknowledgement latency")
+    print("(retries included); commit p99 is the WAL timer (bucketed). Memtable growth: the")
+    print("highest memtable MB in the first and last quarter of the phase, per run.\n")
+    print("| Build | Signal | rec/s | Request p99 ms | Commit p99 ms | Records per group commit | Syncs/s | Data sync mean ms | Flushes | Retries | Memtable MB, first -> last quarter |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    for b in builds:
+        rs = runs[("full", b, 500)]
+        for s in SIGNALS:
+            ps = [phase(r, s) for r in rs]
+            d = [p["wal_diag"] for p in ps]
+            q = [quarters(r, s) for r in rs]
+            growth = ", ".join(f"{x[0]}->{x[3]}" for x in q if x)
+            print(
+                f"| {b} | {s} | {rng([p['records_per_second'] for p in ps])} | "
+                f"{rng([p['request_latency_ms_p99'] for p in ps], '{:.1f}')} | "
+                f"{rng([x['commit_ns']['p99'] / 1e6 for x in d], '{:.1f}')} | "
+                f"{rng([x['batch_records']['mean'] for x in d], '{:.1f}')} | "
+                f"{rng([x['data_sync_ns']['count'] / p['wall_seconds'] for x, p in zip(d, ps)])} | "
+                f"{rng([x['data_sync_ns']['mean'] / 1e6 for x in d], '{:.2f}')} | "
+                f"{rng([p['flushes'] for p in ps])} | {rng([p['retries'] for p in ps])} | {growth} |"
+            )
 
 
 def us(ns):
@@ -163,42 +202,89 @@ CATEGORIES = [
 ]
 
 
-def profiles(raw):
-    files = sorted(glob.glob(os.path.join(raw, "*.folded.gz")))
-    if not files:
-        return
-    print("\n### CPU profile shares (sampled, `new-profile` build)\n")
-    print("Shares of samples per phase; coverage = samples / (CPU s x Hz). Samples are lost")
-    print("when SIGPROF signals coalesce, so only proportions are meaningful.\n")
-    table = collections.OrderedDict()
-    for path in files:
+def profile_runs(raw):
+    """(set, build, batch, signal) -> list of (Counter of category samples, total, coverage, CPU s/M)."""
+    out = collections.defaultdict(list)
+    for path in sorted(glob.glob(os.path.join(raw, "*.folded.gz"))):
         base = os.path.basename(path)
         m = re.match(r"(.*)\.(spans|logs|metrics)\.folded\.gz$", base)
-        if not m:
+        n = NAME.search(m[1] + ".json") if m else None
+        if not n:
             continue
         with open(os.path.join(raw, m[1] + ".json")) as f:
             rep = json.load(f)
         hz = rep["args"]["profile_hz"]
-        cpu = phase(rep, m[2])["cpu_seconds"]
+        p = phase(rep, m[2])
         counts = collections.Counter()
         total = 0
         for line in gzip.open(path, "rt"):
-            stack, n = line.rsplit(" ", 1)
-            n = int(n)
-            total += n
+            stack, k = line.rsplit(" ", 1)
+            k = int(k)
+            total += k
             for name, test in CATEGORIES:
                 if test(stack):
-                    counts[name] += n
+                    counts[name] += k
                     break
             else:
-                counts["other (runtime, allocator, ...)"] += n
-        table[f"{m[1]} {m[2]}"] = (counts, total, total / (cpu * hz) if cpu else 0)
-    cats = [c for c, _ in CATEGORIES] + ["other (runtime, allocator, ...)"]
-    print("| Category | " + " | ".join(table) + " |")
-    print("|---|" + "---|" * len(table))
-    for c in cats:
-        print(f"| {c} | " + " | ".join(f"{v[0][c] / v[1]:.0%}" if v[1] else "-" for v in table.values()) + " |")
-    print("| samples (coverage) | " + " | ".join(f"{v[1]} ({v[2]:.0%})" for v in table.values()) + " |")
+                counts[OTHER] += k
+        cov = total / (p["cpu_seconds"] * hz) if p["cpu_seconds"] else 0
+        out[(n["set"], n["build"], int(n["batch"]), m[2])].append(
+            (counts, total, cov, p["cpu_seconds_per_million_records"])
+        )
+    return out
+
+
+OTHER = "other (runtime, allocator, ...)"
+
+
+def profiles(raw):
+    prof = profile_runs(raw)
+    if not prof:
+        return
+    cats = [c for c, _ in CATEGORIES] + [OTHER]
+
+    def cpu_per_m(entries, cat):
+        # Category share of samples times the phase's measured CPU per record.
+        return [c[cat] / t * cpu for c, t, _, cpu in entries if t]
+
+    earlier = {k: v for k, v in prof.items() if k[0] == "full"}
+    if earlier:
+        print("\n### Earlier CPU profile (`full-new-profile`, one run per batch)\n")
+        print("**Potentially affected by cleanup:** free space on the disk rose by about 13 GB")
+        print("(33 -> 46 GB, `raw/runs.log`) during the batch-50 run, so a large deletion by")
+        print("another process overlapped it. Superseded by the matched profiles below.\n")
+        keys = sorted(earlier, key=lambda k: (k[2], SIGNALS.index(k[3])))
+        print("| Category | " + " | ".join(f"b{k[2]} {k[3]}" for k in keys) + " |")
+        print("|---|" + "---|" * len(keys))
+        for c in cats:
+            print(f"| {c} | " + " | ".join(f"{earlier[k][0][0][c] / earlier[k][0][1]:.0%}" for k in keys) + " |")
+        print("| samples (coverage) | " + " | ".join(f"{earlier[k][0][1]} ({earlier[k][0][2]:.0%})" for k in keys) + " |")
+
+    matched = {k: v for k, v in prof.items() if k[0] == "matched"}
+    if not matched:
+        return
+    print("\n### Matched CPU profiles: `base-profile` (4f3fb7b) vs `new-profile` (fef7106)\n")
+    print("Same settings, alternating runs, quiet disk. CPU s per million records by category =")
+    print("share of samples x the phase's measured CPU per record, median across runs. Coverage")
+    print("is samples / (CPU s x Hz); only shares are sampled, the CPU totals are measured.\n")
+    for batch in (500, 50):
+        for s_ in SIGNALS:
+            a = matched.get(("matched", "base-profile", batch, s_), [])
+            b = matched.get(("matched", "new-profile", batch, s_), [])
+            if not a or not b:
+                continue
+            ta = statistics.median([e[3] for e in a])
+            tb = statistics.median([e[3] for e in b])
+            print(f"\n#### batch {batch}, {s_}: total {ta:.2f} -> {tb:.2f} CPU s/M ({tb / ta - 1:+.0%}); "
+                  f"runs {len(a)}/{len(b)}; coverage {min(e[2] for e in a + b):.0%}-{max(e[2] for e in a + b):.0%}\n")
+            print("| Category | base CPU s/M | new CPU s/M | Change |")
+            print("|---|---|---|---|")
+            for c in cats:
+                va = statistics.median(cpu_per_m(a, c))
+                vb = statistics.median(cpu_per_m(b, c))
+                if va < 0.05 and vb < 0.05:
+                    continue
+                print(f"| {c} | {rng(cpu_per_m(a, c), '{:.2f}')} | {rng(cpu_per_m(b, c), '{:.2f}')} | {vb - va:+.2f} |")
 
 
 def main():
@@ -207,6 +293,7 @@ def main():
         if any(k[0] == dataset for k in runs):
             compare(runs, dataset, "base", "new")
             flush(runs, dataset, ["base", "new", "diag", "nowm"])
+    concurrency(runs)
     if any(k[1] in ("diag", "nowm") for k in runs):
         compare(runs, "full", "diag", "nowm")
         diag(runs, "full", ["diag", "nowm"])

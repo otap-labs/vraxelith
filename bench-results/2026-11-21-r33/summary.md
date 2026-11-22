@@ -81,6 +81,27 @@ highest timeline sample in the phase (min-max across runs).
 | nowm | 50 | logs | 28.3-28.9 (28.5) | 7-7 (7) | 0-0 (0) | 92-92 (92) | 108-110 (108) |
 | nowm | 50 | metrics | 3.1-3.3 (3.3) | 3-3 (3) | 0-0 (0) | 181-181 (181) | 212-220 (214) |
 
+### full, batch 500: concurrency 8 vs 32 (diagnostic builds)
+
+Min-max across runs (median). Request p99 is the harness acknowledgement latency
+(retries included); commit p99 is the WAL timer (bucketed). Memtable growth: the
+highest memtable MB in the first and last quarter of the phase, per run.
+
+| Build | Signal | rec/s | Request p99 ms | Commit p99 ms | Records per group commit | Syncs/s | Data sync mean ms | Flushes | Retries | Memtable MB, first -> last quarter |
+|---|---|---|---|---|---|---|---|---|---|---|
+| diag | spans | 220,778-222,472 (221,841) | 29.6-33.5 (32.1) | 25.2-29.4 (25.2) | 4.0-4.0 (4.0) | 112-113 (112) | 5.64-5.76 (5.72) | 3-3 (3) | 0-0 (0) | 94->190, 83->199, 90->197 |
+| diag | logs | 208,120-212,106 (210,903) | 31.3-33.8 (32.3) | 29.4-29.4 (29.4) | 4.0-4.0 (4.0) | 104-106 (105) | 6.02-6.33 (6.06) | 6-6 (6) | 0-0 (0) | 160->149, 160->146, 161->150 |
+| diag | metrics | 134,155-137,297 (134,670) | 27.9-33.3 (32.7) | 29.4-29.4 (29.4) | 4.0-4.0 (4.0) | 112-115 (112) | 5.78-5.90 (5.87) | 4-4 (4) | 0-0 (0) | 131->158, 130->162, 127->166 |
+| nowm | spans | 297,910-343,927 (299,517) | 21.8-28.4 (26.0) | 21.0-25.2 (25.2) | 3.8-4.0 (3.9) | 156-175 (156) | 5.28-5.95 (5.82) | 2-2 (2) | 0-0 (0) | 78->261, 76->278, 85->247 |
+| nowm | logs | 275,843-307,573 (288,860) | 27.4-32.0 (28.3) | 25.2-29.4 (25.2) | 4.0-4.0 (4.0) | 139-155 (145) | 5.81-6.49 (6.31) | 5-5 (5) | 0-0 (0) | 228->323, 244->359, 228->310 |
+| nowm | metrics | 183,086-190,162 (189,960) | 26.8-28.9 (26.9) | 25.2-25.2 (25.2) | 4.0-4.0 (4.0) | 153-159 (158) | 5.99-6.21 (6.05) | 5-6 (5) | 0-0 (0) | 298->251, 342->280, 292->242 |
+| diag-c32 | spans | 386,759-453,829 (448,770) | 49.7-58.4 (49.9) | 41.9-41.9 (41.9) | 10.3-11.7 (11.0) | 67-88 (82) | 7.12-7.82 (7.41) | 0-1 (1) | 0-0 (0) | 84->355, 80->325, 82->345 |
+| diag-c32 | logs | 460,220-529,543 (524,280) | 44.4-63.5 (55.0) | 41.9-50.3 (50.3) | 14.8-15.6 (14.9) | 62-71 (67) | 8.10-8.87 (8.76) | 1-2 (2) | 0-0 (0) | 362->653, 302->588, 302->594 |
+| diag-c32 | metrics | 364,029-445,407 (442,401) | 34.6-40.4 (40.1) | 33.6-41.9 (33.6) | 15.7-16.0 (15.9) | 77-94 (92) | 6.94-7.34 (7.03) | 2-2 (2) | 0-0 (0) | 679->815, 624->782, 626->781 |
+| nowm-c32 | spans | 492,825-513,698 (513,280) | 40.9-53.9 (43.8) | 29.4-50.3 (33.6) | 8.7-9.5 (9.1) | 109-119 (110) | 7.18-7.66 (7.22) | 0-0 (0) | 0-0 (0) | 70->347, 58->361, 67->362 |
+| nowm-c32 | logs | 605,546-640,953 (626,872) | 40.6-42.8 (42.1) | 33.6-41.9 (33.6) | 13.8-14.5 (13.9) | 87-91 (88) | 8.21-8.36 (8.35) | 1-1 (1) | 0-0 (0) | 362->651, 362->659, 362->660 |
+| nowm-c32 | metrics | 548,439-558,390 (550,458) | 34.7-39.1 (35.2) | 29.4-33.6 (33.6) | 15.5-15.6 (15.5) | 117-120 (118) | 7.17-7.31 (7.24) | 1-1 (1) | 0-0 (0) | 665->823, 665->856, 665->858 |
+
 ### full: diag vs nowm
 
 Ranges are min-max across runs, median in parentheses; change compares medians.
@@ -126,25 +147,130 @@ resolution for p50/p99); CPU times are exact thread CPU (`CLOCK_THREAD_CPUTIME_I
 | total CPU s/M | 9.75-10.38 (10.06) | 8.53-8.84 (8.54) | 7.60-7.98 (7.98) | 24.20-25.06 (24.88) | 18.70-21.32 (19.24) | 7.98-8.64 (8.62) | 8.05-9.11 (8.57) | 7.80-8.64 (8.00) | 8.96-9.90 (9.25) | 20.85-22.41 (22.12) | 15.67-17.48 (16.63) | 7.70-9.21 (7.84) |
 | rec/s | 220,778-222,472 (221,841) | 208,120-212,106 (210,903) | 134,155-137,297 (134,670) | 22,615-22,776 (22,616) | 22,633-23,992 (23,279) | 129,141-140,376 (138,020) | 297,910-343,927 (299,517) | 275,843-307,573 (288,860) | 183,086-190,162 (189,960) | 33,152-33,934 (33,923) | 34,601-35,349 (35,043) | 183,597-190,815 (184,123) |
 
-### CPU profile shares (sampled, `new-profile` build)
+### Earlier CPU profile (`full-new-profile`, one run per batch)
 
-Shares of samples per phase; coverage = samples / (CPU s x Hz). Samples are lost
-when SIGPROF signals coalesce, so only proportions are meaningful.
+**Potentially affected by cleanup:** free space on the disk rose by about 13 GB
+(33 -> 46 GB, `raw/runs.log`) during the batch-50 run, so a large deletion by
+another process overlapped it. Superseded by the matched profiles below.
 
-| Category | full-new-profile-b50-1 logs | full-new-profile-b50-1 metrics | full-new-profile-b50-1 spans | full-new-profile-b500-1 logs | full-new-profile-b500-1 metrics | full-new-profile-b500-1 spans |
+| Category | b50 spans | b50 logs | b50 metrics | b500 spans | b500 logs | b500 metrics |
 |---|---|---|---|---|---|---|
-| flush: zstd | 4% | 1% | 4% | 12% | 1% | 6% |
-| flush: parquet encode | 7% | 7% | 7% | 18% | 11% | 10% |
-| flush: sort | 5% | 10% | 6% | 12% | 13% | 14% |
-| flush: other | 9% | 21% | 15% | 11% | 21% | 10% |
+| flush: zstd | 4% | 4% | 1% | 6% | 12% | 1% |
+| flush: parquet encode | 7% | 7% | 7% | 10% | 18% | 11% |
+| flush: sort | 6% | 5% | 10% | 14% | 12% | 13% |
+| flush: other | 15% | 9% | 21% | 10% | 11% | 21% |
 | compaction | 0% | 0% | 0% | 0% | 0% | 0% |
-| conversion | 24% | 21% | 27% | 10% | 18% | 13% |
-| WAL payload encode | 6% | 6% | 4% | 8% | 7% | 8% |
-| WAL writer thread | 6% | 3% | 6% | 2% | 3% | 2% |
-| WAL submit | 0% | 0% | 1% | 0% | 0% | 0% |
-| harness: request clone | 15% | 12% | 10% | 9% | 9% | 8% |
-| request drop (decoded OTLP freed) | 16% | 18% | 13% | 17% | 13% | 28% |
-| engine ingest other | 0% | 0% | 1% | 0% | 1% | 0% |
+| conversion | 27% | 24% | 21% | 13% | 10% | 18% |
+| WAL payload encode | 4% | 6% | 6% | 8% | 8% | 7% |
+| WAL writer thread | 6% | 6% | 3% | 2% | 2% | 3% |
+| WAL submit | 1% | 0% | 0% | 0% | 0% | 0% |
+| harness: request clone | 10% | 15% | 12% | 8% | 9% | 9% |
+| request drop (decoded OTLP freed) | 13% | 16% | 18% | 28% | 17% | 13% |
+| engine ingest other | 1% | 0% | 0% | 0% | 0% | 1% |
 | harness other | 0% | 0% | 0% | 0% | 0% | 0% |
-| other (runtime, allocator, ...) | 7% | 1% | 5% | 2% | 3% | 1% |
-| samples (coverage) | 1620 (83%) | 521 (70%) | 1485 (82%) | 682 (76%) | 372 (76%) | 614 (75%) |
+| other (runtime, allocator, ...) | 5% | 7% | 1% | 1% | 2% | 3% |
+| samples (coverage) | 1485 (82%) | 1620 (83%) | 521 (70%) | 614 (75%) | 682 (76%) | 372 (76%) |
+
+### Matched CPU profiles: `base-profile` (4f3fb7b) vs `new-profile` (fef7106)
+
+Same settings, alternating runs, quiet disk. CPU s per million records by category =
+share of samples x the phase's measured CPU per record, median across runs. Coverage
+is samples / (CPU s x Hz); only shares are sampled, the CPU totals are measured.
+
+
+#### batch 500, spans: total 8.11 -> 10.50 CPU s/M (+30%); runs 3/3; coverage 73%-76%
+
+| Category | base CPU s/M | new CPU s/M | Change |
+|---|---|---|---|
+| flush: zstd | 0.44-0.47 (0.45) | 0.55-0.65 (0.64) | +0.19 |
+| flush: parquet encode | 0.88-1.17 (1.09) | 1.04-1.19 (1.11) | +0.02 |
+| flush: sort | 0.83-1.02 (0.86) | 1.36-1.44 (1.40) | +0.54 |
+| flush: other | 0.49-0.60 (0.59) | 1.00-1.30 (1.05) | +0.46 |
+| conversion | 0.93-1.20 (1.10) | 1.08-1.53 (1.28) | +0.17 |
+| WAL payload encode | 0.63-0.88 (0.68) | 0.85-1.07 (1.03) | +0.35 |
+| WAL writer thread | 0.07-0.23 (0.07) | 0.19-0.22 (0.19) | +0.12 |
+| harness: request clone | 0.41-0.91 (0.59) | 0.83-0.95 (0.87) | +0.28 |
+| request drop (decoded OTLP freed) | 2.04-2.35 (2.15) | 2.55-2.74 (2.68) | +0.53 |
+| other (runtime, allocator, ...) | 0.07-0.19 (0.12) | 0.09-0.19 (0.10) | -0.02 |
+
+#### batch 500, logs: total 6.79 -> 8.65 CPU s/M (+27%); runs 3/3; coverage 72%-77%
+
+| Category | base CPU s/M | new CPU s/M | Change |
+|---|---|---|---|
+| flush: zstd | 0.82-0.99 (0.84) | 0.90-1.07 (1.02) | +0.19 |
+| flush: parquet encode | 1.29-1.53 (1.41) | 1.45-1.58 (1.52) | +0.11 |
+| flush: sort | 0.79-0.93 (0.92) | 1.07-1.19 (1.07) | +0.16 |
+| flush: other | 0.43-0.53 (0.47) | 0.74-0.78 (0.75) | +0.29 |
+| conversion | 0.51-0.70 (0.65) | 0.86-0.95 (0.95) | +0.30 |
+| WAL payload encode | 0.42-0.47 (0.47) | 0.56-0.80 (0.73) | +0.26 |
+| WAL writer thread | 0.08-0.17 (0.14) | 0.14-0.24 (0.20) | +0.06 |
+| harness: request clone | 0.49-0.51 (0.50) | 0.70-0.73 (0.73) | +0.23 |
+| request drop (decoded OTLP freed) | 1.21-1.46 (1.29) | 1.48-1.66 (1.53) | +0.24 |
+| other (runtime, allocator, ...) | 0.05-0.11 (0.05) | 0.09-0.14 (0.12) | +0.07 |
+
+#### batch 500, metrics: total 8.05 -> 8.18 CPU s/M (+2%); runs 3/3; coverage 73%-79%
+
+| Category | base CPU s/M | new CPU s/M | Change |
+|---|---|---|---|
+| flush: zstd | 0.07-0.33 (0.28) | 0.07-0.09 (0.09) | -0.19 |
+| flush: parquet encode | 0.98-1.17 (1.09) | 0.81-1.15 (0.83) | -0.26 |
+| flush: sort | 0.79-0.94 (0.89) | 1.13-1.17 (1.13) | +0.24 |
+| flush: other | 1.66-1.91 (1.66) | 1.44-1.94 (1.79) | +0.13 |
+| conversion | 0.76-1.18 (1.15) | 1.44-1.88 (1.56) | +0.41 |
+| WAL payload encode | 0.44-0.50 (0.49) | 0.44-0.57 (0.56) | +0.07 |
+| WAL writer thread | 0.15-0.36 (0.26) | 0.20-0.28 (0.23) | -0.03 |
+| harness: request clone | 0.59-0.71 (0.64) | 0.66-0.88 (0.70) | +0.06 |
+| request drop (decoded OTLP freed) | 0.76-1.06 (0.93) | 0.78-1.45 (0.92) | -0.02 |
+| engine ingest other | 0.30-0.49 (0.33) | 0.00-0.09 (0.00) | -0.33 |
+| other (runtime, allocator, ...) | 0.11-0.26 (0.17) | 0.15-0.24 (0.16) | -0.01 |
+
+#### batch 50, spans: total 19.34 -> 23.20 CPU s/M (+20%); runs 3/3; coverage 82%-87%
+
+| Category | base CPU s/M | new CPU s/M | Change |
+|---|---|---|---|
+| flush: zstd | 1.20-1.31 (1.21) | 0.71-0.97 (0.85) | -0.36 |
+| flush: parquet encode | 1.84-1.92 (1.90) | 1.57-1.72 (1.60) | -0.29 |
+| flush: sort | 1.03-1.17 (1.14) | 1.50-1.67 (1.59) | +0.44 |
+| flush: other | 4.48-4.70 (4.50) | 3.11-3.31 (3.14) | -1.35 |
+| conversion | 2.87-3.34 (3.29) | 6.83-7.37 (6.84) | +3.55 |
+| WAL payload encode | 0.58-0.74 (0.69) | 0.86-1.14 (0.87) | +0.17 |
+| WAL writer thread | 0.75-1.32 (0.95) | 1.20-1.32 (1.22) | +0.27 |
+| WAL submit | 0.05-0.08 (0.06) | 0.02-0.04 (0.03) | -0.03 |
+| harness: request clone | 1.43-1.59 (1.48) | 2.20-2.69 (2.54) | +1.06 |
+| request drop (decoded OTLP freed) | 2.17-2.91 (2.18) | 2.78-3.25 (3.03) | +0.85 |
+| engine ingest other | 0.80-0.83 (0.81) | 0.10-0.18 (0.14) | -0.67 |
+| harness other | 0.03-0.08 (0.06) | 0.06-0.10 (0.06) | +0.00 |
+| other (runtime, allocator, ...) | 1.11-1.26 (1.13) | 1.20-1.29 (1.20) | +0.07 |
+
+#### batch 50, logs: total 15.13 -> 18.83 CPU s/M (+24%); runs 3/3; coverage 80%-89%
+
+| Category | base CPU s/M | new CPU s/M | Change |
+|---|---|---|---|
+| flush: zstd | 1.09-1.26 (1.12) | 0.72-0.89 (0.79) | -0.32 |
+| flush: parquet encode | 1.32-1.53 (1.50) | 1.28-1.52 (1.41) | -0.09 |
+| flush: sort | 0.71-0.80 (0.72) | 0.83-0.89 (0.87) | +0.15 |
+| flush: other | 2.72-3.13 (2.91) | 1.77-1.94 (1.90) | -1.01 |
+| conversion | 2.06-2.48 (2.20) | 3.86-4.52 (4.06) | +1.86 |
+| WAL payload encode | 0.70-0.80 (0.73) | 0.74-1.05 (1.01) | +0.28 |
+| WAL writer thread | 0.72-1.07 (0.74) | 1.35-1.58 (1.41) | +0.67 |
+| WAL submit | 0.03-0.06 (0.04) | 0.04-0.06 (0.06) | +0.02 |
+| harness: request clone | 1.29-1.67 (1.48) | 2.57-3.24 (3.15) | +1.68 |
+| request drop (decoded OTLP freed) | 1.59-2.09 (1.96) | 2.65-2.81 (2.76) | +0.80 |
+| engine ingest other | 0.51-0.60 (0.54) | 0.06-0.13 (0.11) | -0.43 |
+| other (runtime, allocator, ...) | 0.87-1.17 (0.95) | 1.20-1.37 (1.21) | +0.26 |
+
+#### batch 50, metrics: total 7.57 -> 8.79 CPU s/M (+16%); runs 3/3; coverage 73%-84%
+
+| Category | base CPU s/M | new CPU s/M | Change |
+|---|---|---|---|
+| flush: zstd | 0.18-0.28 (0.18) | 0.09-0.10 (0.09) | -0.09 |
+| flush: parquet encode | 0.72-0.95 (0.86) | 0.79-0.90 (0.89) | +0.02 |
+| flush: sort | 0.62-0.66 (0.65) | 0.93-1.25 (1.00) | +0.36 |
+| flush: other | 1.59-1.79 (1.76) | 1.62-2.02 (1.85) | +0.09 |
+| conversion | 1.27-1.57 (1.47) | 1.47-1.80 (1.61) | +0.13 |
+| WAL payload encode | 0.35-0.62 (0.45) | 0.59-0.77 (0.60) | +0.14 |
+| WAL writer thread | 0.10-0.16 (0.14) | 0.23-0.27 (0.26) | +0.12 |
+| harness: request clone | 0.50-0.58 (0.51) | 0.93-1.20 (0.95) | +0.44 |
+| request drop (decoded OTLP freed) | 0.84-1.39 (0.88) | 1.25-1.38 (1.35) | +0.46 |
+| engine ingest other | 0.28-0.45 (0.28) | 0.02-0.02 (0.02) | -0.26 |
+| other (runtime, allocator, ...) | 0.16-0.28 (0.26) | 0.11-0.21 (0.12) | -0.14 |
