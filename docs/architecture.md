@@ -690,6 +690,7 @@ segments through DataFusion's `object_store` layer.
 | Field-by-field OTLP preservation | [`docs/design/otlp-preservation.md`](design/otlp-preservation.md) |
 | OTLP protocol behaviour | `docs/design/otlp.md` |
 | Query planning and limits | `docs/design/query.md` |
+| Metric query semantics (expected answers, reference SQL) | `docs/design/metrics-semantics.md` |
 | Running the server | `docs/operations.md` |
 | Building and contributing | `docs/developer-guide.md` |
 | Status, risks, plan | `STATUS.md`, `RISKS.md`, `PLAN.md` |

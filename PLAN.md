@@ -54,7 +54,7 @@ A milestone is complete only when:
 %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart LR
     done["0-2 Research,<br/>requirements,<br/>vertical slice<br/>Done"] --> m3a["3A Storage<br/>correctness<br/>Done"]
-    m3a --> m3b["3B OTel<br/>correctness<br/>In progress"]
+    m3a --> m3b["3B OTel<br/>correctness<br/>Done"]
     m3b --> m4["4 Resource safety<br/>and performance"]
     m4 --> m5["5 Signal<br/>usability"]
     m5 --> m6["6 Operational<br/>release"]
@@ -68,7 +68,7 @@ flowchart LR
 |---|---|---|---|---|
 | 0-2 | Research, requirements, vertical slice | - | Done | Done (history below) |
 | 3A | WAL watermark, ENOSPC/EIO, publication ordering, recovery, format versions | 1-4 | Done | Fault tests preserve acknowledged records or report corruption |
-| 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | In progress: 5-9, 11 done; 10 open | Version-pinned conformance fixtures survive storage and recovery |
+| 3B | Typed values, complete scope/resource mapping, metric identity and markers, HTTP errors | 5-11 | Done | Version-pinned conformance fixtures survive storage and recovery |
 | 4 | Global budgets, tenant admission, bounded caches, measured flush/index improvements | 12-21 | Started (see [Built so far](#built-so-far)) | Sustained mixed workload meets a selected profile |
 | 5 | Metric functions, log search, trace retrieval, cross-signal workflows | 22-25 | Not started | End-to-end queries return documented expected results |
 | 6 | Restore drills, upgrades, packaging/CI, security review, soak, power loss | 26-29 | Partial (see [Built so far](#built-so-far)) | Reproducible release checklist |
@@ -247,7 +247,19 @@ build must drain its WAL first (clean shutdown flushes).
    - Accept number points that set the no-recorded-value flag
      (`DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`) instead of rejecting them
      for a missing value; keep the flag queryable.
-10. **Metrics correctness semantics** (R-08). **Not done.**
+10. **Metrics correctness semantics** (R-08). **Done** (record:
+    [`docs/design/metrics-semantics.md`](docs/design/metrics-semantics.md)).
+    - Done: expected answers and reference SQL for the increase of
+      monotonic sums (delta and cumulative, resets with and without start
+      times, mixed temporalities), gaps, retried and conflicting points,
+      arrival order, overlapping writers, the latest gauge value with
+      lookback and no-recorded-value markers, and explicit-bucket histogram
+      merges. Fixtures run through ingest, flush and the SQL API in
+      `crates/vraxelith-query/tests/metrics_semantics.rs`, which reads the
+      queries from the document.
+    - Exponential histograms: the merge rule is defined; its reference
+      query moves to step 23. Summaries are not mergeable (count and sum
+      only).
     - Define supported query semantics, with documented expected results
       and test fixtures, for:
       - counter resets
@@ -337,7 +349,8 @@ compaction, backup) meets a selected requirements profile with bounded RSS.
     - Decide and document whether cross-table queries promise one
       consistent snapshot; implement a shared snapshot if they do.
 23. **Metric query functions** built on the step 10 semantics (rate,
-    increase, temporality conversion, histogram aggregation).
+    increase, temporality conversion, histogram aggregation, including
+    exponential histograms).
 24. **Log search and pagination, trace retrieval, and cross-signal
     workflows** (exemplar-to-trace, trace-to-log).
 25. **Collector examples and example queries.**

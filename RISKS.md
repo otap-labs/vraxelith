@@ -20,8 +20,8 @@ Contents:
 
 | Status | Risks |
 |---|---|
-| Open | R-01, R-05, R-06, R-08, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33 |
-| Mitigated | R-03, R-15, R-30, R-35 |
+| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33 |
+| Mitigated | R-03, R-08, R-15, R-30, R-35 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
 | Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34 |
 
@@ -40,7 +40,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-05](#r-05) | Ingest conversion runs on async worker threads | Latency spikes | Open (PLAN step 14) |
 | [R-06](#r-06) | DataFusion memory pool misses snapshots and decode buffers | Query memory can exceed `memory_limit_bytes` | Open (PLAN step 14) |
 | [R-07](#r-07) | Attribute values stored as strings | Lossy round-trip for typed attributes; numeric comparisons need casts | **Resolved** (PLAN step 6) |
-| [R-08](#r-08) | Metric temporality stored but not normalized; other metric semantics undefined | Incorrect query results if users mix temporalities | Open (PLAN steps 10, 23) |
+| [R-08](#r-08) | Metric temporality stored but not normalized; other metric semantics undefined | Incorrect query results if users mix temporalities | Mitigated (semantics and reference SQL defined, step 10; query functions, step 23) |
 | [R-09](#r-09) | Trace filters loaded lazily, never evicted | Memory grows with retained segment count (~1.1 bytes/span) | Open (PLAN step 16) |
 | [R-10](#r-10) | No per-tenant ingest quotas or fair scheduling | Noisy neighbour causes retryable rejections for others | Open (PLAN step 13) |
 | [R-11](#r-11) | No encryption at rest | Data readable from disk | Accepted (v1) |
@@ -241,15 +241,22 @@ Short form. Full description and mitigation for each risk are in
 - **Risk:** metric temporality is stored but not normalized; aggregating
   delta and cumulative series together gives wrong answers. More generally,
   query semantics for metrics are undefined.
-- **Mitigation / next step:**
-  - PLAN step 10 (milestone 3B): define supported semantics, with documented
-    expected results and fixtures, for counter resets, gaps, overlapping
-    writers, duplicate timestamps, out-of-order points, staleness, histogram
-    aggregation, and incompatible temporalities;
-  - PLAN step 23 (milestone 5): metric query functions on top of them
-    (query helpers / views per temporality, cumulative->delta at query
-    time);
-  - document.
+- **Mitigation (done, PLAN step 10):**
+  [`docs/design/metrics-semantics.md`](docs/design/metrics-semantics.md)
+  defines the expected answers for counter resets, gaps, overlapping
+  writers, duplicate timestamps, out-of-order points, staleness,
+  explicit-bucket histogram aggregation and mixed temporalities. It gives a
+  reference SQL query for each, plus queries that report gaps, overlaps
+  and conflicts. Tests: `crates/vraxelith-query/tests/metrics_semantics.rs`
+  (the queries are read from the document).
+- **Residual:** users must use these queries themselves; plain `SUM` over
+  the stored values still gives wrong answers. Exponential histograms have
+  a merge rule but no reference query. Answers for a window can change
+  when late points arrive. Overlapping writers with the same or no start
+  time are only partly detectable.
+- **Next step:** PLAN step 23 (milestone 5): metric query functions on top
+  of these semantics (increase, rate, temporality conversion, histogram
+  merges including exponential histograms).
 
 ### R-09
 
@@ -406,7 +413,8 @@ Short form. Full description and mitigation for each risk are in
   stored for all point types, with all value fields null; histogram bucket
   validation is skipped for them; `flags` and exemplars are kept. Test:
   `no_recorded_value_points_are_stored_not_rejected`. Query semantics for
-  staleness remain part of R-08 (PLAN step 10).
+  staleness are in `docs/design/metrics-semantics.md` (R-08, PLAN step
+  10).
 
 ### R-28
 

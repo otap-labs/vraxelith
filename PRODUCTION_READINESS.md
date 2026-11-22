@@ -236,6 +236,13 @@ Grouped by the `PLAN.md` milestone that closes them.
 - [x] **OTLP/HTTP error bodies (spec MUST; not a numbered gate):** errors carry a protobuf
   `google.rpc.Status` body (R-29). Evidence:
   `otlp_http_errors_are_google_rpc_status`.
+- [x] **Metric query semantics (R-08, PLAN step 10; not a numbered gate):**
+  expected answers and reference SQL for counter increase across resets,
+  gaps, retries, arrival order, overlapping writers, mixed temporalities,
+  gauge staleness and explicit-bucket histogram merges
+  ([`docs/design/metrics-semantics.md`](docs/design/metrics-semantics.md)).
+  Evidence: `crates/vraxelith-query/tests/metrics_semantics.rs` (8 tests
+  through ingest, flush and SQL). Query functions are PLAN step 23.
 
 ### Milestone 4: resource safety
 

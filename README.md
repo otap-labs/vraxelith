@@ -71,8 +71,10 @@ instead:
 
 > **Status:** pre-release. These are design goals; see
 > [`BENCHMARKS.md`](BENCHMARKS.md) for what has been measured so far and
-> [`RISKS.md`](RISKS.md) for known gaps (for example, metric query
-> semantics are not defined yet, R-08). No competitor benchmarks yet.
+> [`RISKS.md`](RISKS.md) for known gaps (for example, metric aggregations
+> need the reference SQL in
+> [`docs/design/metrics-semantics.md`](docs/design/metrics-semantics.md)
+> until query functions land, R-08). No competitor benchmarks yet.
 > Priorities are in [`PLAN.md`](PLAN.md).
 > Background: [`docs/research/competitive-analysis.md`](docs/research/competitive-analysis.md).
 
