@@ -24,6 +24,8 @@ serde_json.workspace = true
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+tonic.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 pprof = { version = "0.15", optional = true }
 
 [features]

@@ -35,6 +35,9 @@ use vraxelith_model::{hex_lower, synth};
 use vraxelith_query::{QueryConfig, QueryEngine};
 use vraxelith_storage::{Engine, EngineConfig, OtlpRequest, SyncPolicy};
 
+#[path = "../memstats.rs"]
+mod memstats;
+
 const SEC: u64 = 1_000_000_000;
 
 /// Live heap bytes: the system allocator (glibc, as in production) wrapped
@@ -130,6 +133,13 @@ struct Args {
     /// (GiB) to keep in reserve on this shared host.
     #[arg(long, default_value_t = 6.0)]
     reserve_gib: f64,
+    /// Classify resident memory from /proc/self/smaps every this many
+    /// seconds (0: never).
+    #[arg(long, default_value_t = 5)]
+    smaps_every_s: u64,
+    /// Stop queries too during the drain, so it is fully idle.
+    #[arg(long)]
+    idle_without_queries: bool,
 }
 
 /// Records per request: logs 500 (one resource), spans 496 (62 traces of 8
@@ -381,6 +391,11 @@ struct Sample {
     wal_segments: u64,
     backpressure_rejections: u64,
     rss_mb: f64,
+    rss_anon_mb: f64,
+    /// glibc allocator totals (`mallinfo2`).
+    malloc: memstats::Mallinfo,
+    /// Resident memory by mapping kind, every `smaps_every_s`.
+    smaps: Option<memstats::Smaps>,
     cpu_seconds: f64,
     free_gb: u64,
     mem_available_gib: f64,
@@ -538,6 +553,7 @@ async fn main() -> anyhow::Result<()> {
     let sampler = {
         let (abort, aborted) = (abort.clone(), aborted.clone());
         let (rss_limit, reserve) = (args.rss_limit_gib, args.reserve_gib);
+        let smaps_every = args.smaps_every_s;
         let (engine, c, stop, step, offered, timeline) = (
             engine.clone(),
             c.clone(),
@@ -551,8 +567,15 @@ async fn main() -> anyhow::Result<()> {
         std::thread::Builder::new()
             .name("bench-sampler".into())
             .spawn(move || {
+                let mut last_smaps: Option<Instant> = None;
                 while !stop.load(Relaxed) {
                     let st = engine.stats();
+                    let take_smaps = smaps_every > 0
+                        && last_smaps.is_none_or(|t| t.elapsed().as_secs() >= smaps_every);
+                    if take_smaps {
+                        last_smaps = Some(Instant::now());
+                    }
+                    let pm = memstats::proc_mem(None);
                     let sample = Sample {
                         t_s: t0.elapsed().as_secs_f64(),
                         step: step.load(Relaxed) as i64,
@@ -575,6 +598,9 @@ async fn main() -> anyhow::Result<()> {
                         wal_segments: st.wal_segments,
                         backpressure_rejections: st.backpressure_rejections,
                         rss_mb: rss_mb(),
+                        rss_anon_mb: pm.rss_anon_mb,
+                        malloc: memstats::mallinfo(),
+                        smaps: take_smaps.then(|| memstats::smaps(None)),
                         cpu_seconds: cpu_seconds(),
                         free_gb: free_gb(&dir),
                         mem_available_gib: mem_available_gib(),
@@ -610,7 +636,9 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Query loop: trace lookup, then service/time count, over all fixtures.
+    let idle = Arc::new(AtomicBool::new(false));
     let querier = {
+        let idle = idle.clone();
         let (q, fixtures, logs, step, stop, c) = (
             q.clone(),
             fixtures.clone(),
@@ -623,6 +651,10 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             let mut i = 0usize;
             while !stop.load(Relaxed) {
+                if idle.load(Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
                 let fx = {
                     let f = fixtures.lock().unwrap();
                     if f.is_empty() {
@@ -884,6 +916,9 @@ async fn main() -> anyhow::Result<()> {
     offered.store(0, Relaxed);
     current_step.store(ran as u64, Relaxed);
     let drain_start = t0.elapsed().as_secs_f64();
+    if args.idle_without_queries {
+        idle.store(true, Relaxed);
+    }
     // After a safety stop, end at once instead of draining.
     let until = Instant::now() + Duration::from_secs(args.drain_seconds);
     while Instant::now() < until && !aborted.load(Relaxed) {
