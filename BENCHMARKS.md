@@ -336,6 +336,23 @@ trace-id and service/time queries throughout. Commands, settings, raw data,
   8.8 GB and the merge to 32.5-32.7 s, with byte-identical output (not a
   bound; R-28 and R-36 stay open).
 
+## Sustained mixed load after the compaction early release (2026-11-22)
+
+Same harness, workload, rates and memory guards on `2cf6a66` against the
+saved baseline:
+[`bench-results/2026-11-22-sustained-2cf6a66/`](bench-results/2026-11-22-sustained-2cf6a66/README.md).
+
+- **glibc defaults:** RSS still grows throughout the 25k step (about
+  35 MB/s, baseline 47 MB/s) while live heap stays near 170 MB; runs now
+  reach the 16 GiB ceiling at 455-506 s instead of 345 s (in the 50k or
+  100k step). Request p99 at 25k: 16-18 ms (baseline 62 ms).
+- **`MALLOC_ARENA_MAX=2`:** 25k and 50k remain stable with 26-40% lower
+  peak live heap; 100k still fails the same way (94 s compaction round,
+  flushes delayed up to 119 s, 115 s without acknowledgements; peak live
+  heap 10.7 GB instead of 14.4 GB).
+- Next engineering change recommended: allocator retention, then flush
+  scheduling.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

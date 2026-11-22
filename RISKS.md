@@ -437,6 +437,10 @@ Short form. Full description and mitigation for each risk are in
   alive at once. The compressed-byte input cap does not bound this.
   Merges now release the decoded batches after concatenation (peak
   8.8 GB on the same capture); memory still scales with decoded input.
+  Rerun under sustained load (`bench-results/2026-11-22-sustained-2cf6a66/`):
+  with glibc defaults RSS still grows about 35 MB/s at 25,000 records/s
+  with live heap near 170 MB, reaching 16 GiB at 455-506 s; allocator
+  retention is the first limit in the production configuration.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -583,7 +587,9 @@ Short form. Full description and mitigation for each risk are in
   decoded batches right after concatenation; on the captured merge the
   peak live heap fell from 13.0 to 8.8 GB and the merge from 37-40 s to
   33 s, with byte-identical output. This bounds neither memory nor flush
-  delay. A per-merge row cap would limit
+  delay: under sustained load at 100,000 records/s (`MALLOC_ARENA_MAX=2`)
+  a 94 s compaction round still delayed flushes by up to 119 s
+  (`bench-results/2026-11-22-sustained-2cf6a66/`). A per-merge row cap would limit
   rows, not bytes, would not shorten a round of merges, and needs care
   in `pick_compaction` not to skip groups whose first segment is
   oversized. Measure

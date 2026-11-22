@@ -1,0 +1,5 @@
+headroom before start: {"cgroup_headroom_gib":null,"free_disk_gb":40,"mem_available_gib":28.656108856201172}
+step 0: offered 25000/s sent 25000/s acked 24998/s retries 0 not_sent 0 req p99 46.5 ms trace p99 118.3 ms window p99 64.1 ms memtable 10->66 MB (+0.12 MB/s late) segments 0->21 stable=true
+step 1: offered 50000/s sent 49993/s acked 49989/s retries 0 not_sent 0 req p99 102.8 ms trace p99 365.2 ms window p99 244.2 ms memtable 86->186 MB (+0.18 MB/s late) segments 18->29 stable=false
+drain: {"end_s":572.768609787,"query_mismatches":[],"start_s":482.704915428,"trace_query_ms_p99":130.11704,"window_query_ms_p99":74.163091}
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-22-sustained-2cf6a66/raw/arena2.json
