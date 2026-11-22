@@ -15,7 +15,7 @@ Gate 3).
 | Manifest (JSON envelope, CRC, body) | `Manifest::load` | `manifest` | Round-trip through `store` and `load` | Return a corruption error |
 | Trace filter (`.tfilter`) | `TraceFilter::from_bytes` (what `TraceFilter::load` runs after its CRC check), `may_contain` | `trace_filter` | Answer lookups without panicking | Return an error |
 | OTLP logs, traces, metrics | `prost` decode, then `convert_logs` / `convert_spans` / `convert_metrics` (server and replay) | `otlp_logs`, `otlp_traces`, `otlp_metrics` | Accept or reject every log record, span or data point (accepted + rejected = total); produce the signal's schema | Return a decode or conversion error |
-| Parquet segment | `segment::read_parquet` (`verify`; compaction reads through the same decoder after a CRC check) | `segment_parquet` | Decode | Return an error |
+| Parquet segment | `segment::read_parquet`: the decoder behind `verify` and compaction, run here without the CRC check that precedes it in production | `segment_parquet` | Decode | Return an error |
 
 The OTLP targets cover network input; all others are on-disk structures.
 Not fuzzed: the query path's Parquet reads through DataFusion (a different
@@ -69,9 +69,9 @@ the workspace lockfile, so the fuzzed `parquet`, `arrow`, `prost` and
 | 1 | `trace_filter` | Panic: index out of bounds in `xorf` lookup (after 4 runs) | `TraceFilter::from_bytes` accepted a descriptor addressing fingerprints beyond the array | Validate segment length, mask, segment count (at least one) and array size | `trace_filter_with_a_descriptor_beyond_its_fingerprints_is_rejected` |
 | 2 | `trace_filter` | Same panic, consistent array size but zero segments (after 159,601 runs, with fix 1) | Fix 1 assumed at least one segment | Require at least one whole segment | Same test, second fixture |
 | 3 | `segment_parquet` | Panic in `parquet` 59.3.2 (`map_array.rs:102`, "Not all children array length are the same!") | Upstream decoder `unwrap()` on malformed input; compaction turned the panic into a fatal engine error | `read_parquet` reports a decoder panic as `Error::Corruption` | `parquet_decoder_panic_is_reported_as_corruption` |
-| 4 | `segment_parquet` | Slow inputs (libFuzzer "slow unit"): a 14-byte file (`cbcb d2cb 6e11`, footer length 6, `PAR1`) takes 9.5 s of CPU to reject without AddressSanitizer (21 s with it); a mutated 10.5 KB segment takes 12.8 s (with it) | Upstream `parquet` 59.3.2 decoding: the footer's Thrift data declares a huge element count that is iterated without consuming input | Not fixed upstream. Every segment read (`verify`, compaction, queries) checks the manifest CRC first, so corruption cannot reach the decoder (RISKS R-35) | 14-byte input: `tests/fixtures/fuzz/segment_parquet-slow-footer.parquet`; `a_corrupt_footer_is_never_decoded` |
+| 4 | `segment_parquet` | Slow inputs (libFuzzer "slow unit"): a 14-byte file (`cbcb d2cb 6e11`, footer length 6, `PAR1`) takes 9.5 s of CPU to reject without AddressSanitizer (21 s with it); a mutated 10.5 KB segment takes 12.8 s (with it) | Upstream `parquet` 59.3.2 decoding: the footer's Thrift data declares a huge element count that is iterated without consuming input | Not fixed upstream. Every segment read (`verify`, compaction, queries) checks the manifest CRC first, so a file damaged before that check is never decoded; queries cache the check per segment instance, so in-place damage after a query's check is caught by `verify` and compaction, not by later queries (RISKS R-35) | 14-byte input: `tests/fixtures/fuzz/segment_parquet-slow-footer.parquet`; `a_corrupt_footer_is_never_decoded` |
 | 5 | `wal_recovery` | Panic: "attempt to add with overflow" in `WatermarkFile::store` (after ~2.5 h) | A `SYNCED` slot with a valid checksum and counter `u64::MAX` was accepted; the next store overflowed (release builds wrapped to 0 and kept the stale slot newest) | The writer cannot reach `u64::MAX`, so such a slot is damaged: recovery refuses it; `store` uses `checked_add` | `exhausted_slot_counter_is_corruption` |
-| 6 | `segment_parquet` | Out of memory: a 16 KB file makes decoding request one 8.39 GB allocation (qualifying campaign, after 10 minutes) | Upstream `parquet` 59.3.2: `ByteArrayDecoderPlain::read` (`byte_array.rs:382`, dictionary page of a string column in a map) reserves a size read from the file | Not fixed upstream. As for finding 4, every segment read now checks the manifest CRC first, so corruption cannot reach it (RISKS R-35) | 16 KB input: `tests/fixtures/fuzz/segment_parquet-oom-dictionary.parquet`; `a_corrupt_segment_fails_the_query` (CRC check before decode) |
+| 6 | `segment_parquet` | Out of memory: a 16 KB file makes decoding request one 8.39 GB allocation (qualifying campaign, after 10 minutes) | Upstream `parquet` 59.3.2: `ByteArrayDecoderPlain::read` (`byte_array.rs:382`, dictionary page of a string column in a map) reserves a size read from the file | Not fixed upstream. As for finding 4: the manifest CRC check before every segment read, with the same per-instance query cache (RISKS R-35) | 16 KB input: `tests/fixtures/fuzz/segment_parquet-oom-dictionary.parquet`; `a_corrupt_segment_fails_the_query` (CRC check before decode) |
 
 Inputs: `crates/vraxelith-storage/tests/fixtures/fuzz/`, and every crash
 input is replayed first by later campaigns from `fuzz/seeds/*/regression-*`.
@@ -179,9 +179,11 @@ out-of-memory reports after 552 s and 2,113 s: 327,051 and 1,322,656
 executions, 2,166 CPU s in total. Both inputs make `parquet` 59.3.2
 request one large allocation (8.39 GB and 5.91 GB) while decoding a
 dictionary page (finding 6). The gate counts the production path instead:
-a segment that does not match its manifest CRC is never decoded
-(`crates/vraxelith-query/tests/segment_checks.rs`, compaction and `verify`
-tests). Malformed files with a matching CRC remain an upstream residual,
+a segment that does not match its manifest CRC when it is checked is never
+decoded (`crates/vraxelith-query/tests/segment_checks.rs`, compaction and
+`verify` tests). `verify` and compaction check each read afresh; queries
+check once per segment instance, so in-place damage after that check
+reaches the decoder on later queries until `verify` or a restart detects it. Malformed files with a matching CRC remain an upstream residual,
 to be reported.
 
 Verdict: Gate 3 met for the WAL (segment, watermark, recovery, payload),

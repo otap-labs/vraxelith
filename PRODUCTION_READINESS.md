@@ -198,8 +198,9 @@ Grouped by the `PLAN.md` milestone that closes them.
   `io_errors_before_manifest_rename_keep_the_previous_manifest`,
   `io_errors_after_manifest_rename_recover_from_either_manifest`. Faults are
   injected; real power loss is Gate 9.
-- [x] **Gate 3:** Fuzzing of all on-disk decoders and OTLP decode for >= 1
-  CPU-day, no crashes.
+- [x] **Gate 3:** Fuzzing of the WAL, manifest and trace-filter decoders and
+  OTLP decode for >= 1 CPU-day, no crashes; Parquet segments are decoded
+  only after a manifest CRC check.
   - Evidence: [`docs/fuzzing.md`](docs/fuzzing.md). Commit `b655ab7` ran
     89,460 CPU s (1.035 CPU-days) and 1.46 billion executions with no
     crashes.
@@ -207,9 +208,11 @@ Grouped by the `PLAN.md` milestone that closes them.
     filter; OTLP logs, traces and metrics.
   - Findings were fixed with regression tests.
   - Parquet segments: these are covered by checking the manifest CRC
-    before any decode (R-35, `tests/segment_checks.rs`), not by fuzzing.
-    The upstream decoder still fails on some malformed files with a valid
-    CRC.
+    before decoding (R-35, `tests/segment_checks.rs`), not by fuzzing.
+    Queries cache the check per segment instance, so in-place damage after
+    a query's check is caught by `verify` and compaction, not by later
+    queries. The upstream decoder still fails on some malformed files with
+    a valid CRC.
 - [x] **Gate 4:** Explicit schema version with reader rules; upgrade and
   rollback tests pass on migration fixtures (R-30). Evidence:
   `data_directory_with_another_schema_version_is_refused`; fixtures written

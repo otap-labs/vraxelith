@@ -682,3 +682,48 @@ fn io_errors_during_segment_write_are_retried_in_process() {
     }
     scenario.teardown();
 }
+
+/// `verify` must decode the bytes it checked. Here a different valid segment
+/// is renamed over the checked path between the check and the decode; the
+/// report must describe the checked file, and a second `verify` must detect
+/// the replacement.
+#[test]
+fn verify_decodes_the_file_it_checked() {
+    let scenario = fail::FailScenario::setup();
+    let rt = rt();
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let flushed_segment = |dir: &std::path::Path, seed: u64, rows: usize| {
+        let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+        rt.block_on(async {
+            let r = synth::logs_request(seed, 1, rows, BASE, 1_000);
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            engine.flush(true).await.unwrap();
+        });
+        let segs = engine.snapshot(&logs).segments.clone();
+        assert_eq!(segs.len(), 1);
+        (engine, segs[0].path.clone())
+    };
+    let d = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let (engine, checked) = flushed_segment(d.path(), 1, 100);
+    let (_other_engine, replacement) = flushed_segment(other.path(), 2, 30);
+    let staged = d.path().join("replacement.parquet");
+    std::fs::copy(&replacement, &staged).unwrap();
+
+    let target = checked.clone();
+    fail::cfg_callback("verify-after-check", move || {
+        if staged.exists() {
+            std::fs::rename(&staged, &target).unwrap();
+        }
+    })
+    .unwrap();
+    let r = rt.block_on(engine.verify()).unwrap();
+    fail::remove("verify-after-check");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!((r.segments_checked, r.rows_checked), (1, 100));
+
+    let r = rt.block_on(engine.verify()).unwrap();
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    assert!(r.errors[0].contains(&checked.display().to_string()));
+    scenario.teardown();
+}

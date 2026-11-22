@@ -28,7 +28,7 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --all-features` | 99 tests pass |
+| `cargo test --workspace --all-features` | 100 tests pass |
 | `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
@@ -107,6 +107,15 @@ both are fixed.
      `converter_versions_on_replay`,
      `empty_data_directory_with_old_schema_version_is_upgraded`.
    - Found by the second review; the remaining case by the third review.
+6. **`verify` could decode a different file from the one it checked.**
+   - `Engine::verify` checked a segment's CRC, then reopened the path to
+     decode it, so a file replaced in between was decoded unchecked.
+   - Fix: open once, check length and CRC32C afresh (not the per-handle
+     query cache), decode that same file.
+   - Regression tests: `verify_decodes_the_file_it_checked` (failpoint
+     between check and decode), `corrupt_segment_is_detected_by_verify`
+     (in-place damage after a query's check).
+   - Found by review of the step 3 evidence.
 
 ## Most important next steps
 

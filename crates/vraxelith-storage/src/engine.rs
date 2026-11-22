@@ -1072,14 +1072,34 @@ impl Engine {
             let mut r = IntegrityReport::default();
             for s in segs {
                 r.segments_checked += 1;
-                match segment::verify_crc(&s.path, s.meta.file_crc32c) {
-                    Ok(n) => r.bytes_checked += n,
+                // Open once, check this file fresh (not the per-handle query
+                // cache: verify must see damage done after a query), then
+                // decode the same file, so a replaced path cannot be decoded
+                // in its place.
+                let checked = fs::File::open(&s.path)
+                    .map_err(|e| Error::io(&s.path, e))
+                    .and_then(|f| {
+                        segment::verify_open_file(
+                            &f,
+                            &s.path,
+                            s.meta.file_bytes,
+                            s.meta.file_crc32c,
+                        )
+                        .map(|()| f)
+                    });
+                let file = match checked {
+                    Ok(f) => {
+                        r.bytes_checked += s.meta.file_bytes;
+                        f
+                    }
                     Err(e) => {
                         r.errors.push(e.to_string());
                         continue;
                     }
-                }
-                match segment::read_parquet(&s.path) {
+                };
+                #[cfg(feature = "failpoints")]
+                fail::fail_point!("verify-after-check");
+                match segment::read_parquet_from(file, &s.path) {
                     Ok(b) => {
                         let rows: u64 = b.iter().map(|b| b.num_rows() as u64).sum();
                         r.rows_checked += rows;

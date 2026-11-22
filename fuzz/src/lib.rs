@@ -440,7 +440,8 @@ pub fn otlp_metrics(data: &[u8]) {
 // Parquet segments
 // ---------------------------------------------------------------------------
 
-/// `segment::read_parquet` (compaction and `verify`) on one segment file.
+/// `segment::read_parquet` (the decoder behind compaction and `verify`) on
+/// one segment file, without the CRC check that precedes it in production.
 ///
 /// `read_parquet` turns Parquet decoder panics into corruption errors, but
 /// libfuzzer-sys installs a panic hook that aborts even on caught panics;

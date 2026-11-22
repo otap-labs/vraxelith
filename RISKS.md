@@ -533,17 +533,21 @@ Short form. Full description and mitigation for each risk are in
   4). The footer's Thrift data declares a huge element count that is
   iterated without consuming input.
 - **Mitigation (done):** every decoder of segment bytes checks the
-  manifest CRC32C first, so on-disk corruption cannot reach the Parquet
-  decoder. `verify` and compaction read and check the whole file; queries
+  manifest CRC32C first, so a file damaged before its check never reaches
+  the Parquet decoder. `verify` and compaction check the whole file on
+  every run, open it once and decode that same file (tests:
+  `verify_decodes_the_file_it_checked`,
+  `compaction_refuses_an_input_that_does_not_match_its_checksum`); queries
   check each segment once per segment instance
   (`SegmentHandle::verified_file`) before reading even the footer, decode
   from that same open file, and fail with a corruption error on a mismatch
   (tests: `crates/vraxelith-query/tests/segment_checks.rs`). Also found by
   the same fuzz target: a 16 KB file that makes the decoder request an
-  8.4 GB allocation (docs/fuzzing.md, finding 6), now equally unreachable
-  through corruption.
+  8.4 GB allocation (docs/fuzzing.md, finding 6), covered by the same check.
 - **Residual:** a segment whose bytes match its manifest CRC but are
   malformed (a writer bug, or a deliberately crafted file with a matching
   manifest entry) still reaches the decoder. A segment modified in place
-  after a query verified it in this process is read unverified (the check
-  is per segment instance, not per read). Report the inputs upstream.
+  after a query verified it in this process is read unverified by later
+  queries (the check is per segment instance, not per read); `verify` and
+  compaction check afresh and report it (test
+  `corrupt_segment_is_detected_by_verify`). Report the inputs upstream.

@@ -327,9 +327,11 @@ fn corrupt_segment_is_detected_by_verify() {
             .unwrap();
         engine.flush(true).await.unwrap();
     });
-    let seg = engine.snapshot(&StreamKey::new("t", Signal::Logs)).segments[0]
-        .path
-        .clone();
+    let handle = engine.snapshot(&StreamKey::new("t", Signal::Logs)).segments[0].clone();
+    let seg = handle.path.clone();
+    // A query has already checked this segment instance (the check is cached
+    // per handle); verify must still check the bytes again.
+    handle.verified_file().unwrap();
     let mut bytes = std::fs::read(&seg).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0xFF;
@@ -469,10 +471,11 @@ fn compaction_refuses_an_input_that_does_not_match_its_checksum() {
         let r = synth::logs_request(9, 1, 5, BASE + 9_000, 1_000_000);
         model.add(&key, &convert_logs(&r, 0).unwrap().batch);
         engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
-        // verify still reports the input.
+        // verify still reports the input (here as a length mismatch).
         let report = engine.verify().await.unwrap();
+        let name = segs[0].path.display().to_string();
         assert!(
-            report.errors.iter().any(|e| e.contains("checksum")),
+            report.errors.iter().any(|e| e.contains(&name)),
             "{:?}",
             report.errors
         );

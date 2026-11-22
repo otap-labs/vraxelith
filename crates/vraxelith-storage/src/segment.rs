@@ -362,13 +362,21 @@ impl TraceFilter {
     }
 }
 
-/// Read a whole segment into memory (used by integrity checks).
+/// Decode a whole segment without checking its CRC32C (tests and fuzzing;
+/// production reads check the manifest CRC first).
 ///
 /// The Parquet decoder can panic on some malformed files instead of
 /// returning an error (found by fuzzing, PLAN step 3); such a panic is
 /// reported as corruption of this file.
 pub fn read_parquet(path: &Path) -> Result<Vec<RecordBatch>> {
     let file = File::open(path).map_err(|e| Error::io(path, e))?;
+    decode_parquet(path, file)
+}
+
+/// Decode a segment from an already-open file, such as one checked by
+/// [`verify_open_file`]. Decoding the checked `File` rather than reopening
+/// the path guarantees that the check covered these bytes.
+pub fn read_parquet_from(file: File, path: &Path) -> Result<Vec<RecordBatch>> {
     decode_parquet(path, file)
 }
 
@@ -451,30 +459,6 @@ pub fn verify_open_file(
         )));
     }
     Ok(())
-}
-
-/// Verify a file's CRC32C against the manifest.
-pub fn verify_crc(path: &Path, expected: u32) -> Result<u64> {
-    use std::io::Read;
-    let mut f = File::open(path).map_err(|e| Error::io(path, e))?;
-    let mut buf = vec![0u8; 1 << 20];
-    let mut crc = 0u32;
-    let mut len = 0u64;
-    loop {
-        let n = f.read(&mut buf).map_err(|e| Error::io(path, e))?;
-        if n == 0 {
-            break;
-        }
-        crc = crc32c::crc32c_append(crc, &buf[..n]);
-        len += n as u64;
-    }
-    if crc != expected {
-        return Err(Error::Corruption(format!(
-            "checksum mismatch in {}",
-            path.display()
-        )));
-    }
-    Ok(len)
 }
 
 pub fn concat(signal: Signal, batches: &[RecordBatch]) -> Result<RecordBatch> {
