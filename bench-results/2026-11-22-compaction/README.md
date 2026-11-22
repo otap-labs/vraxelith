@@ -1,5 +1,10 @@
 # Isolated compaction merge (PLAN step 12, 2026-11-22)
 
+**Update:** the engine now releases a merge's decoded batches right after
+concatenation. On the same capture the peak live heap fell from 13.0 GB to
+8.8 GB and the merge from 37.0-39.8 s to 32.5-32.7 s, with byte-identical
+Parquet output ([Early release](#early-release-production-change)).
+
 One expensive compaction from the sustained mixed-load workload
 (`bench-results/2026-11-21-sustained/`), reproduced with ingestion, queries
 and maintenance stopped, to find which allocation dominates and how to
@@ -17,11 +22,12 @@ bound it. No production code was changed.
    `MALLOC_ARENA_MAX=2`, because with glibc defaults RSS reaches the 16 GiB
    safety ceiling before the 100k step. Captured about 510 s into the run,
    early in the 100k step: [`raw/capture.json`](raw/capture.json).
-2. **Measure.** `merge_probe` (`crates/vraxelith-bench/src/bin/merge_probe.rs`)
-   replays that merge in a fresh process with glibc defaults, nothing else
+2. **Measure (baseline, `c032798`).** `merge_probe`
+   (`crates/vraxelith-bench/src/bin/merge_probe.rs` at `c032798`) replayed
+   that merge in a fresh process with glibc defaults, nothing else
    running, and the engine's merge steps in the engine's order with the same
-   values alive (`Engine::merge` keeps the decoded batches and the
-   concatenated batch until its blocking task returns):
+   values alive (`Engine::merge` kept the decoded batches and the
+   concatenated batch until its blocking task returned):
    decode (`read_parquet_verified` per input), `concat`, `sort_batch`,
    `write_parquet`, `build_trace_filter` and its file. A counting allocator
    over the system allocator records live heap and its peak per phase.
@@ -104,25 +110,70 @@ Under load it took 1.8 times as long (CPU spent on rejected retries, other
 flush and query work, and `MALLOC_ARENA_MAX=2` there); because the round holds
 the manifest lock, that whole time also blocks flushes (R-36).
 
-## Recommendation
+## Early release (production change)
 
-**Next change: release the decoded batches right after concatenation,
-before sorting.** In `Engine::merge` the decoded batches stay alive until
-the merge's blocking task returns, although nothing reads them after
-`concat`. Dropping them removes one of the three copies measured above
-without changing which segments are compacted. On this capture the
-expected peak falls from 13.0 GB to about the concat peak (8.8 GB: decoded
-plus concatenated), with sorting then holding the concatenated and sorted
-copies (about 8.2 GB). Verify by rerunning the same capture through the
-updated merge path: compare peak live heap and elapsed time, and check the
-output's row count, ordering and integrity (`verify`).
+`Engine::merge` now runs `merge_segment_files` (`vraxelith-storage`), which
+drops the decoded input batches as soon as `concat` succeeds, before
+sorting. Segment selection, output format and publication are unchanged.
+
+The probe now calls that production function instead of reconstructing the
+steps, timing each phase through its `MergePhase` callbacks, so the
+measurement exercises the changed engine code. After the merge it checks
+the output (not timed): length and CRC, a full decode with the input row
+count, the declared sort order (`service_name`, `timestamp`, ascending,
+nulls first), that the written trace filter reports every output trace id,
+and byte equality with the old path's output.
+
+```bash
+# Reference output from the old path (the c032798 probe), same capture
+merge_probe(c032798) --capture .tmp/compaction/capture --scratch .tmp/compaction/scratch-ref \
+  --out .tmp/compaction/baseline-reference.json
+# New path, three fresh processes, glibc defaults, same memory guards
+target/release/merge_probe --capture .tmp/compaction/capture --scratch .tmp/compaction/scratch-er-N \
+  --out bench-results/2026-11-22-compaction/raw/early-release-N.json \
+  --reference .tmp/compaction/scratch-ref/merged.parquet
+```
+
+| Phase | Baseline seconds | Early release seconds | Baseline live heap at end / peak | Early release live heap at end / peak |
+|---|---|---|---|---|
+| Decode | 6.8-8.9 | 8.1-8.5 | 4,697 / 4,712 MB | 4,697 / 4,712 MB |
+| Concat (and release) | 6.3-6.7 | 6.4-6.7 | 8,772 / 8,772 MB | **4,075** / 8,772 MB |
+| Sort | 12.0-12.5 | 9.0-9.1 | 12,917 / 12,953 MB | 8,220 / 8,256 MB |
+| Write | 11.0-11.8 | 8.0-8.2 | 12,917 / 12,965 MB | 8,220 / 8,268 MB |
+| Filter | 0.2 | 0.2 | 12,917 / 12,985 MB | 8,220 / 8,289 MB |
+| **Merge** | **37.0-39.8** | **32.5-32.7** | **peak 12,985 MB**, RSS 11.4 GB | **peak 8,772 MB**, RSS 9.2 GB |
+
+Baseline: the three committed runs (`probe-*.json`, 37.0-37.5 s) and two
+reruns of the old path today, which also produced the reference output
+(`baseline-rerun-*.json`, 38.9-39.8 s). Early release: `early-release-*.json`.
+
+- **Peak live heap -32%** (12,985 -> 8,772 MB), as predicted (8.8 GB): the
+  peak is now the concat step, which still holds the decoded batches and
+  the concatenated batch; sorting and writing hold two copies (8.2 GB)
+  instead of three.
+- **Merge 12-18% faster** (sort and write about 3 s each), measured on the
+  same day as two old-path reruns. The mechanism of the speed-up is not
+  isolated (less memory to touch and page in is a plausible one).
+- **Output checks, all three runs:** length and CRC match; 9,120,546 rows,
+  equal to the input; sort order holds; the trace filter reports all
+  6,858,477 trace ids; Parquet output byte-identical to the old path's
+  (CRC32C 3,098,865,704 in both). The trace-filter files are not byte-compared:
+  xorf (`uniform-random` feature) fills unused fingerprint slots with
+  random values, so two runs of the old path also differ.
+- `cargo test --workspace --all-features` passes, including the compaction
+  crash test at the `compaction-before-write` failpoint, which now fires
+  inside `merge_segment_files`.
 
 This removes a measured source of memory pressure; it is not a bound.
 R-28 (no process-wide memory bound) and R-36 (compaction delays flushes)
 stay open.
 
-Bounding the size of one merge is a separate, larger decision:
+## Recommendation (2026-11-22, before the change)
 
+**Next change: release the decoded batches right after concatenation,
+before sorting.** Done above.
+
+Bounding the size of one merge is a separate, larger decision:
 - **A row cap limits rows, not bytes.** About 1.4 KB of peak live heap and
   4 us per input row are measurements of this log fixture only; wider log
   bodies or nested attributes can use much more memory at the same row

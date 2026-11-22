@@ -435,6 +435,8 @@ Short form. Full description and mitigation for each risk are in
   4.7 GB of Arrow (320x) and peaked at 13.0 GB of live heap in 37 s:
   decoded batches, the concatenated batch and the sorted batch are all
   alive at once. The compressed-byte input cap does not bound this.
+  Merges now release the decoded batches after concatenation (peak
+  8.8 GB on the same capture); memory still scales with decoded input.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -576,11 +578,12 @@ Short form. Full description and mitigation for each risk are in
   busy on rejected retries. 50,000 records/s was stable.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
-  size), parallelize flush, and admit or reject before converting. Next
-  measured step (`bench-results/2026-11-22-compaction/`): release a
-  merge's decoded batches right after concatenation, which removes one of
-  three full copies without changing which segments are compacted; it
-  bounds neither memory nor flush delay. A per-merge row cap would limit
+  size), parallelize flush, and admit or reject before converting. Done
+  (`bench-results/2026-11-22-compaction/`): a merge now releases its
+  decoded batches right after concatenation; on the captured merge the
+  peak live heap fell from 13.0 to 8.8 GB and the merge from 37-40 s to
+  33 s, with byte-identical output. This bounds neither memory nor flush
+  delay. A per-merge row cap would limit
   rows, not bytes, would not shorten a round of merges, and needs care
   in `pick_compaction` not to skip groups whose first segment is
   oversized. Measure

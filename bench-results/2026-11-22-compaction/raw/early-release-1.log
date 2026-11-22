@@ -1,0 +1,9 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.098487854003906}
+decode: 8.51 s, arrow out 4696 MB, live heap 0 -> 4697 MB (peak 4712 MB), RSS 3946 MB
+concat: 6.40 s, arrow out 4075 MB, live heap 4697 -> 4075 MB (peak 8772 MB), RSS 6710 MB
+sort: 9.05 s, arrow out 4145 MB, live heap 4075 -> 8220 MB (peak 8256 MB), RSS 9214 MB
+write: 8.14 s, arrow out 0 MB, live heap 8220 -> 8220 MB (peak 8268 MB), RSS 9215 MB
+filter: 0.17 s, arrow out 0 MB, live heap 8220 -> 8220 MB (peak 8289 MB), RSS 9221 MB
+merge 32.74 s, peak live heap 8772 MB
+checks: length+crc true rows 9120546 (equal true) sorted true filter has all 6858477 trace ids Some(true) identical to reference Some(true)
+total 32.74 s; wrote bench-results/2026-11-22-compaction/raw/early-release-1.json

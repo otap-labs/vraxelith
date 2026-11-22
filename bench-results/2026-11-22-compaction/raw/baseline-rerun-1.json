@@ -1,0 +1,108 @@
+{
+  "args": {
+    "capture": ".tmp/compaction/capture",
+    "out": ".tmp/compaction/baseline-reference.json",
+    "scratch": ".tmp/compaction/scratch-ref",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0
+  },
+  "git_commit": "e86cade",
+  "allocator": "glibc defaults",
+  "stream": "bench/logs",
+  "signal": "logs",
+  "output_level": 3,
+  "inputs": [
+    {
+      "file": "0000000000000071.parquet",
+      "id": 71,
+      "level": 2,
+      "rows": 2425200,
+      "file_bytes": 3099787,
+      "crc32c": 1738031219
+    },
+    {
+      "file": "0000000000000154.parquet",
+      "id": 154,
+      "level": 2,
+      "rows": 2442840,
+      "file_bytes": 5081537,
+      "crc32c": 2036740058
+    },
+    {
+      "file": "0000000000000242.parquet",
+      "id": 242,
+      "level": 2,
+      "rows": 2447894,
+      "file_bytes": 3139474,
+      "crc32c": 1479340289
+    },
+    {
+      "file": "0000000000000328.parquet",
+      "id": 328,
+      "level": 2,
+      "rows": 1804612,
+      "file_bytes": 3343399,
+      "crc32c": 2603477690
+    }
+  ],
+  "input_rows": 9120546,
+  "input_file_bytes": 14664197,
+  "output_rows": 9120546,
+  "output_file_bytes": 8541887,
+  "decoded_batches": 142,
+  "phases": [
+    {
+      "name": "decode",
+      "seconds": 8.935689761999999,
+      "arrow_bytes_out": 4696156244,
+      "live_heap_mb_start": 0.002022,
+      "live_heap_mb_end": 4696.957402,
+      "live_heap_mb_peak": 4712.355407,
+      "rss_mb_end": 3946.1640625
+    },
+    {
+      "name": "concat",
+      "seconds": 6.325379162,
+      "arrow_bytes_out": 4075034431,
+      "live_heap_mb_start": 4696.957658,
+      "live_heap_mb_end": 8772.002343,
+      "live_heap_mb_peak": 8772.007495,
+      "rss_mb_end": 7657.82421875
+    },
+    {
+      "name": "sort",
+      "seconds": 12.029624998,
+      "arrow_bytes_out": 4144946754,
+      "live_heap_mb_start": 8772.002343,
+      "live_heap_mb_end": 12916.953113,
+      "live_heap_mb_peak": 12953.435449,
+      "rss_mb_end": 11391.3203125
+    },
+    {
+      "name": "write",
+      "seconds": 11.368528753,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 12916.953113,
+      "live_heap_mb_end": 12916.953201,
+      "live_heap_mb_peak": 12965.039635,
+      "rss_mb_end": 11392.06640625
+    },
+    {
+      "name": "filter",
+      "seconds": 0.22625577,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 12916.953201,
+      "live_heap_mb_end": 12916.953569,
+      "live_heap_mb_peak": 12985.459649,
+      "rss_mb_end": 11392.20703125
+    }
+  ],
+  "total_seconds": 38.886558453,
+  "peak_live_heap_mb": 12985.459649,
+  "peak_rss_mb": 11444.39453125,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 29.06197738647461
+  },
+  "safety_stop": null
+}

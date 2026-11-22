@@ -790,6 +790,7 @@ impl Engine {
                     0,
                     min_seq,
                     max_seq,
+                    &mut |_| {},
                 )?);
             }
             Ok(out)
@@ -949,26 +950,18 @@ impl Engine {
             .map(|s| (s.path.clone(), s.meta.file_crc32c))
             .collect();
         let mut meta = tokio::task::spawn_blocking(move || -> Result<SegmentMeta> {
-            let mut batches = Vec::new();
-            // Inputs are checked against their manifest checksums: merging
-            // a corrupt input would hide the corruption behind the output's
-            // new, valid checksum.
-            for (p, crc) in &paths {
-                batches.extend(segment::read_parquet_verified(p, *crc)?);
-            }
-            let all = segment::concat(signal, &batches)?;
-            crate::failpoint!("compaction-before-write");
-            write_segment(
+            merge_segment_files(
                 &dir,
                 &rel_dir,
                 id,
                 signal,
                 partition_start,
-                &all,
+                &paths,
                 &opts,
                 level,
                 min_seq,
                 max_seq,
+                &mut |_| {},
             )
         })
         .await
@@ -1253,6 +1246,69 @@ impl Engine {
     }
 }
 
+/// A step of a compaction merge, reported to the observer of
+/// [`merge_segment_files`] (used by benchmarks to measure each step).
+#[doc(hidden)]
+pub enum MergePhase<'a> {
+    /// All inputs read, checked and decoded.
+    Decoded(&'a [RecordBatch]),
+    /// Inputs concatenated; the decoded batches have been released.
+    Concatenated(&'a RecordBatch),
+    Sorted(&'a RecordBatch),
+    Written(&'a segment::WrittenFile),
+    /// Trace filter built and written (if the batch has trace ids).
+    Filtered,
+}
+
+/// The work of one compaction merge, run on a blocking thread by
+/// `Engine::merge`: read and check every input against its manifest CRC,
+/// decode, concatenate, then sort and write the merged segment
+/// (`write_segment`). Returns the new segment's metadata (stream unset).
+///
+/// The decoded input batches are released as soon as they are concatenated,
+/// so they are no longer live while the merged batch is sorted and written.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn merge_segment_files(
+    dir: &Path,
+    rel_dir: &str,
+    id: u64,
+    signal: Signal,
+    partition_start: i64,
+    inputs: &[(PathBuf, u32)],
+    opts: &SegmentOptions,
+    level: u32,
+    min_seq: u64,
+    max_seq: u64,
+    observe: &mut dyn FnMut(MergePhase<'_>),
+) -> Result<SegmentMeta> {
+    let mut batches = Vec::new();
+    // Inputs are checked against their manifest checksums: merging a corrupt
+    // input would hide the corruption behind the output's new, valid
+    // checksum.
+    for (p, crc) in inputs {
+        batches.extend(segment::read_parquet_verified(p, *crc)?);
+    }
+    observe(MergePhase::Decoded(&batches));
+    let all = segment::concat(signal, &batches)?;
+    drop(batches);
+    observe(MergePhase::Concatenated(&all));
+    crate::failpoint!("compaction-before-write");
+    write_segment(
+        dir,
+        rel_dir,
+        id,
+        signal,
+        partition_start,
+        &all,
+        opts,
+        level,
+        min_seq,
+        max_seq,
+        observe,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_segment(
     dir: &Path,
@@ -1265,11 +1321,14 @@ fn write_segment(
     level: u32,
     min_seq: u64,
     max_seq: u64,
+    observe: &mut dyn FnMut(MergePhase<'_>),
 ) -> Result<SegmentMeta> {
     let sorted = segment::sort_batch(signal, batch)?;
+    observe(MergePhase::Sorted(&sorted));
     let (min_time, max_time) = segment::time_bounds(signal, &sorted).unwrap_or((0, 0));
     let rel = format!("{rel_dir}/{id:016}.parquet");
     let written = segment::write_parquet(signal, &sorted, &dir.join(&rel), opts)?;
+    observe(MergePhase::Written(&written));
     let (trace_filter_path, trace_filter_crc32c) = match segment::build_trace_filter(&sorted)? {
         Some(bytes) => {
             let frel = format!("{rel_dir}/{id:016}.tfilter");
@@ -1278,6 +1337,7 @@ fn write_segment(
         }
         None => (None, None),
     };
+    observe(MergePhase::Filtered);
     Ok(SegmentMeta {
         id,
         stream: StreamKey::new(String::new(), signal),

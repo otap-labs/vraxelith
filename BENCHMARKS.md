@@ -331,9 +331,10 @@ trace-id and service/time queries throughout. Commands, settings, raw data,
   a captured logs merge of 14.7 MB (9.1M rows) decodes to 4.7 GB and peaks
   at 13.0 GB of live heap in 37 s with nothing else running (three full
   copies alive: decoded, concatenated, sorted), matching the 12.1 GB jump
-  seen under load, where it took 68 s. Recommended next change: release
-  the decoded batches right after concatenation (removes one copy; not a
-  bound, R-28 and R-36 stay open).
+  seen under load, where it took 68 s. Merges now release the decoded
+  batches right after concatenation: on the same capture the peak fell to
+  8.8 GB and the merge to 32.5-32.7 s, with byte-identical output (not a
+  bound; R-28 and R-36 stay open).
 
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 

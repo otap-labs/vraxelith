@@ -23,6 +23,8 @@ pub use engine::{
     CompactionOptions, Engine, EngineConfig, EngineStats, IngestOutcome, IntegrityReport,
     OtlpRequest, RecoveryInfo, SegmentHandle, StreamSnapshot, validate_tenant,
 };
+#[doc(hidden)]
+pub use engine::{MergePhase, merge_segment_files};
 pub use error::{Error, Result};
 pub use manifest::{Manifest, SegmentMeta, StreamKey};
 pub use segment::{SegmentOptions, TraceFilter};
