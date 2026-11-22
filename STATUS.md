@@ -128,8 +128,13 @@ In `PLAN.md` order:
    (`bench-results/2026-11-21-sustained/`): 50,000 records/s stable only
    with `MALLOC_ARENA_MAX=2`; 100,000 failed because a compaction round
    blocks flushes (R-36); with glibc defaults RSS grows far beyond live
-   heap (R-28). Remaining step 12 methodology: transport runs, cold cache,
-   cardinality churn, realistic data.
+   heap (R-28). At a fixed 25,000 records/s the production server shows
+   the same growth (`bench-results/2026-11-22-r28/`). It is free memory
+   retained in glibc arenas. A diagnostic `malloc_trim(0)` every 10 s
+   removed the growth in-process at about 4% CPU. Next: trim after
+   maintenance rounds in the server, measured. Remaining step 12
+   methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
+   cold cache, cardinality churn, realistic data.
 2. **4, PLAN step 12:** reduce the post-3B ingest regression (R-33).
    Attributed (`bench-results/2026-11-21-r33/`): the throughput loss of
    13-31% is the watermark `fdatasync` on the group-commit path. At 32

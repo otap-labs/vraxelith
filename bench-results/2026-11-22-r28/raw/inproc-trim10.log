@@ -1,0 +1,4 @@
+headroom before start: {"cgroup_headroom_gib":null,"free_disk_gb":33,"mem_available_gib":28.483070373535156}
+step 0: offered 25000/s sent 25000/s acked 24999/s retries 0 not_sent 0 req p99 51.6 ms trace p99 69.5 ms window p99 28.2 ms memtable 10->131 MB (-0.02 MB/s late) segments 0->18 stable=true
+drain: {"end_s":601.458021895,"query_mismatches":[],"start_s":481.313602138,"trace_query_ms_p99":0.0,"window_query_ms_p99":0.0}
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-22-r28/raw/inproc-trim10.json

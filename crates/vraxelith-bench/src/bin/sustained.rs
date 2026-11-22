@@ -140,6 +140,10 @@ struct Args {
     /// Stop queries too during the drain, so it is fully idle.
     #[arg(long)]
     idle_without_queries: bool,
+    /// Diagnostic: call glibc `malloc_trim(0)` from a harness thread every
+    /// this many seconds (0: never). Not a production setting.
+    #[arg(long, default_value_t = 0)]
+    malloc_trim_every_s: u64,
 }
 
 /// Records per request: logs 500 (one resource), spans 496 (62 traces of 8
@@ -288,6 +292,16 @@ fn gen_pool(args: &Args, step: usize, start_ns: u64) -> Vec<Vec<OtlpRequest>> {
         out.push(v);
     }
     out
+}
+
+/// One diagnostic `malloc_trim(0)` call.
+#[derive(Serialize)]
+struct TrimEvent {
+    t_s: f64,
+    ms: f64,
+    released: bool,
+    rss_before_mb: f64,
+    rss_after_mb: f64,
 }
 
 /// Fixture records with known identities, ingested at a step's start.
@@ -635,6 +649,39 @@ async fn main() -> anyhow::Result<()> {
             })?
     };
 
+    // Diagnostic only: periodic malloc_trim(0), timed, with RSS around it.
+    let trimmer = (args.malloc_trim_every_s > 0).then(|| {
+        let stop = stop.clone();
+        let every = Duration::from_secs(args.malloc_trim_every_s);
+        std::thread::Builder::new()
+            .name("bench-trim".into())
+            .spawn(move || {
+                let mut events = Vec::new();
+                let mut next = Instant::now() + every;
+                while !stop.load(Relaxed) {
+                    if Instant::now() < next {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    next += every;
+                    let rss_before_mb = rss_mb();
+                    let start = Instant::now();
+                    // SAFETY: malloc_trim only takes a pad size.
+                    let released = unsafe { libc::malloc_trim(0) } != 0;
+                    let ms = start.elapsed().as_secs_f64() * 1e3;
+                    events.push(TrimEvent {
+                        t_s: t0.elapsed().as_secs_f64(),
+                        ms,
+                        released,
+                        rss_before_mb,
+                        rss_after_mb: rss_mb(),
+                    });
+                }
+                events
+            })
+            .expect("spawn trimmer")
+    });
+
     // Query loop: trace lookup, then service/time count, over all fixtures.
     let idle = Arc::new(AtomicBool::new(false));
     let querier = {
@@ -928,6 +975,7 @@ async fn main() -> anyhow::Result<()> {
     stop.store(true, Relaxed);
     querier.await?;
     sampler.join().expect("sampler");
+    let trims = trimmer.map(|t| t.join().expect("trimmer"));
     let timeline = std::mem::take(&mut *timeline.lock().unwrap());
     let drain = {
         let l = logs[ran].lock().unwrap();
@@ -968,6 +1016,13 @@ async fn main() -> anyhow::Result<()> {
             "harness_overhead": "each send clones a pooled request (the clone runs on the engine's runtime); every allocation updates one shared live-heap counter",
             "allocator": std::env::var("MALLOC_ARENA_MAX").map(|v| format!("glibc, MALLOC_ARENA_MAX={v}")).unwrap_or_else(|_| "glibc defaults".into()),
             "drain": drain,
+            "malloc_trim": trims.map(|t| serde_json::json!({
+                "every_s": args.malloc_trim_every_s,
+                "calls": t.len(),
+                "total_ms": t.iter().map(|x| x.ms).sum::<f64>(),
+                "max_ms": t.iter().map(|x| x.ms).fold(0.0, f64::max),
+                "events": t,
+            })),
         }),
         criteria: serde_json::json!({
             "generator_kept_up": "no request skipped for the in-flight cap, and generator lag p99 <= 50 ms",

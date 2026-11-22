@@ -1,0 +1,4 @@
+headroom before start: {"cgroup_headroom_gib":null,"free_disk_gb":35,"mem_available_gib":28.55426025390625}
+step 0: offered 25000/s sent 24999/s acked 24998/s retries 0 not_sent 0 req p99 54.0 ms trace p99 137.8 ms window p99 64.4 ms memtable 10->124 MB (-0.03 MB/s late) segments 0->18 stable=true
+drain: {"end_s":601.50701615,"query_mismatches":[],"start_s":481.3784887,"trace_query_ms_p99":0.0,"window_query_ms_p99":0.0}
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-22-r28/raw/inproc-arena2.json

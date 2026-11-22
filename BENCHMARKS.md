@@ -353,6 +353,26 @@ saved baseline:
 - Next engineering change recommended: allocator retention, then flush
   scheduling.
 
+## R-28: server vs in-process memory at 25,000 records/s (2026-11-22)
+
+Fixed 25,000 records/s for 480 s, then 120 s idle, on `2cf6a66`. The
+production server is driven over OTLP/gRPC by a separate generator
+(`loadgen`), compared with the in-process harness:
+[`bench-results/2026-11-22-r28/`](bench-results/2026-11-22-r28/README.md).
+
+| Run | RSS end of load / end of idle | Ingest / trace p99 ms | CPU s per M acked |
+|---|---|---|---|
+| server, glibc defaults | 11.3 / 5.3 GB (21 MB/s) | 42.9 / 55.6 | 29.5 (generator 6.5) |
+| in-process, glibc defaults | 13.9 / 5.2 GB (26 MB/s) | 39.1 / 64.2 | 35.1 |
+| server, `MALLOC_ARENA_MAX=2` | 3.4 / 3.4 GB (5.8 MB/s) | 67.9 / 130.4 | 70.2 (generator 6.2) |
+| in-process, `malloc_trim(0)` every 10 s (2 runs) | 0.6-1.4 / 0.35 GB (1.1-1.3 MB/s) | 26.4-51.6 / 69.5-76.4 | 36.5-36.6 |
+
+The server grows; the generator stays below 85 MB. The growth is free
+memory that glibc keeps resident in its arena heaps, not live data: the
+in-process run had 0.29 GB in use and 14.6 GB free inside arenas.
+`malloc_trim` returns it; it was a harness diagnostic, not tested in the
+server.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

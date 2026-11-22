@@ -295,7 +295,10 @@ improve throughput. Starts after 3A.
       done** (`bench-results/2026-11-21-sustained/`): open-loop offered
       rate in steps, fixture-checked queries; 50,000 records/s stable (with
       `MALLOC_ARENA_MAX=2`), 100,000 failed on compaction blocking flush
-      (R-36); RSS unbounded with glibc defaults (R-28).
+      (R-36); RSS unbounded with glibc defaults (R-28). The server over
+      OTLP/gRPC shows the same growth: free memory retained in glibc
+      arenas, reclaimable by `malloc_trim`
+      (`bench-results/2026-11-22-r28/`).
     - Cold-cache runs.
     - Cardinality churn.
     - Steady-state flush/compaction debt over long runs.

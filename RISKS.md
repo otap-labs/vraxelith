@@ -441,10 +441,27 @@ Short form. Full description and mitigation for each risk are in
   with glibc defaults RSS still grows about 35 MB/s at 25,000 records/s
   with live heap near 170 MB, reaching 16 GiB at 455-506 s; allocator
   retention is the first limit in the production configuration.
+- **Server vs in-process at 25,000 records/s (2026-11-22,
+  `bench-results/2026-11-22-r28/`):** the production server (OTLP/gRPC from
+  a separate generator) grows like the in-process harness: 21 MB/s to
+  11.3 GB in 480 s, with 5.3 GB still resident after 120 s idle. The
+  generator stays below 85 MB.
+  - All of the server's growth (in-process: 99%) is resident glibc
+    secondary-arena heaps, 62 to 203 of them.
+  - In-process `mallinfo2`: 14.6 GB free inside arenas and 0.29 GB in
+    use. The memory is retained free memory, not live data; it grows in
+    steps during compaction peaks of about 2.4 GB live heap.
+  - A diagnostic `malloc_trim(0)` every 10 s kept RSS at 0.35-3.6 GB.
+    It cost about 4% CPU, with calls of 130 ms median and 0.4 s max.
+  - `MALLOC_ARENA_MAX=2` still grows about 6 MB/s at about twice the CPU.
+  - Trim in the server and server live bytes are not yet measured.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
-  settings (or allocator) by measured RSS; release gate on bounded RSS under
+  settings (or allocator) by measured RSS. Smallest supported first
+  change: release free allocator memory after maintenance rounds
+  (`malloc_trim(0)` on glibc), measured in the server. This does not bound
+  peak memory. Release gate on bounded RSS under
   concurrent ingestion, queries, compaction and backup.
 - **Related fix (does not resolve R-28):** converted batches kept the
   Arrow builders' pre-allocated buffers (~1024 slots), so a 10-row OTLP
