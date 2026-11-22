@@ -1,0 +1,8 @@
+2026-11-22T08:52:12-08:00 start capture load=4.52 7.25 4.43
+2026-11-22T09:00:43-08:00 end capture exit=0 load=6.43 5.06 4.26
+2026-11-22T09:01:23-08:00 start probe-1 load=3.64 4.51 4.10 mem_available_gib=29.1
+2026-11-22T09:02:01-08:00 end probe-1 exit=0 load=2.63 4.14 4.00
+2026-11-22T09:02:21-08:00 start probe-2 load=2.14 3.94 3.93 mem_available_gib=29.2
+2026-11-22T09:03:00-08:00 end probe-2 exit=0 load=1.97 3.69 3.85
+2026-11-22T09:03:20-08:00 start probe-3 load=1.41 3.45 3.76 mem_available_gib=29.2
+2026-11-22T09:03:58-08:00 end probe-3 exit=0 load=1.70 3.28 3.69

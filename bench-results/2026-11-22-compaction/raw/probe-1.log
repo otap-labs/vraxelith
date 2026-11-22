@@ -1,0 +1,7 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.143329620361328}
+decode: 7.46 s, arrow out 4696 MB, live heap 0 -> 4697 MB (peak 4712 MB), RSS 3946 MB
+concat: 6.55 s, arrow out 4075 MB, live heap 4697 -> 8772 MB (peak 8772 MB), RSS 7658 MB
+sort: 12.19 s, arrow out 4145 MB, live heap 8772 -> 12917 MB (peak 12953 MB), RSS 11391 MB
+write: 10.97 s, arrow out 0 MB, live heap 12917 -> 12917 MB (peak 12965 MB), RSS 11392 MB
+filter: 0.23 s, arrow out 0 MB, live heap 12917 -> 12917 MB (peak 12985 MB), RSS 11392 MB
+total 37.41 s; wrote bench-results/2026-11-22-compaction/raw/probe-1.json

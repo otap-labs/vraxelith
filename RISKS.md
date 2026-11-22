@@ -430,6 +430,11 @@ Short form. Full description and mitigation for each risk are in
   merge of 15 MB of highly compressible input raised live heap from about
   2 to 14 GB. With `MALLOC_ARENA_MAX=2`, RSS stayed at 3.6-5.9 GB at 50,000
   records/s, at about twice the CPU per record.
+- **Isolated merge (2026-11-22, `bench-results/2026-11-22-compaction/`):**
+  one captured logs merge of 14.7 MB of Parquet (9.1M rows) decoded to
+  4.7 GB of Arrow (320x) and peaked at 13.0 GB of live heap in 37 s:
+  decoded batches, the concatenated batch and the sorted batch are all
+  alive at once. The compressed-byte input cap does not bound this.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -571,7 +576,11 @@ Short form. Full description and mitigation for each risk are in
   busy on rejected retries. 50,000 records/s was stable.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
-  size), parallelize flush, and admit or reject before converting. Measure
+  size), parallelize flush, and admit or reject before converting. The
+  smallest bound on a merge's memory and lock time is a row cap on its
+  inputs (`SegmentMeta::rows`, already in the manifest): merge memory and
+  time both scale with rows (about 1.4 KB and 4 us per row for logs,
+  `bench-results/2026-11-22-compaction/`). Measure
   again with realistic, less compressible data.
 
 ### R-35

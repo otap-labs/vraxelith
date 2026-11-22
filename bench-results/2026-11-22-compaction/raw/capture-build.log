@@ -1,0 +1,4 @@
+headroom before start: {"cgroup_headroom_gib":null,"free_disk_gb":44,"mem_available_gib":29.1629638671875}
+step 0: offered 25000/s sent 24996/s acked 24993/s retries 0 not_sent 0 req p99 50.5 ms trace p99 154.4 ms window p99 73.2 ms memtable 10->66 MB (+0.11 MB/s late) segments 0->16 stable=true
+step 1: offered 50000/s sent 49991/s acked 49989/s retries 0 not_sent 0 req p99 76.2 ms trace p99 279.0 ms window p99 166.6 ms memtable 85->72 MB (-0.09 MB/s late) segments 16->35 stable=true
+CAPTURED merge of 4 inputs, 14664197 bytes, into .tmp/compaction/capture

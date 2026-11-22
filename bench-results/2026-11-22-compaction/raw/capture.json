@@ -1,0 +1,6 @@
+{"stream": "bench/logs", "signal": "logs", "bytes_in": 14664197, "output_level": 3, "inputs": [
+  {"file": "0000000000000071.parquet", "id": 71, "level": 2, "rows": 2425200, "file_bytes": 3099787, "crc32c": 1738031219, "partition_start": 1795363200000000000, "min_time": 1795363417671833578, "max_time": 1795366567301810153},
+  {"file": "0000000000000154.parquet", "id": 154, "level": 2, "rows": 2442840, "file_bytes": 5081537, "crc32c": 2036740058, "partition_start": 1795363200000000000, "min_time": 1795363279818534569, "max_time": 1795366799934757326},
+  {"file": "0000000000000242.parquet", "id": 242, "level": 2, "rows": 2447894, "file_bytes": 3139474, "crc32c": 1479340289, "partition_start": 1795363200000000000, "min_time": 1795363279818534569, "max_time": 1795366799934757326},
+  {"file": "0000000000000328.parquet", "id": 328, "level": 2, "rows": 1804612, "file_bytes": 3343399, "crc32c": 2603477690, "partition_start": 1795363200000000000, "min_time": 1795363279818534569, "max_time": 1795366799998511454}
+]}

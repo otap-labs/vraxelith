@@ -327,6 +327,12 @@ trace-id and service/time queries throughout. Commands, settings, raw data,
 - Queries returned correct results throughout; latency targets are not set.
 - Synthetic, highly compressible data (a cycled request pool) on a shared
   WSL2 host; one run per configuration.
+- **Isolated merge** ([`bench-results/2026-11-22-compaction/`](bench-results/2026-11-22-compaction/README.md)):
+  a captured logs merge of 14.7 MB (9.1M rows) decodes to 4.7 GB and peaks
+  at 13.0 GB of live heap in 37 s with nothing else running (three full
+  copies alive: decoded, concatenated, sorted), matching the 12.1 GB jump
+  seen under load, where it took 68 s. Recommended bound: a row cap on
+  merge inputs.
 
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
