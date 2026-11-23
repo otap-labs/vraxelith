@@ -138,7 +138,11 @@ In `PLAN.md` order:
    guard at 304 s, with no repeatable latency change. It adds its own
    duration (up to 0.4-1.1 s) to flushes already waiting on compaction
    (`bench-results/2026-11-22-r28-server-trim-50k/`). Not enabled by
-   default yet. Remaining step 12
+   default yet. R-36 at 50k (`bench-results/2026-11-22-r36-flush-priority/`):
+   letting a due flush go between merges and before the trim removed the
+   backpressure stalls (0 retries). The longest flush wait is still
+   36-44 s, set by single logs merges of 35-42 s. Next: bound that merge.
+   Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.
 2. **4, PLAN step 12:** reduce the post-3B ingest regression (R-33).

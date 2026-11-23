@@ -411,6 +411,21 @@ All three runs without trimming stopped on the 16 GiB RSS guard at
   duration to it: up to 0.33-0.40 s before 304 s, and up to 1.06 s after
   the long rounds.
 
+### R-36: flush priority between merges at 50,000 records/s (2026-11-22)
+
+Same 50k workload and trim policy in both arms; diagnostic switch on vs
+off. Three alternating runs per arm:
+[`bench-results/2026-11-22-r36-flush-priority/`](bench-results/2026-11-22-r36-flush-priority/README.md).
+With priority on, a compaction round stops between merges once a flush is
+due, and a due flush runs before the trim.
+
+| Arm | Longest flush wait | Retries | Ack gap time >= 1 s | Ingest p99 | Peak memtable (limit 1,074 MB) | Segments end of idle |
+|---|---|---|---|---|---|---|
+| current scheduling | 57-61 s (one run stopped at the RSS guard) | 0-27,197 | 0-14.6 s | 0.05-8.8 s | 1,040-1,075 MB | 26 |
+| flush priority | 36-44 s | 0 | 0 | 42-85 ms | 907-1,008 MB | 23-32 |
+
+The remaining long waits are a single in-progress logs merge of 35-42 s.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

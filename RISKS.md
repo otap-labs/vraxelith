@@ -632,6 +632,26 @@ Short form. Full description and mitigation for each risk are in
   Per run: 2,358-40,790 retries, ingest p99 0.06-15.5 s. Rounds before
   304 s were at most 9.5-12.4 s in both arms. Runs without trimming
   stopped on the memory guard at 304 s, before these rounds.
+- **Where those waits come from, and flush priority (2026-11-22,
+  `bench-results/2026-11-22-r36-flush-priority/`).**
+  - **Breakdown.** In the saved 50k timelines, 63-68% of long-wait time
+    (waits of at least 2 s) was additional merges started after the
+    memtable was due.
+  - **Experiment.** A diagnostic switch made a round stop between merges
+    (after at least one) once a flush was due, and flushed before
+    trimming. Three runs per arm, same trim policy.
+  - **Stalls removed.** Retries fell from 24,682-27,197 to 0 and
+    acknowledgement gaps of 1 s or more from 11-15 s to 0. Ingest p99
+    fell from 6.2-8.8 s to 42-85 ms.
+  - **Long waits remain.** The longest flush wait only fell from 57-61 s
+    to 36-44 s. 67-87% of what remains is a single in-progress logs merge
+    (11-12 MB input, 35-42 s).
+  - **Thin margin.** Peak memtable bytes stayed 6-16% under the
+    backpressure limit.
+  - **Progress.** Compaction caught up after the round (end-of-idle
+    segments 23-32 vs 26).
+  - **Next.** Bound or split that merge (decoded size or rows), or hold
+    the manifest lock only for publication.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

@@ -1,0 +1,349 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 70ac26e..43e12da 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4147,6 +4147,7 @@ dependencies = [
+  "bytes",
+  "crc32c",
+  "fail",
++ "libc",
+  "opentelemetry-proto",
+  "parking_lot",
+  "parquet",
+diff --git a/crates/vraxelith-storage/Cargo.toml b/crates/vraxelith-storage/Cargo.toml
+index 2310d73..2418ef6 100644
+--- a/crates/vraxelith-storage/Cargo.toml
++++ b/crates/vraxelith-storage/Cargo.toml
+@@ -19,6 +19,7 @@ serde.workspace = true
+ serde_json.workspace = true
+ thiserror.workspace = true
+ tokio.workspace = true
++libc = "0.2"
+ tracing.workspace = true
+ parking_lot.workspace = true
+ xxhash-rust.workspace = true
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index f79d061..68451cf 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -585,10 +585,11 @@ impl Engine {
+     /// Insert into the active memtable; returns whether a flush should be triggered.
+     fn insert_mem(&self, key: StreamKey, seq: u64, batch: RecordBatch) -> bool {
+         let mut st = self.state.write();
+-        let sm = st.mem.entry(key).or_default();
++        let sm = st.mem.entry(key.clone()).or_default();
+         let added = sm.active.push(seq, batch);
+         let freeze = sm.active.bytes >= self.cfg.memtable_flush_bytes;
+         if freeze {
++            crate::events::record("memtable_due_size", &key, sm.active.bytes as u64);
+             sm.freeze();
+         }
+         st.mem_bytes += added;
+@@ -718,8 +719,12 @@ impl Engine {
+     /// Freeze memtables that are due (or all, if `force`), then flush every
+     /// frozen memtable. Returns the number of segments written.
+     pub async fn flush(&self, force: bool) -> Result<usize> {
++        crate::events::record("flush_lock_wait", "", force as u64);
+         let mut manifest = self.manifest.lock().await;
+-        self.flush_locked(&mut manifest, force).await
++        crate::events::record("flush_lock_acquired", "", 0);
++        let r = self.flush_locked(&mut manifest, force).await;
++        crate::events::record("flush_round_end", "", *r.as_ref().unwrap_or(&0) as u64);
++        r
+     }
+ 
+     async fn flush_locked(&self, manifest: &mut Manifest, force: bool) -> Result<usize> {
+@@ -737,6 +742,15 @@ impl Engine {
+                         .is_some_and(|c| c.elapsed() >= self.cfg.memtable_max_age)
+                     || sm.active.bytes >= self.cfg.memtable_flush_bytes;
+                 if due {
++                    crate::events::record(
++                        if force {
++                            "memtable_due_forced"
++                        } else {
++                            "memtable_due_age_or_size"
++                        },
++                        k,
++                        sm.active.bytes as u64,
++                    );
+                     sm.freeze();
+                 }
+                 work.extend(sm.frozen.iter().map(|m| (k.clone(), m.clone())));
+@@ -760,6 +774,7 @@ impl Engine {
+         let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else {
+             return Ok(0);
+         };
++        crate::events::record("flush_work_start", key, mt.bytes as u64);
+         // Never persist rows whose WAL record is not durable.
+         self.wal
+             .wait_committed(max_seq)
+@@ -836,6 +851,7 @@ impl Engine {
+             .flushed_bytes
+             .fetch_add(bytes, Ordering::Relaxed);
+         tracing::debug!(stream = %key, rows, bytes, max_seq, "flushed memtable");
++        crate::events::record("flush_work_end", key, rows);
+         Ok(1)
+     }
+ 
+@@ -882,18 +898,46 @@ impl Engine {
+         if !self.cfg.compaction.enabled {
+             return Ok(0);
+         }
++        crate::events::record("compaction_lock_wait", "", 0);
+         let mut manifest = self.manifest.lock().await;
++        crate::events::record("compaction_lock_acquired", "", 0);
+         let mut merges = 0;
+         loop {
++            // DIAGNOSTIC (R-36): with flush priority, stop between merges once a
++            // flush is due, after at least one merge so compaction progresses.
++            // Each merge has already published its manifest; the rest of the
++            // round runs on a later call.
++            if merges > 0 && crate::events::flush_priority() && self.flush_due() {
++                crate::events::record("compaction_yield", "", merges as u64);
++                break;
++            }
+             let Some((key, inputs)) = self.pick_compaction() else {
+                 break;
+             };
++            let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
++            crate::events::record("merge_start", &key, bytes_in);
+             self.merge(&mut manifest, &key, inputs).await?;
++            crate::events::record("merge_end", &key, 0);
+             merges += 1;
+         }
++        crate::events::record("compaction_round_end", "", merges as u64);
+         Ok(merges)
+     }
+ 
++    /// DIAGNOSTIC (R-36): whether a memtable is due for flush, by the same
++    /// rule `flush_locked` uses (frozen, or active past its size or age).
++    fn flush_due(&self) -> bool {
++        let st = self.state.read();
++        st.mem.values().any(|sm| {
++            !sm.frozen.is_empty()
++                || sm.active.bytes >= self.cfg.memtable_flush_bytes
++                || sm
++                    .active
++                    .created
++                    .is_some_and(|c| c.elapsed() >= self.cfg.memtable_max_age)
++        })
++    }
++
+     fn pick_compaction(&self) -> Option<(StreamKey, Vec<Arc<SegmentHandle>>)> {
+         let st = self.state.read();
+         let opts = &self.cfg.compaction;
+@@ -1204,6 +1248,11 @@ impl Engine {
+     /// Background maintenance loop: flush, compaction, retention. Runs until
+     /// [`Engine::shutdown`] is called.
+     pub async fn run_maintenance(self: Arc<Self>, tick: Duration) {
++        crate::events::record(
++            "diag_trim_after_compaction",
++            "",
++            crate::events::trim_after_compaction() as u64,
++        );
+         let mut last_retention = Instant::now() - Duration::from_secs(3600);
+         loop {
+             tokio::select! {
+@@ -1217,8 +1266,20 @@ impl Engine {
+                 tracing::error!(error = %e, "flush failed");
+                 continue;
+             }
+-            if let Err(e) = self.compact().await {
+-                tracing::error!(error = %e, "compaction failed");
++            match self.compact().await {
++                // The manifest lock is released when compact() returns.
++                Ok(merges) if merges > 0 && crate::events::trim_after_compaction() => {
++                    // DIAGNOSTIC (R-36): a due flush goes before the trim.
++                    if crate::events::flush_priority() && self.flush_due() {
++                        crate::events::record("flush_before_trim", "", 0);
++                        if let Err(e) = self.flush(false).await {
++                            tracing::error!(error = %e, "flush failed");
++                        }
++                    }
++                    crate::events::trim(merges).await;
++                }
++                Ok(_) => {}
++                Err(e) => tracing::error!(error = %e, "compaction failed"),
+             }
+             if last_retention.elapsed() >= Duration::from_secs(60) {
+                 last_retention = Instant::now();
+diff --git a/crates/vraxelith-storage/src/events.rs b/crates/vraxelith-storage/src/events.rs
+new file mode 100644
+index 0000000..d724d6a
+--- /dev/null
++++ b/crates/vraxelith-storage/src/events.rs
+@@ -0,0 +1,85 @@
++//! DIAGNOSTIC ONLY (R-28 server trim experiment): timestamped flush,
++//! compaction and trim events, and an optional `malloc_trim(0)` after a
++//! compaction round that merged segments. Applied as a patch in a
++//! disposable build; not production code.
++//!
++//! - `VRAXELITH_DIAG_EVENTS=PATH`: append one JSON line per event to PATH,
++//!   `t` in CLOCK_MONOTONIC seconds.
++//! - `VRAXELITH_DIAG_TRIM=after_compaction`: enable the trim.
++//! - `VRAXELITH_DIAG_FLUSH_PRIORITY=1` (R-36): stop a compaction round
++//!   between merges once a flush is due, and flush before trimming.
++
++use std::fmt::Display;
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::atomic::{AtomicU8, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++static OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
++static TRIM: OnceLock<bool> = OnceLock::new();
++/// 0: not read from the environment yet; 1: off; 2: on.
++static FLUSH_PRIORITY: AtomicU8 = AtomicU8::new(0);
++
++pub fn monotonic_s() -> f64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: clock_gettime writes into the provided timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
++}
++
++pub fn record(kind: &str, stream: impl Display, value: u64) {
++    let out = OUT.get_or_init(|| {
++        std::env::var_os("VRAXELITH_DIAG_EVENTS").map(|p| {
++            Mutex::new(
++                OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(p)
++                    .expect("open VRAXELITH_DIAG_EVENTS"),
++            )
++        })
++    });
++    if let Some(f) = out {
++        let line = serde_json::json!({
++            "t": monotonic_s(),
++            "kind": kind,
++            "stream": stream.to_string(),
++            "value": value,
++        });
++        let _ = writeln!(f.lock().unwrap(), "{line}");
++    }
++}
++
++pub fn trim_after_compaction() -> bool {
++    *TRIM
++        .get_or_init(|| std::env::var("VRAXELITH_DIAG_TRIM").is_ok_and(|v| v == "after_compaction"))
++}
++
++/// `malloc_trim(0)` on a blocking thread, with start and end events
++/// (`trim_end` value: 1 if glibc released memory). Called with no engine
++/// lock held.
++pub async fn trim(merges: usize) {
++    record("trim_start", "", merges as u64);
++    // SAFETY: malloc_trim only takes a pad size.
++    let r = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
++    record("trim_end", "", matches!(r, Ok(1)) as u64);
++}
++
++pub fn flush_priority() -> bool {
++    match FLUSH_PRIORITY.load(Ordering::Relaxed) {
++        0 => {
++            let on = std::env::var("VRAXELITH_DIAG_FLUSH_PRIORITY").is_ok_and(|v| v == "1");
++            FLUSH_PRIORITY.store(if on { 2 } else { 1 }, Ordering::Relaxed);
++            on
++        }
++        v => v == 2,
++    }
++}
++
++/// Override the environment (tests).
++pub fn set_flush_priority(on: bool) {
++    FLUSH_PRIORITY.store(if on { 2 } else { 1 }, Ordering::Relaxed);
++}
+diff --git a/crates/vraxelith-storage/src/lib.rs b/crates/vraxelith-storage/src/lib.rs
+index 7bbee8d..af6dc17 100644
+--- a/crates/vraxelith-storage/src/lib.rs
++++ b/crates/vraxelith-storage/src/lib.rs
+@@ -15,6 +15,7 @@
+ 
+ mod engine;
+ mod error;
++pub mod events;
+ pub mod manifest;
+ pub mod payload;
+ pub mod segment;
+diff --git a/crates/vraxelith-storage/tests/flush_priority.rs b/crates/vraxelith-storage/tests/flush_priority.rs
+new file mode 100644
+index 0000000..26ab934
+--- /dev/null
++++ b/crates/vraxelith-storage/tests/flush_priority.rs
+@@ -0,0 +1,71 @@
++//! DIAGNOSTIC (R-36 flush-priority experiment): with flush priority on, a
++//! compaction round stops between merges once a flush is due, compaction
++//! still finishes over later calls, and no row is lost or duplicated,
++//! including after reopening (WAL recovery and manifest).
++
++mod common;
++
++use common::{Model, config};
++use vraxelith_model::{Signal, convert_logs, synth};
++use vraxelith_storage::{Engine, OtlpRequest, StreamKey};
++
++const BASE: u64 = 1_700_000_000_000_000_000;
++const MIN: u64 = 60_000_000_000;
++
++async fn ingest(engine: &Engine, model: &mut Model, key: &StreamKey, seed: u64, base: u64) {
++    let r = synth::logs_request(seed, 1, 20, base, 10_000_000_000);
++    model.add(key, &convert_logs(&r, 0).unwrap().batch);
++    engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
++}
++
++#[test]
++fn flush_priority_yields_between_merges_and_compaction_still_finishes() {
++    vraxelith_storage::events::set_flush_priority(true);
++    let d = tempfile::tempdir().unwrap();
++    let cfg = config(d.path());
++    let rt = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(2)
++        .enable_all()
++        .build()
++        .unwrap();
++    let key = StreamKey::new("t", Signal::Logs);
++    let mut model = Model::default();
++    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
++    rt.block_on(async {
++        // Two partitions with min_segments flushed segments each: two merges.
++        for p in 0..2u64 {
++            for s in 0..cfg.compaction.min_segments as u64 {
++                ingest(&engine, &mut model, &key, p * 10 + s, BASE + p * 2 * MIN).await;
++                engine.flush(true).await.unwrap();
++            }
++        }
++        // Make a flush due (size threshold) without flushing it.
++        let mut seed = 1000;
++        while engine.stats().memtable_bytes < cfg.memtable_flush_bytes as u64 {
++            seed += 1;
++            ingest(&engine, &mut model, &key, seed, BASE + 4 * MIN).await;
++        }
++        assert_eq!(
++            engine.compact().await.unwrap(),
++            1,
++            "the round stops after one merge while a flush is due"
++        );
++        model.check(&engine);
++        engine.flush(false).await.unwrap();
++        assert_eq!(
++            engine.compact().await.unwrap(),
++            1,
++            "the rest of the round runs"
++        );
++        assert_eq!(engine.compact().await.unwrap(), 0, "compaction finished");
++        model.check(&engine);
++        // Unflushed rows for recovery from the WAL.
++        ingest(&engine, &mut model, &key, 5000, BASE + 6 * MIN).await;
++    });
++    model.check(&engine);
++    drop(engine);
++    let (engine, _) = rt.block_on(Engine::open(cfg)).unwrap();
++    model.check(&engine);
++    let report = rt.block_on(engine.verify()).unwrap();
++    assert!(report.errors.is_empty(), "{:?}", report.errors);
++}

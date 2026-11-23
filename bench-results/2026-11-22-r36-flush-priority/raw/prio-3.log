@@ -1,0 +1,3 @@
+headroom before start: {"mem_available_gib":28.507305145263672}
+load: offered 50000/s acked 49996/s retries 0 not_sent 0 req p99 71.9 ms trace p99 135.5 ms window p99 54.6 ms server CPU 26.7 s/M acked, generator 4.8 s/M; server RSS 97 -> 685 MB (max 13244); idle end 467 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-22-r36-flush-priority/raw/prio-3.json
