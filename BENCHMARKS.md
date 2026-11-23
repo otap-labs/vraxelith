@@ -385,8 +385,9 @@ workload. Three alternating runs per arm:
 | trim after each merging compaction round | 5.0 / 0.56 / 0.41 GB | 29.0 | 43.4 / 47.5 / 17.2 |
 
 Trims took 195-346 ms (19 per run) with no acknowledgement gap above
-100 ms around them and no flush delayed by one. The peak is the compaction
-working set and is not reduced.
+100 ms (the logging threshold) around them. Flush delay behind a trim is
+untested: no memtable became due during a trim. The peak is the
+compaction working set and is not reduced.
 
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 

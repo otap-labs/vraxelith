@@ -94,12 +94,15 @@ that merged. Generator CPU was 5.8-6.6 s per M acknowledged records.
 | Acknowledgement gaps > 100 ms within 1 s of a trim | 0 | 0 | 0 |
 | Longest acknowledgement gap in the run, ms (off runs: 114-796) | 149 | 118 | 141 |
 
-- **Flush delay.** No memtable became due while a trim ran, so no flush
-  waited behind one. A memtable that becomes due during a trim would wait
-  up to its remaining length, at most 346 ms in these runs. The longest
-  delays from memtable due to flush start, about 10 s in both arms, come
-  from the long compaction rounds (R-36); trimming did not lengthen them.
-- **Acknowledgement gaps.** No gap above 100 ms overlapped a trim (+-1 s).
+- **Flush delay: untested.** No memtable became due while a trim ran, so
+  these runs do not show whether a trim delays a flush. A memtable that
+  becomes due during a trim waits for it, because the maintenance loop
+  awaits the trim; the wait would be up to the trim's remaining length,
+  at most 346 ms in these runs. The longest delays from memtable due to
+  flush start, about 10 s in both arms, come from the long compaction
+  rounds (R-36); trimming did not lengthen them.
+- **Acknowledgement gaps.** Only gaps above 100 ms are logged; shorter
+  gaps are not resolved. No such gap overlapped a trim (+-1 s).
   In the trim arm the longest gap per run was 118-149 ms, and 4 of the 13
   gaps above 100 ms overlapped a compaction round. In the off arm the
   longest were 114-796 ms; the 796 ms gap (off-2, at 124 s) is the longest
@@ -141,9 +144,13 @@ round that merged segments:
   28.2 s per M; the per-run ranges overlap). Ingest p99 was unchanged
   (43.4 vs 44.1 ms). Trace and window p99 were slightly higher (47.5 vs
   43.8 ms and 17.2 vs 16.4 ms), within the run-to-run range of the off arm.
-- **Pauses.** No measurable pause: trims took 195-346 ms on a blocking
-  thread, with no acknowledgement gap above 100 ms around any trim and no
-  flush delayed by one.
+- **Pauses, as measured.** Trims took 195-346 ms on a blocking thread.
+  - No acknowledgement gap above 100 ms (the logging threshold) occurred
+    within 1 s of any trim.
+  - Whether a trim delays a flush is untested: no memtable became due
+    during a trim.
+  - Shorter stalls, and query latency around individual trims, were not
+    measured.
 
 This confirms in the server what the in-process `mallinfo2` and trim runs
 showed: most of the server's growth was free memory retained by glibc,

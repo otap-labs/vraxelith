@@ -132,8 +132,9 @@ In `PLAN.md` order:
    the same growth (`bench-results/2026-11-22-r28/`). It is free memory
    retained in glibc arenas. In the server (diagnostic build),
    `malloc_trim(0)` after each compaction round that merged cut RSS at end
-   of load from 12.6 to 0.56 GB for about 3% CPU, without measurable
-   pauses (`bench-results/2026-11-22-r28-server-trim/`). Not enabled by
+   of load from 12.6 to 0.56 GB for about 3% CPU. No acknowledgement gap
+   above 100 ms occurred around a trim; flush delay behind a trim is
+   untested (`bench-results/2026-11-22-r28-server-trim/`). Not enabled by
    default yet. Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

@@ -462,7 +462,9 @@ Short form. Full description and mitigation for each risk are in
   0.41 GB after idle, and 13.0 to 5.0 GB at peak.
   - Cost: about 3% server CPU per record.
   - Trims took 195-346 ms on a blocking thread, with no acknowledgement
-    gap above 100 ms around them and no flush delayed by one.
+    gap above 100 ms (the logging threshold) around them.
+  - Flush delay behind a trim is untested: no memtable became due during
+    a trim.
   - Peak memory is still the compaction working set.
   - Not enabled by default.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
