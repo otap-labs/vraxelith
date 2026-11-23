@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":28.536895751953125}
+SAFETY STOP at 304.3 s: server RSS 16.3 GiB above the 16 GiB ceiling; terminating the server
+load: offered 50000/s acked 49996/s retries 0 not_sent 0 req p99 33.7 ms trace p99 72.2 ms window p99 23.8 ms server CPU 23.7 s/M acked, generator 5.1 s/M; server RSS 96 -> 16650 MB (max 16650); idle end 0 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-22-r28-server-trim-50k/raw/off-1.json

@@ -463,8 +463,19 @@ Short form. Full description and mitigation for each risk are in
   - Cost: about 3% server CPU per record.
   - Trims took 195-346 ms on a blocking thread, with no acknowledgement
     gap above 100 ms (the logging threshold) around them.
-  - Flush delay behind a trim is untested: no memtable became due during
-    a trim.
+  - Flushes: no memtable became due during a trim, but 27 of 57 trims
+    started while a memtable was already waiting behind the compaction
+    round. Each added its full duration to that wait.
+  - At 50,000 records/s (`bench-results/2026-11-22-r28-server-trim-50k/`):
+    - All three off runs hit the 16 GiB guard at 304 s. With trimming,
+      RSS at 304 s was 3.7-4.3 GB, and all three runs completed, returning
+      to 0.37-0.65 GB after idle.
+    - Over the common 304 s, CPU, retries and per-second latency were
+      unchanged.
+    - Flush penalty: about two thirds of trims added their full
+      0.33-0.40 s (up to 1.06 s after long rounds) to a flush already
+      waiting on compaction.
+    - Merges still peaked at 11-15.6 GB.
   - Peak memory is still the compaction working set.
   - Not enabled by default.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
@@ -610,6 +621,17 @@ Short form. Full description and mitigation for each risk are in
   flushes by up to 100 s after their memtables were due; memtables reached
   the 1 GiB limit and ingest stopped for about a minute, with about 9 cores
   busy on rejected retries. 50,000 records/s was stable.
+- **Measured at a fixed 50,000 records/s from start (2026-11-22,
+  `bench-results/2026-11-22-r28-server-trim-50k/`):** the server with glibc
+  defaults and trimming after compaction kept memory low enough to run the
+  full 480 s. In all three runs, compaction rounds of 42-56 s after about
+  400 s (one logs merge alone took 44 s):
+  - delayed flushes by up to 50-64 s;
+  - filled memtables to the limit, starting backpressure at 445 s;
+  - left the server without acknowledgements for up to 15 s.
+  Per run: 2,358-40,790 retries, ingest p99 0.06-15.5 s. Rounds before
+  304 s were at most 9.5-12.4 s in both arms. Runs without trimming
+  stopped on the memory guard at 304 s, before these rounds.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

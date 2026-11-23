@@ -385,9 +385,31 @@ workload. Three alternating runs per arm:
 | trim after each merging compaction round | 5.0 / 0.56 / 0.41 GB | 29.0 | 43.4 / 47.5 / 17.2 |
 
 Trims took 195-346 ms (19 per run) with no acknowledgement gap above
-100 ms (the logging threshold) around them. Flush delay behind a trim is
-untested: no memtable became due during a trim. The peak is the
-compaction working set and is not reduced.
+100 ms (the logging threshold) around them. No memtable became due during
+a trim, but 27 of 57 trims started while a memtable was already waiting
+behind the compaction round, and each added its full duration to that
+wait. The peak is the compaction working set and is not reduced.
+
+### Server: malloc_trim(0) after compaction at 50,000 records/s (2026-11-22)
+
+Same binaries and method at 50k:
+[`bench-results/2026-11-22-r28-server-trim-50k/`](bench-results/2026-11-22-r28-server-trim-50k/README.md).
+All three runs without trimming stopped on the 16 GiB RSS guard at
+304 s, so the arms are compared over the first 304 s.
+
+| Arm (3 runs) | Server RSS at 304 s | CPU s per M acked | p99 of per-second request max | Retries |
+|---|---|---|---|---|
+| off | 16.0-16.5 GB (guard stop) | 23.0-23.7 | 114-142 ms | 0 |
+| trim after each merging compaction round | 3.7-4.3 GB | 22.9-23.3 | 121-134 ms | 0 |
+
+- **Trim runs after 304 s.** They completed and returned to 0.37-0.65 GB
+  after idle. They then hit R-36: compaction rounds of 42.7-55.6 s from
+  401 s delayed flushes up to 64 s, causing backpressure from 445 s and
+  ingest p99 up to 15.5 s.
+- **Flush penalty, repeatable but bounded.** About two thirds of trims
+  start with a flush already waiting on compaction and add their full
+  duration to it: up to 0.33-0.40 s before 304 s, and up to 1.06 s after
+  the long rounds.
 
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 

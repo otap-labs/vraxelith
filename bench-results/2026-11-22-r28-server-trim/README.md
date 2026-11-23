@@ -58,7 +58,9 @@ python3 -B bench-results/2026-11-22-r28-server-trim/analyze.py
   1-minute load average is below 2; the values are in `raw/runs.log`
   (0.74-1.91 at start).
 - Guards: start only with 22 GiB available; stop at 16 GiB server RSS or
-  below a 6 GiB reserve. No run hit a guard.
+  below a 6 GiB reserve. No run hit a guard. The `server ... exit=0` lines
+  in `raw/runs.log` are not real exit codes: `$?` was logged after
+  `$(date)`. Fixed in `run.sh` afterwards.
 - Host: WSL2, 16 vCPUs, glibc 2.43, shared machine.
 - Acknowledgement gap: a period in which no request was acknowledged at
   all. At 50 requests/s the normal gap is about 20 ms; every gap above
@@ -94,13 +96,17 @@ that merged. Generator CPU was 5.8-6.6 s per M acknowledged records.
 | Acknowledgement gaps > 100 ms within 1 s of a trim | 0 | 0 | 0 |
 | Longest acknowledgement gap in the run, ms (off runs: 114-796) | 149 | 118 | 141 |
 
-- **Flush delay: untested.** No memtable became due while a trim ran, so
-  these runs do not show whether a trim delays a flush. A memtable that
-  becomes due during a trim waits for it, because the maintenance loop
-  awaits the trim; the wait would be up to the trim's remaining length,
-  at most 346 ms in these runs. The longest delays from memtable due to
-  flush start, about 10 s in both arms, come from the long compaction
-  rounds (R-36); trimming did not lengthen them.
+- **Flush delay (corrected; per-trim detail in
+  [`analysis-per-trim.md`](analysis-per-trim.md)).** No memtable became due
+  *during* a trim. However, 27 of the 57 trims (9 per run) started while a
+  memtable was already waiting: it had become due during the compaction
+  round just before. The maintenance loop awaits the trim, so each of
+  these trims (108-346 ms) added its full duration to the wait of 33
+  memtables. Their total waits were 0.6-10.6 s, mostly the compaction
+  round (R-36). Across all flushes the arms' wait distributions are
+  similar (p99 9.7 s with trim vs 9.8 s off, max 10.6 vs 10.7 s). An
+  earlier version of this README called the flush question untested;
+  that was wrong.
 - **Acknowledgement gaps.** Only gaps above 100 ms are logged; shorter
   gaps are not resolved. No such gap overlapped a trim (+-1 s).
   In the trim arm the longest gap per run was 118-149 ms, and 4 of the 13
@@ -147,8 +153,9 @@ round that merged segments:
 - **Pauses, as measured.** Trims took 195-346 ms on a blocking thread.
   - No acknowledgement gap above 100 ms (the logging threshold) occurred
     within 1 s of any trim.
-  - Whether a trim delays a flush is untested: no memtable became due
-    during a trim.
+  - Trims delayed flushes that were already waiting behind the preceding
+    compaction round: 27 of 57 trims each added their full 108-346 ms to
+    such a wait. No memtable became due during a trim.
   - Shorter stalls, and query latency around individual trims, were not
     measured.
 

@@ -60,6 +60,8 @@ done
 rc=$?
 kill -TERM "$SPID" 2> /dev/null
 wait "$SPID"
-echo "$(date -Is) server $NAME exit=$?" | tee -a "$D/raw/runs.log"
+src=$?
+# (Runs recorded before 2026-11-22 20:10 logged $? after $(date), always 0.)
+echo "$(date -Is) server $NAME exit=$src" | tee -a "$D/raw/runs.log"
 echo "$(date -Is) end $NAME exit=$rc load=$(load) mem_available_gib=$(avail_gib)" | tee -a "$D/raw/runs.log"
 rm -rf "$DATA"

@@ -1,0 +1,3 @@
+headroom before start: {"mem_available_gib":28.551868438720703}
+load: offered 50000/s acked 49992/s retries 2358 not_sent 0 req p99 61.5 ms trace p99 137.1 ms window p99 45.3 ms server CPU 26.0 s/M acked, generator 4.8 s/M; server RSS 97 -> 3314 MB (max 11049); idle end 369 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-22-r28-server-trim-50k/raw/trim-3.json
