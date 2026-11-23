@@ -10,6 +10,11 @@
 //! - every input is read once and checked against its manifest CRC32C before
 //!   it is decoded (as `segment::read_parquet_verified`), and a Parquet
 //!   decoder panic is reported as corruption of that input;
+//! - the merge relies on each input being sorted, so it checks that as it
+//!   consumes each file: every row's key must be >= the previous row's,
+//!   within a batch and across batch boundaries (equal keys are valid). An
+//!   input out of order is reported as corruption of that input, before
+//!   the output is published;
 //! - the sort key and its semantics are production's
 //!   (`Signal::sort_columns`, ascending, nulls first), compared through
 //!   `arrow::row::RowConverter`;
@@ -35,7 +40,7 @@ use std::time::Instant;
 use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::SortOptions;
 use arrow::datatypes::TimestampNanosecondType;
-use arrow::row::{RowConverter, Rows, SortField};
+use arrow::row::{OwnedRow, RowConverter, Rows, SortField};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use serde::Serialize;
@@ -55,6 +60,8 @@ pub struct StreamStats {
     pub crc_read_s: f64,
     pub decode_s: f64,
     pub key_convert_s: f64,
+    /// Checking each input's sort order as it is consumed.
+    pub order_check_s: f64,
     pub select_s: f64,
     pub interleave_s: f64,
     pub parquet_write_s: f64,
@@ -86,6 +93,41 @@ struct Cursor {
     keys: Option<Rows>,
     pos: usize,
     len: usize,
+    /// Key of the last row of the previous batch, and rows consumed before
+    /// the current batch (for the input order check).
+    last_key: Option<OwnedRow>,
+    rows_before: u64,
+}
+
+/// Check that a newly decoded batch of an input continues its sort order:
+/// keys non-decreasing within the batch and from the previous batch's last
+/// row. Updates the cursor's last key and row offset.
+fn check_input_order(c: &mut Cursor, keys: &Rows) -> Result<()> {
+    let n = keys.num_rows();
+    if n == 0 {
+        return Ok(());
+    }
+    if let Some(last) = &c.last_key
+        && last.row() > keys.row(0)
+    {
+        return Err(Error::Corruption(format!(
+            "{}: rows out of sort order at a batch boundary (row {})",
+            c.path.display(),
+            c.rows_before
+        )));
+    }
+    for i in 1..n {
+        if keys.row(i - 1) > keys.row(i) {
+            return Err(Error::Corruption(format!(
+                "{}: rows out of sort order (row {})",
+                c.path.display(),
+                c.rows_before + i as u64
+            )));
+        }
+    }
+    c.last_key = Some(keys.row(n - 1).owned());
+    c.rows_before += n as u64;
+    Ok(())
 }
 
 fn timed<T>(acc: &mut f64, f: impl FnOnce() -> T) -> T {
@@ -220,12 +262,14 @@ pub fn merge_streaming(
             keys: None,
             pos: 0,
             len: 0,
+            last_key: None,
+            rows_before: 0,
         };
         if let Some(b) = first {
             st.input_batches += 1;
-            c.keys = Some(timed(&mut st.key_convert_s, || {
-                sort_keys(&conv, signal, &b)
-            })?);
+            let keys = timed(&mut st.key_convert_s, || sort_keys(&conv, signal, &b))?;
+            timed(&mut st.order_check_s, || check_input_order(&mut c, &keys))?;
+            c.keys = Some(keys);
             c.len = b.num_rows();
             c.slot = held.len();
             held.push(b);
@@ -342,10 +386,16 @@ pub fn merge_streaming(
                     Some(nb) => {
                         st.input_batches += 1;
                         let t = Instant::now();
-                        c.keys = Some(sort_keys(&conv, signal, &nb)?);
+                        let keys = sort_keys(&conv, signal, &nb)?;
                         let dt = t.elapsed().as_secs_f64();
                         st.key_convert_s += dt;
                         other += dt;
+                        let t = Instant::now();
+                        check_input_order(c, &keys)?;
+                        let dt = t.elapsed().as_secs_f64();
+                        st.order_check_s += dt;
+                        other += dt;
+                        c.keys = Some(keys);
                         c.len = nb.num_rows();
                         c.pos = 0;
                         c.slot = held.len();
@@ -644,5 +694,90 @@ mod tests {
         );
         assert!(matches!(r, Err(Error::Corruption(_))));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Inputs with a valid CRC but rows out of sort order, at a batch
+    /// boundary and within a batch: the merge fails as corruption, nothing
+    /// is published at the output path, and the inputs are unchanged.
+    #[test]
+    fn input_out_of_sort_order_is_corruption() {
+        for (case, boundary) in [("boundary", true), ("within", false)] {
+            let d = scratch(&format!("order-{case}"));
+            let opts = SegmentOptions::default();
+            let sorted = segment::sort_batch(
+                Signal::Logs,
+                &convert_logs(&synth::logs_request(3, 1, 8, BASE, 1_000_000_000), 0)
+                    .unwrap()
+                    .batch,
+            )
+            .unwrap();
+            let bad = if boundary {
+                // Each 4-row batch is sorted; the second starts below the
+                // first's last row.
+                arrow::compute::concat_batches(
+                    &sorted.schema(),
+                    &[sorted.slice(4, 4), sorted.slice(0, 4)],
+                )
+                .unwrap()
+            } else {
+                let idx = arrow::array::UInt32Array::from(vec![0, 2, 1, 3, 4, 5, 6, 7]);
+                arrow::compute::take_record_batch(&sorted, &idx).unwrap()
+            };
+            let good = segment::sort_batch(
+                Signal::Logs,
+                &convert_logs(&synth::logs_request(4, 1, 8, BASE, 1_000_000_000), 0)
+                    .unwrap()
+                    .batch,
+            )
+            .unwrap();
+            let mut inputs = Vec::new();
+            for (i, b) in [good, bad].iter().enumerate() {
+                let p = d.join(format!("in/{i}.parquet"));
+                let w = segment::write_parquet(Signal::Logs, b, &p, &opts).unwrap();
+                inputs.push((p, w.crc32c));
+            }
+            let mut st = StreamStats::default();
+            let r = merge_streaming(
+                &d,
+                "a",
+                1,
+                Signal::Logs,
+                0,
+                &inputs,
+                &opts,
+                1,
+                0,
+                0,
+                4,
+                &mut st,
+            );
+            match r {
+                Err(Error::Corruption(m)) => {
+                    assert!(m.contains("out of sort order"), "{case}: {m}");
+                    assert_eq!(m.contains("batch boundary"), boundary, "{case}: {m}");
+                    assert!(m.contains("1.parquet"), "names the bad input: {m}");
+                }
+                other => panic!(
+                    "{case}: expected corruption, got {:?}",
+                    other.map(|m| m.rows)
+                ),
+            }
+            assert!(
+                !d.join("a/0000000000000001.parquet").exists(),
+                "nothing published"
+            );
+            assert!(
+                !d.join("a/0000000000000001.tfilter").exists(),
+                "no filter published"
+            );
+            for (p, crc) in &inputs {
+                assert_eq!(
+                    crc32c::crc32c(&std::fs::read(p).unwrap()),
+                    *crc,
+                    "input unchanged"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
