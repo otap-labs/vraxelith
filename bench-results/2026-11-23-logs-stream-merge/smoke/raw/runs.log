@@ -1,0 +1,6 @@
+2026-11-23T08:30:45-08:00 start base-1 arm=base load=0.66 1.79 3.97 mem_available_gib=28.3
+2026-11-23T08:36:20-08:00 server base-1 exit=137
+2026-11-23T08:36:20-08:00 end base-1 exit=0 load=3.15 2.95 3.81 mem_available_gib=28.5
+2026-11-23T08:37:20-08:00 start new-1 arm=new load=1.16 2.41 3.57 mem_available_gib=28.5
+2026-11-23T08:47:23-08:00 server new-1 exit=0
+2026-11-23T08:47:23-08:00 end new-1 exit=0 load=1.78 2.29 2.96 mem_available_gib=28.3

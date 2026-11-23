@@ -460,6 +460,32 @@ both arms. Three alternating pairs, 480 s load plus a 120 s drain:
 Neither arm had retries or acknowledgement gaps of 1 s or more, and every
 query returned the expected fixture records.
 
+### Logs compaction streams by default (2026-11-23)
+
+`7e0ef45` streams logs compaction merges; spans and metrics keep the
+in-memory merge:
+[`bench-results/2026-11-23-logs-stream-merge/`](bench-results/2026-11-23-logs-stream-merge/README.md).
+
+- **Wide, low-duplication fixture** (4 x 600K rows, every row distinct,
+  random trace ids, 8 extra attributes; 462 MiB of Parquet), three runs per
+  arm:
+
+  | Merge | Time | Peak heap | Peak RSS |
+  |---|---|---|---|
+  | streaming | 18.9-19.3 s | 1,178 MB | 1.17 GB |
+  | in-memory (previous) | 25.6-27.6 s | 4,599 MB | 4.2 GB |
+
+  - Both produced byte-identical output, with all rows, the sort order and
+    trace-filter membership (2.4M distinct ids) correct.
+- **50k smoke with production defaults** (one pair, compared over the
+  common 333 s):
+  - The old server reached the 16 GiB guard at 333 s; the new one was at
+    11.7 GB.
+  - Longest acknowledgement gap: 898 ms vs 126 ms.
+  - No retries and no query mismatches in either run.
+  - The new server completed 480 s, but its RSS still grew, to 15.1 GB
+    (R-28).
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

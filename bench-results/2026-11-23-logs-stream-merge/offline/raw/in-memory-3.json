@@ -1,0 +1,140 @@
+{
+  "args": {
+    "capture": "/home/labhas/personal/vraxelith/.tmp/merge-wide",
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-23-logs-stream-merge/offline/raw/in-memory-3.json",
+    "scratch": "/home/labhas/personal/vraxelith/.tmp/promote/scratch-in-memory-3",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/promote/scratch-in-memory-1/merged/0000000000000001.parquet",
+    "arm": "in-memory"
+  },
+  "git_commit": "7e0ef45",
+  "allocator": "glibc defaults",
+  "stream": "bench/logs",
+  "signal": "logs",
+  "output_level": 1,
+  "inputs": [
+    {
+      "file": "0000000000000001.parquet",
+      "id": 1,
+      "level": 0,
+      "rows": 600000,
+      "file_bytes": 121150574,
+      "crc32c": 402419261
+    },
+    {
+      "file": "0000000000000002.parquet",
+      "id": 2,
+      "level": 0,
+      "rows": 600000,
+      "file_bytes": 121158789,
+      "crc32c": 59870538
+    },
+    {
+      "file": "0000000000000003.parquet",
+      "id": 3,
+      "level": 0,
+      "rows": 600000,
+      "file_bytes": 121147234,
+      "crc32c": 2546536303
+    },
+    {
+      "file": "0000000000000004.parquet",
+      "id": 4,
+      "level": 0,
+      "rows": 600000,
+      "file_bytes": 121150745,
+      "crc32c": 3222091220
+    }
+  ],
+  "input_rows": 2400000,
+  "input_file_bytes": 484607342,
+  "output_rows": 2400000,
+  "output_file_bytes": 483607022,
+  "decoded_batches": 40,
+  "merge_function": "vraxelith_storage::merge_segment_files_in_memory",
+  "arm": "in-memory",
+  "stream_stats": null,
+  "phases": [
+    {
+      "name": "decode",
+      "seconds": 5.150703401,
+      "arrow_bytes_out": 2645710880,
+      "live_heap_mb_start": 0.002796,
+      "live_heap_mb_end": 2645.95226,
+      "live_heap_mb_peak": 2784.801515,
+      "rss_mb_end": 1962.63671875
+    },
+    {
+      "name": "concat",
+      "seconds": 2.80590036,
+      "arrow_bytes_out": 1952597019,
+      "live_heap_mb_start": 2645.952516,
+      "live_heap_mb_end": 1952.612859,
+      "live_heap_mb_peak": 4598.560653,
+      "rss_mb_end": 2670.0546875
+    },
+    {
+      "name": "sort",
+      "seconds": 3.810636103,
+      "arrow_bytes_out": 2475558254,
+      "live_heap_mb_start": 1952.612859,
+      "live_heap_mb_end": 4428.175017,
+      "live_heap_mb_peak": 4437.775169,
+      "rss_mb_end": 4214.66796875
+    },
+    {
+      "name": "write",
+      "seconds": 13.28628621,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 4428.175017,
+      "live_heap_mb_end": 4428.175137,
+      "live_heap_mb_peak": 4466.207346,
+      "rss_mb_end": 4219.09375
+    },
+    {
+      "name": "filter",
+      "seconds": 0.276768851,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 4428.175137,
+      "live_heap_mb_end": 4428.175537,
+      "live_heap_mb_peak": 4521.181081,
+      "rss_mb_end": 4222.94921875
+    }
+  ],
+  "checks": {
+    "output_path": "/home/labhas/personal/vraxelith/.tmp/promote/scratch-in-memory-3/merged/0000000000000001.parquet",
+    "output_crc32c": 782894891,
+    "length_and_crc_match": true,
+    "decoded_rows": 2400000,
+    "rows_equal_input": true,
+    "sorted_by": [
+      "service_name",
+      "timestamp"
+    ],
+    "sort_order_holds": true,
+    "trace_ids_checked": 2400000,
+    "distinct_trace_ids": 2400000,
+    "trace_filter_has_all_ids": true,
+    "trace_filter_bytes": 2703392,
+    "full_rows_equal_inputs": true,
+    "duplicate_rows": 0,
+    "tie_groups": 0,
+    "rows_in_tie_groups": 0,
+    "tie_groups_with_differing_rows": 0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/promote/scratch-in-memory-1/merged/0000000000000001.parquet",
+    "reference_crc32c": 782894891,
+    "identical_to_reference": true,
+    "reference_rows": null,
+    "sort_keys_equal_to_reference_row_by_row": null,
+    "rows_at_different_positions_than_reference": null
+  },
+  "total_seconds": 25.633413899,
+  "peak_live_heap_mb": 4598.560653,
+  "peak_rss_mb": 4222.94921875,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 28.396831512451172
+  },
+  "safety_stop": null
+}

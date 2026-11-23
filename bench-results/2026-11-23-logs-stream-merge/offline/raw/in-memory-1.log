@@ -1,0 +1,9 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":28.421672821044922}
+decode: 6.27 s, arrow out 2646 MB, live heap 0 -> 2646 MB (peak 2785 MB), RSS 1961 MB
+concat: 2.76 s, arrow out 1953 MB, live heap 2646 -> 1953 MB (peak 4599 MB), RSS 2662 MB
+sort: 3.84 s, arrow out 2476 MB, live heap 1953 -> 4428 MB (peak 4438 MB), RSS 4135 MB
+write: 14.16 s, arrow out 0 MB, live heap 4428 -> 4428 MB (peak 4466 MB), RSS 4138 MB
+filter: 0.23 s, arrow out 0 MB, live heap 4428 -> 4428 MB (peak 4521 MB), RSS 4143 MB
+merge 27.58 s, peak live heap 4599 MB
+checks: length+crc true rows 2400000 (equal true) sorted true full rows equal inputs true ties 0 groups (0 rows, 0 differing) filter has all Some(true) (2400000 ids, 2400000 distinct) identical to reference None keys equal None moved None
+total 27.58 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-23-logs-stream-merge/offline/raw/in-memory-1.json

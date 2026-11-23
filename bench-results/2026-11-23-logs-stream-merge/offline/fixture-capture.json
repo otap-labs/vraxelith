@@ -1,0 +1,51 @@
+{
+  "bytes_in": 484607342,
+  "generator": {
+    "extra_attributes": 8,
+    "inputs": 4,
+    "rows_per_input": 600000,
+    "rows_per_request": 10000,
+    "seed": 1
+  },
+  "inputs": [
+    {
+      "arrow_bytes": 618894442,
+      "crc32c": 402419261,
+      "file": "0000000000000001.parquet",
+      "file_bytes": 121150574,
+      "id": 1,
+      "level": 0,
+      "rows": 600000
+    },
+    {
+      "arrow_bytes": 618893715,
+      "crc32c": 59870538,
+      "file": "0000000000000002.parquet",
+      "file_bytes": 121158789,
+      "id": 2,
+      "level": 0,
+      "rows": 600000
+    },
+    {
+      "arrow_bytes": 618893967,
+      "crc32c": 2546536303,
+      "file": "0000000000000003.parquet",
+      "file_bytes": 121147234,
+      "id": 3,
+      "level": 0,
+      "rows": 600000
+    },
+    {
+      "arrow_bytes": 618893530,
+      "crc32c": 3222091220,
+      "file": "0000000000000004.parquet",
+      "file_bytes": 121150745,
+      "id": 4,
+      "level": 0,
+      "rows": 600000
+    }
+  ],
+  "output_level": 1,
+  "signal": "logs",
+  "stream": "bench/logs"
+}

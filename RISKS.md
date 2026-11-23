@@ -678,6 +678,17 @@ Short form. Full description and mitigation for each risk are in
     within and across batches. An out-of-order input with a valid CRC
     fails the merge before manifest publication, and the inputs stay live.
   - Diagnostic only; not enabled by default.
+- **Logs compaction now streams (2026-11-23, `7e0ef45`,
+  `bench-results/2026-11-23-logs-stream-merge/`).** Spans and metrics keep
+  the in-memory merge.
+  - **Wide fixture** (2.4M distinct rows with random trace ids, 462 MiB of
+    Parquet): 1.18 GB peak heap vs 4.6 GB, 19 s vs 27 s, byte-identical
+    output.
+  - **Streaming memory** still follows the compressed input size (held
+    whole for the CRC check) and batch rows times row width.
+  - **50k smoke with production defaults:** the old server hit the 16 GiB
+    RSS guard at 333 s. The new one completed 480 s, but its RSS still grew
+    to 15.1 GB (allocator retention).
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

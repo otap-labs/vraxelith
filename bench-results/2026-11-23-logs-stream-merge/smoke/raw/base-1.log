@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":28.267494201660156}
+SAFETY STOP at 332.7 s: server RSS 16.1 GiB above the 16 GiB ceiling; terminating the server
+load: offered 50000/s acked 49995/s retries 0 not_sent 0 req p99 57.8 ms trace p99 78.4 ms window p99 22.6 ms server CPU 23.8 s/M acked, generator 5.2 s/M; server RSS 93 -> 16438 MB (max 16438); idle end 0 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-23-logs-stream-merge/smoke/raw/base-1.json

@@ -148,8 +148,11 @@ In `PLAN.md` order:
    server at 50k, with only logs merges switched, the longest wait behind
    an in-progress logs merge fell from 33-35 s to 11-12 s. Peak RSS fell
    from 12 to 5 GB
-   (`bench-results/2026-11-22-stream-merge-server/`). Diagnostic only, not
-   enabled by default.
+   (`bench-results/2026-11-22-stream-merge-server/`). Logs compaction now
+   streams by default (`7e0ef45`). On a wide fixture it used 1.18 vs 4.6 GB
+   of heap. In a 50k smoke with production defaults, the old server hit the
+   RSS guard at 333 s and the new one completed, but RSS still grows
+   (`bench-results/2026-11-23-logs-stream-merge/`).
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.
