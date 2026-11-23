@@ -130,9 +130,11 @@ In `PLAN.md` order:
    blocks flushes (R-36); with glibc defaults RSS grows far beyond live
    heap (R-28). At a fixed 25,000 records/s the production server shows
    the same growth (`bench-results/2026-11-22-r28/`). It is free memory
-   retained in glibc arenas. A diagnostic `malloc_trim(0)` every 10 s
-   removed the growth in-process at about 4% CPU. Next: trim after
-   maintenance rounds in the server, measured. Remaining step 12
+   retained in glibc arenas. In the server (diagnostic build),
+   `malloc_trim(0)` after each compaction round that merged cut RSS at end
+   of load from 12.6 to 0.56 GB for about 3% CPU, without measurable
+   pauses (`bench-results/2026-11-22-r28-server-trim/`). Not enabled by
+   default yet. Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.
 2. **4, PLAN step 12:** reduce the post-3B ingest regression (R-33).

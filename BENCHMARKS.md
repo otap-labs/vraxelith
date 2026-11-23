@@ -373,6 +373,21 @@ in-process run had 0.29 GB in use and 14.6 GB free inside arenas.
 `malloc_trim` returns it; it was a harness diagnostic, not tested in the
 server.
 
+### Server: malloc_trim(0) after compaction (2026-11-22)
+
+Diagnostic server build (`ad4647b` plus `diag-trim.patch`), same 25k
+workload. Three alternating runs per arm:
+[`bench-results/2026-11-22-r28-server-trim/`](bench-results/2026-11-22-r28-server-trim/README.md).
+
+| Arm (median of 3) | Server RSS peak / end of load / end of idle | CPU s per M acked | Ingest / trace / window p99 ms |
+|---|---|---|---|
+| off | 13.0 / 12.6 / 4.3 GB | 28.2 | 44.1 / 43.8 / 16.4 |
+| trim after each merging compaction round | 5.0 / 0.56 / 0.41 GB | 29.0 | 43.4 / 47.5 / 17.2 |
+
+Trims took 195-346 ms (19 per run) with no acknowledgement gap above
+100 ms around them and no flush delayed by one. The peak is the compaction
+working set and is not reduced.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

@@ -455,12 +455,23 @@ Short form. Full description and mitigation for each risk are in
     It cost about 4% CPU, with calls of 130 ms median and 0.4 s max.
   - `MALLOC_ARENA_MAX=2` still grows about 6 MB/s at about twice the CPU.
   - Trim in the server and server live bytes are not yet measured.
+- **Server trim after compaction (2026-11-22,
+  `bench-results/2026-11-22-r28-server-trim/`):** three alternating runs per
+  arm, diagnostic build. `malloc_trim(0)` after each compaction round that
+  merged cut median server RSS from 12.6 to 0.56 GB at end of load, 4.3 to
+  0.41 GB after idle, and 13.0 to 5.0 GB at peak.
+  - Cost: about 3% server CPU per record.
+  - Trims took 195-346 ms on a blocking thread, with no acknowledgement
+    gap above 100 ms around them and no flush delayed by one.
+  - Peak memory is still the compaction working set.
+  - Not enabled by default.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
   settings (or allocator) by measured RSS. Smallest supported first
   change: release free allocator memory after maintenance rounds
-  (`malloc_trim(0)` on glibc), measured in the server. This does not bound
+  (`malloc_trim(0)` on glibc after a compaction round that merged; measured
+  in the server, see above). This does not bound
   peak memory. Release gate on bounded RSS under
   concurrent ingestion, queries, compaction and backup.
 - **Related fix (does not resolve R-28):** converted batches kept the
