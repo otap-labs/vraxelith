@@ -652,6 +652,16 @@ Short form. Full description and mitigation for each risk are in
     segments 23-32 vs 26).
   - **Next.** Bound or split that merge (decoded size or rows), or hold
     the manifest lock only for publication.
+- **Offline streaming merge (2026-11-22,
+  `bench-results/2026-11-22-stream-merge/`):** a benchmark-only k-way
+  merge of the already-sorted inputs, tested on the captured 9.1M-row logs
+  merge:
+  - 14.6 s vs 33.7 s, and 410 MB vs 8.8 GB peak live heap (0.39 vs
+    9.3 GB RSS);
+  - byte-identical Parquet, the same full rows, sort order and
+    trace-filter membership.
+  Concat and sort disappear; Parquet encoding (7.5 s) remains. Not yet
+  tried in the server.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

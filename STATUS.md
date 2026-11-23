@@ -141,7 +141,11 @@ In `PLAN.md` order:
    default yet. R-36 at 50k (`bench-results/2026-11-22-r36-flush-priority/`):
    letting a due flush go between merges and before the trim removed the
    backpressure stalls (0 retries). The longest flush wait is still
-   36-44 s, set by single logs merges of 35-42 s. Next: bound that merge.
+   36-44 s, set by single logs merges of 35-42 s. An offline,
+   benchmark-only streaming merge on the captured logs merge took 14.6 s
+   instead of 33.7 s and 0.41 GB instead of 8.8 GB of live heap, with
+   byte-identical output (`bench-results/2026-11-22-stream-merge/`). Next:
+   a 50k server A/B with flush priority on.
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

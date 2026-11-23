@@ -426,6 +426,25 @@ due, and a due flush runs before the trim.
 
 The remaining long waits are a single in-progress logs merge of 35-42 s.
 
+### Offline streaming merge vs the production merge (2026-11-22)
+
+The captured 9.1M-row logs merge (four inputs, 14.7 MB of Parquet), three
+alternating fresh-process runs per arm:
+[`bench-results/2026-11-22-stream-merge/`](bench-results/2026-11-22-stream-merge/README.md).
+
+| Arm | Merge s | Peak live heap | Peak RSS | Output |
+|---|---|---|---|---|
+| production (`merge_segment_files`) | 33.6-33.8 | 8,772 MB | 9.3 GB | 8,541,887 bytes |
+| streaming k-way merge (benchmark only) | 14.5-14.6 | 410 MB | 0.39 GB | byte-identical |
+
+- **Checks.** Both arms passed: rows, values and duplicate multiplicity
+  equal to the inputs; sort order; output CRC; trace-filter membership.
+- **Byte identity.** The capture's equal-key rows are exact duplicates
+  (synthetic data), so tie order cannot show in the bytes.
+- **Ties that differ.** A unit fixture with differing tie payloads checks
+  that the streaming merge is stable and that both merges keep the same
+  rows. Production's tie order is unspecified.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

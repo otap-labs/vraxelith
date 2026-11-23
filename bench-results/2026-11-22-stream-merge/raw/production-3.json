@@ -1,0 +1,141 @@
+{
+  "args": {
+    "capture": "/home/labhas/personal/vraxelith/.tmp/compaction/capture",
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-22-stream-merge/raw/production-3.json",
+    "scratch": "/home/labhas/personal/vraxelith/.tmp/stream-merge/scratch-production-3",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/stream-merge/reference.parquet",
+    "arm": "production",
+    "batch_rows": 65536
+  },
+  "git_commit": "6a619a9",
+  "allocator": "glibc defaults",
+  "stream": "bench/logs",
+  "signal": "logs",
+  "output_level": 3,
+  "inputs": [
+    {
+      "file": "0000000000000071.parquet",
+      "id": 71,
+      "level": 2,
+      "rows": 2425200,
+      "file_bytes": 3099787,
+      "crc32c": 1738031219
+    },
+    {
+      "file": "0000000000000154.parquet",
+      "id": 154,
+      "level": 2,
+      "rows": 2442840,
+      "file_bytes": 5081537,
+      "crc32c": 2036740058
+    },
+    {
+      "file": "0000000000000242.parquet",
+      "id": 242,
+      "level": 2,
+      "rows": 2447894,
+      "file_bytes": 3139474,
+      "crc32c": 1479340289
+    },
+    {
+      "file": "0000000000000328.parquet",
+      "id": 328,
+      "level": 2,
+      "rows": 1804612,
+      "file_bytes": 3343399,
+      "crc32c": 2603477690
+    }
+  ],
+  "input_rows": 9120546,
+  "input_file_bytes": 14664197,
+  "output_rows": 9120546,
+  "output_file_bytes": 8541887,
+  "decoded_batches": 142,
+  "merge_function": "vraxelith_storage::merge_segment_files",
+  "arm": "production",
+  "stream_stats": null,
+  "phases": [
+    {
+      "name": "decode",
+      "seconds": 7.870040498,
+      "arrow_bytes_out": 4696156244,
+      "live_heap_mb_start": 0.002827,
+      "live_heap_mb_end": 4696.958231,
+      "live_heap_mb_peak": 4712.356144,
+      "rss_mb_end": 3945.69140625
+    },
+    {
+      "name": "concat",
+      "seconds": 6.617019651,
+      "arrow_bytes_out": 4075034431,
+      "live_heap_mb_start": 4696.958487,
+      "live_heap_mb_end": 4075.050414,
+      "live_heap_mb_peak": 8772.006596,
+      "rss_mb_end": 6708.64453125
+    },
+    {
+      "name": "sort",
+      "seconds": 9.538779125,
+      "arrow_bytes_out": 4144946754,
+      "live_heap_mb_start": 4075.050414,
+      "live_heap_mb_end": 8220.001184,
+      "live_heap_mb_peak": 8256.48352,
+      "rss_mb_end": 9336.28515625
+    },
+    {
+      "name": "write",
+      "seconds": 8.972912567,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 8220.001184,
+      "live_heap_mb_end": 8220.001304,
+      "live_heap_mb_peak": 8268.087944,
+      "rss_mb_end": 9337.3359375
+    },
+    {
+      "name": "filter",
+      "seconds": 0.201054796,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 8220.001304,
+      "live_heap_mb_end": 8220.001704,
+      "live_heap_mb_peak": 8288.507752,
+      "rss_mb_end": 9342.91015625
+    }
+  ],
+  "checks": {
+    "output_path": "/home/labhas/personal/vraxelith/.tmp/stream-merge/scratch-production-3/merged/0000000000000001.parquet",
+    "output_crc32c": 3098865704,
+    "length_and_crc_match": true,
+    "decoded_rows": 9120546,
+    "rows_equal_input": true,
+    "sorted_by": [
+      "service_name",
+      "timestamp"
+    ],
+    "sort_order_holds": true,
+    "trace_ids_checked": 6858477,
+    "distinct_trace_ids": 53272,
+    "trace_filter_has_all_ids": true,
+    "trace_filter_bytes": 65568,
+    "full_rows_equal_inputs": true,
+    "duplicate_rows": 9049588,
+    "tie_groups": 70558,
+    "rows_in_tie_groups": 9120146,
+    "tie_groups_with_differing_rows": 0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/stream-merge/reference.parquet",
+    "reference_crc32c": 3098865704,
+    "identical_to_reference": true,
+    "reference_rows": null,
+    "sort_keys_equal_to_reference_row_by_row": null,
+    "rows_at_different_positions_than_reference": null
+  },
+  "total_seconds": 33.748527565,
+  "peak_live_heap_mb": 8772.006596,
+  "peak_rss_mb": 9342.91015625,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 28.454029083251953
+  },
+  "safety_stop": null
+}
