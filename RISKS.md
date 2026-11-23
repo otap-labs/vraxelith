@@ -660,8 +660,24 @@ Short form. Full description and mitigation for each risk are in
     9.3 GB RSS);
   - byte-identical Parquet, the same full rows, sort order and
     trace-filter membership.
-  Concat and sort disappear; Parquet encoding (7.5 s) remains. Not yet
-  tried in the server.
+  Concat and sort disappear; Parquet encoding (7.5 s) remains.
+- **Streaming logs merge in the server (2026-11-22,
+  `bench-results/2026-11-22-stream-merge-server/`).** A 50k A/B with only
+  logs compaction switched, flush priority and trim identical in both
+  arms, three pairs:
+  - **Primary question.** The longest time a due flush waited for an
+    in-progress logs merge fell from 33.0-34.7 s to 11.3-11.6 s. Waiting
+    behind other flushes fell from 4.7-5.5 s to 1.7 s.
+  - **Other measures.**
+    - Longest flush wait: 36-40 s down to 12-13 s.
+    - Peak memtable: 900-952 MB down to 412-434 MB.
+    - Peak RSS: 11.7-12.6 GB down to 4.7-5.2 GB.
+    - No retries and no acknowledgement gaps of 1 s or more in either arm.
+    - Fewer live segments after the drain: 18 vs 30-32.
+  - **Input order check.** The streaming merge checks input sort order
+    within and across batches. An out-of-order input with a valid CRC
+    fails the merge before manifest publication, and the inputs stay live.
+  - Diagnostic only; not enabled by default.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

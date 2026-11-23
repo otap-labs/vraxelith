@@ -1,0 +1,18 @@
+2026-11-22T23:18:14-08:00 start prod-1 arm=prod load=1.99 5.05 3.89 mem_available_gib=28.5
+2026-11-22T23:28:16-08:00 server prod-1 exit=0
+2026-11-22T23:28:16-08:00 end prod-1 exit=0 load=0.60 2.54 3.25 mem_available_gib=28.3
+2026-11-22T23:29:16-08:00 start stream-1 arm=stream load=1.12 2.33 3.14 mem_available_gib=28.5
+2026-11-22T23:39:19-08:00 server stream-1 exit=0
+2026-11-22T23:39:19-08:00 end stream-1 exit=0 load=1.27 2.24 2.83 mem_available_gib=28.5
+2026-11-22T23:40:19-08:00 start prod-2 arm=prod load=0.81 1.93 2.69 mem_available_gib=28.5
+2026-11-22T23:50:22-08:00 server prod-2 exit=0
+2026-11-22T23:50:22-08:00 end prod-2 exit=0 load=0.63 1.93 2.52 mem_available_gib=28.5
+2026-11-22T23:51:22-08:00 start stream-2 arm=stream load=0.86 1.79 2.43 mem_available_gib=28.5
+2026-11-23T00:01:24-08:00 server stream-2 exit=0
+2026-11-23T00:01:24-08:00 end stream-2 exit=0 load=0.97 2.40 2.66 mem_available_gib=28.4
+2026-11-23T00:02:24-08:00 start prod-3 arm=prod load=0.89 2.11 2.55 mem_available_gib=28.5
+2026-11-23T00:12:26-08:00 server prod-3 exit=0
+2026-11-23T00:12:26-08:00 end prod-3 exit=0 load=1.40 1.88 2.31 mem_available_gib=28.5
+2026-11-23T00:13:26-08:00 start stream-3 arm=stream load=0.74 1.60 2.18 mem_available_gib=28.5
+2026-11-23T00:23:29-08:00 server stream-3 exit=0
+2026-11-23T00:23:29-08:00 end stream-3 exit=0 load=0.31 1.33 1.84 mem_available_gib=28.4

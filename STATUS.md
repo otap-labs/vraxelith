@@ -144,8 +144,12 @@ In `PLAN.md` order:
    36-44 s, set by single logs merges of 35-42 s. An offline,
    benchmark-only streaming merge on the captured logs merge took 14.6 s
    instead of 33.7 s and 0.41 GB instead of 8.8 GB of live heap, with
-   byte-identical output (`bench-results/2026-11-22-stream-merge/`). Next:
-   a 50k server A/B with flush priority on.
+   byte-identical output (`bench-results/2026-11-22-stream-merge/`). In the
+   server at 50k, with only logs merges switched, the longest wait behind
+   an in-progress logs merge fell from 33-35 s to 11-12 s. Peak RSS fell
+   from 12 to 5 GB
+   (`bench-results/2026-11-22-stream-merge-server/`). Diagnostic only, not
+   enabled by default.
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

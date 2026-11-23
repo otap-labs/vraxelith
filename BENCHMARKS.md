@@ -445,6 +445,21 @@ alternating fresh-process runs per arm:
   that the streaming merge is stable and that both merges keep the same
   rows. Production's tie order is unspecified.
 
+### Streaming logs merge in the server at 50,000 records/s (2026-11-22)
+
+Only logs compaction was switched to the streaming merge. Flush priority,
+trim after compaction, picker, durability and workload were identical in
+both arms. Three alternating pairs, 480 s load plus a 120 s drain:
+[`bench-results/2026-11-22-stream-merge-server/`](bench-results/2026-11-22-stream-merge-server/README.md).
+
+| Arm | Longest wait behind an in-progress logs merge | Longest behind other flushes | Longest flush wait | Longest logs merge | Peak memtable | Peak RSS | Trace p99 | Segments after drain |
+|---|---|---|---|---|---|---|---|---|
+| production merge | 33.0-34.7 s | 4.7-5.5 s | 36-40 s | 35-39 s | 900-952 MB | 11.7-12.6 GB | 111-128 ms | 30-32 |
+| streaming logs merge | 11.3-11.6 s | 1.7 s | 12-13 s | 14-15 s | 412-434 MB | 4.7-5.2 GB | 55-61 ms | 18 |
+
+Neither arm had retries or acknowledgement gaps of 1 s or more, and every
+query returned the expected fixture records.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
