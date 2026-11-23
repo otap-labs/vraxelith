@@ -409,13 +409,25 @@ The active WAL file is never deleted.
 
 Segments are grouped by `(stream, partition_start, level)`. When a group has
 `min_segments` members (default 4), up to `max_input_bytes` of the oldest are merged
-into one segment at `level + 1`:
+into one segment at `level + 1`. Every input is first read whole and checked against
+its manifest CRC32C. How the rows are merged depends on the signal:
 
-1. read,
-2. concatenate,
-3. sort,
-4. write,
-5. publish a manifest that adds the output and removes the inputs in one rename.
+* **Logs: streaming k-way merge** (`stream_merge.rs`). Inputs are already sorted by
+  the sort key. Each input is decoded in 64K-row batches and merged on the sort key;
+  the output is written in 64K-row batches, one Parquet row group each.
+  * **Order check.** Each input's order is checked as it is consumed, within and
+    across batches; equal keys are valid. An out-of-order input fails the merge as
+    corruption before publication.
+  * **Tie order.** Rows with equal keys keep input order (the picker's segment
+    order), then row order.
+  * **Memory** scales with the number of inputs times the batch size, plus the
+    compressed input files and the distinct trace-id hashes for the filter.
+* **Spans and metrics: in memory.** Decode, concatenate, sort (an unstable sort, so
+  the order of rows with equal keys is unspecified), write. Memory scales with the
+  decoded size of all inputs.
+
+Both paths then publish a manifest that adds the output and removes the inputs in
+one rename.
 
 This is size-tiered compaction within a time partition, so each row is rewritten about
 `log_min_segments(segments per partition)` times.
@@ -633,6 +645,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F22 | ENOSPC/EIO writing or fsyncing `MANIFEST.tmp`, or at the rename | Previous `MANIFEST`; `MANIFEST.tmp` (partial or complete); new segment files | Flush fails fatally -> read-only (1); previous manifest and `flushed_seq` authoritative; `MANIFEST.tmp` and new segments deleted; records replayed from WAL |
 | F23 | ENOSPC/EIO at the directory fsync after the manifest rename | New `MANIFEST` visible to any process; whether the rename survives a power loss is unknown (the directory fsync failed, and after a failed fsync a retry cannot prove durability) | Flush fails fatally -> read-only (1). Process restart: new manifest; replay skips its records. Power loss (2): either the previous or the new manifest; with the previous one, new segments and `MANIFEST.tmp` are deleted and records replayed from WAL |
 | F24 | Corrupt compaction input (checksum mismatch, even if it still decodes) | Input file differs from the manifest CRC | Compaction fails with a corruption error before writing; nothing published; engine stays writable; `verify` reports the file |
+| F25 | Logs compaction input with a valid CRC but rows out of sort order | Input file matches the manifest; merge output partially written to `*.parquet.tmp` | Compaction fails with a corruption error naming the input; nothing published; inputs stay live and readable; engine stays writable; the temporary file is deleted as an orphan at the next start |
 
 (1) Restart recovers from disk.
 
@@ -670,6 +683,7 @@ Tests per scenario:
 | F22 | `crash.rs` `io_errors_before_manifest_rename_keep_the_previous_manifest` (failpoints `manifest-partial-write`, `manifest-before-sync`, `manifest-before-rename`) |
 | F23 | `crash.rs` `io_errors_after_manifest_rename_recover_from_either_manifest` (failpoint `manifest-after-rename`; process restart plus two constructed power-loss fixtures) |
 | F24 | `engine.rs` `compaction_refuses_an_input_that_does_not_match_its_checksum` |
+| F25 | `engine.rs` `compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary`; unit `stream_merge::tests::input_out_of_sort_order_is_corruption` (within a batch and at a boundary) |
 
 ## 8. Concurrency model
 
@@ -695,4 +709,4 @@ Tests per scenario:
 | Concurrent queries | Semaphore | `query.max_concurrent_queries` |
 | Request size | Decoded size limit (gRPC and HTTP, post-decompression) | `server.max_request_bytes` |
 | Trace filters | One per segment, loaded lazily, **not evicted** | RISKS R-09 |
-| Compaction | `max_input_bytes` of inputs read into memory | `storage.compaction_max_input_bytes` |
+| Compaction | `max_input_bytes` of compressed inputs read into memory. Logs: decoded rows bounded by inputs x 64K-row batches. Spans and metrics: all inputs decoded at once (not bounded; R-28) | `storage.compaction_max_input_bytes` |

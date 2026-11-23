@@ -17,7 +17,6 @@ datafusion.workspace = true
 xxhash-rust.workspace = true
 crc32c.workspace = true
 bytes.workspace = true
-xorf = "0.12"
 opentelemetry-proto.workspace = true
 prost.workspace = true
 tokio.workspace = true

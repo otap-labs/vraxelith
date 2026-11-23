@@ -4065,7 +4065,6 @@ dependencies = [
  "vraxelith-query",
  "vraxelith-storage",
  "vraxelith-wal",
- "xorf",
  "xxhash-rust",
 ]
 

@@ -481,3 +481,114 @@ fn compaction_refuses_an_input_that_does_not_match_its_checksum() {
         );
     });
 }
+
+/// Logs compaction streams its inputs and relies on each being sorted. A
+/// segment whose CRC matches the manifest but whose rows are out of order
+/// exactly at the merge's batch boundary (row 65,536) must fail the
+/// compaction before anything is published; the inputs stay live and
+/// readable, and reopening removes the abandoned output.
+#[test]
+fn compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let key = StreamKey::new("t", Signal::Logs);
+    let mut model = Model::default();
+    let mut cfg = config(d.path());
+    // One flush = one segment, even for the large one.
+    cfg.memtable_flush_bytes = 1 << 30;
+    cfg.memtable_hard_limit_bytes = 2 << 30;
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    rt.block_on(async {
+        // Three segments in one partition; the second has more rows than
+        // one merge batch.
+        for (i, (requests, rows)) in [(1u64, 20usize), (14, 5_000), (1, 20)]
+            .into_iter()
+            .enumerate()
+        {
+            for j in 0..requests {
+                let r = synth::logs_request(i as u64 * 100 + j, 1, rows, BASE, 10_000_000_000);
+                model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+                engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            }
+            engine.flush(true).await.unwrap();
+        }
+    });
+    let segs = engine.snapshot(&key).segments;
+    assert_eq!(segs.len(), 3);
+    drop(segs);
+    drop(engine);
+
+    // Rewrite the large segment: the first 65,536 rows and the rest are each
+    // sorted, but the rest starts below the first part's last row. Update its
+    // length and CRC in the manifest so the checksum check passes.
+    let mut m = vraxelith_storage::Manifest::load(d.path())
+        .unwrap()
+        .unwrap();
+    let meta = &mut m.stream_mut(&key).segments[1];
+    let path = d.path().join(&meta.path);
+    let sorted = arrow::compute::concat_batches(
+        &Signal::Logs.schema(),
+        &vraxelith_storage::segment::read_parquet(&path).unwrap(),
+    )
+    .unwrap();
+    let n = sorted.num_rows();
+    assert_eq!(n, 70_000);
+    let batch = 64 * 1024;
+    let bad = arrow::compute::concat_batches(
+        &sorted.schema(),
+        &[sorted.slice(n - batch, batch), sorted.slice(0, n - batch)],
+    )
+    .unwrap();
+    let w = vraxelith_storage::segment::write_parquet(
+        Signal::Logs,
+        &bad,
+        &path,
+        &vraxelith_storage::SegmentOptions::default(),
+    )
+    .unwrap();
+    meta.file_bytes = w.bytes;
+    meta.file_crc32c = w.crc32c;
+    let next_id = m.next_segment_id;
+    m.store(d.path()).unwrap();
+
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let manifest = std::fs::read(d.path().join("MANIFEST")).unwrap();
+    rt.block_on(async {
+        match engine.compact().await {
+            Err(Error::Corruption(msg)) => {
+                assert!(
+                    msg.contains("out of sort order at a batch boundary (row 65536)"),
+                    "{msg}"
+                );
+                let name = path.file_name().unwrap().to_string_lossy();
+                assert!(msg.contains(name.as_ref()), "{msg}");
+            }
+            other => panic!("compaction must refuse the unsorted input, got {other:?}"),
+        }
+        // Nothing published; the engine stays writable.
+        assert_eq!(std::fs::read(d.path().join("MANIFEST")).unwrap(), manifest);
+        let r = synth::logs_request(999, 1, 5, BASE, 1_000_000);
+        model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+        engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+    });
+    assert_eq!(engine.snapshot(&key).segments.len(), 3, "inputs still live");
+    model.check(&engine);
+    let out = path
+        .parent()
+        .unwrap()
+        .join(format!("{next_id:016}.parquet"));
+    let tmp = path
+        .parent()
+        .unwrap()
+        .join(format!("{next_id:016}.parquet.tmp"));
+    assert!(!out.exists(), "no output published");
+    assert!(tmp.exists(), "the failed write leaves its temporary file");
+    drop(engine);
+
+    // Reopening removes the abandoned output; the inputs stay readable.
+    let (engine, info) = rt.block_on(Engine::open(cfg)).unwrap();
+    assert!(info.orphan_files_removed >= 1);
+    assert!(!tmp.exists());
+    assert_eq!(engine.snapshot(&key).segments.len(), 3);
+    model.check(&engine);
+}

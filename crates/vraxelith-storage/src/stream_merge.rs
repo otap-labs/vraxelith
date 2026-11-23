@@ -1,38 +1,35 @@
-//! Benchmark-only streaming compaction merge (PLAN step 12, R-28/R-36).
+//! Streaming compaction merge (used for logs).
 //!
-//! The production merge (`vraxelith_storage::merge_segment_files`) decodes
-//! every input whole, concatenates, sorts the concatenation and writes it.
-//! Segment files are already sorted by the signal's sort key, so a merge can
-//! instead stream them: a k-way merge over batches of each input, writing
-//! Parquet row groups as they fill. This module does that, with the same
-//! guarantees as production where they apply:
+//! Segment files are sorted by their signal's sort key, so a merge can stream
+//! them instead of decoding, concatenating and sorting everything at once
+//! (`merge_segment_files_in_memory`): a k-way merge over batches of each input,
+//! writing Parquet row groups as they fill. Memory then scales with the number
+//! of inputs times the batch size, not with the total row count.
+//!
+//! Guarantees, the same as the in-memory merge where they apply:
 //!
 //! - every input is read once and checked against its manifest CRC32C before
 //!   it is decoded (as `segment::read_parquet_verified`), and a Parquet
 //!   decoder panic is reported as corruption of that input;
-//! - the merge relies on each input being sorted, so it checks that as it
+//! - the merge relies on each input being sorted, and checks that as it
 //!   consumes each file: every row's key must be >= the previous row's,
 //!   within a batch and across batch boundaries (equal keys are valid). An
-//!   input out of order is reported as corruption of that input, before
+//!   input out of order fails the merge as corruption of that input, before
 //!   the output is published;
-//! - the sort key and its semantics are production's
-//!   (`Signal::sort_columns`, ascending, nulls first), compared through
-//!   `arrow::row::RowConverter`;
-//! - the output uses production's Parquet writer settings
+//! - the sort key and its semantics are the signal's (`Signal::sort_columns`,
+//!   ascending, nulls first), compared through `arrow::row::RowConverter`;
+//! - the output uses the segment Parquet writer settings
 //!   (`segment::parquet_writer_props`) and durable publication
 //!   (`segment::write_atomic_with`);
-//! - the trace filter has production's file format and hash
-//!   (`segment::trace_id_hash`), built from deduplicated 64-bit hashes; no
-//!   trace-id strings or rows are kept for it.
+//! - the trace filter is built from deduplicated 64-bit trace-id hashes
+//!   (`segment::trace_filter_from_hashes`); no trace-id strings or rows are
+//!   kept for it.
 //!
-//! Ties (equal sort keys) are resolved by input order, then by row order
-//! within the input: the merge is stable. Production sorts with an
-//! unstable sort, so the relative order of rows with equal keys may differ
-//! between the two; the rows are the same.
-//!
-//! Not production code: nothing in the engine calls this.
-
-#![allow(dead_code)]
+//! Rows with equal sort keys keep input order (the order the picker passes the
+//! inputs in), then row order within the input: the merge is stable. The
+//! in-memory merge sorts with an unstable sort, so its order within equal keys
+//! is unspecified; the rows are the same. Nothing depends on the order of rows
+//! with equal keys.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -46,11 +43,14 @@ use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchR
 use serde::Serialize;
 use vraxelith_model::Signal;
 use vraxelith_model::schema::col;
-use vraxelith_storage::{Error, Result, SegmentMeta, SegmentOptions, StreamKey, segment};
-use xorf::{BinaryFuse8, DmaSerializable};
 
-/// Production's trace-filter header (`segment.rs`, `FILTER_MAGIC`).
-const FILTER_MAGIC: &[u8; 8] = b"VRXTFLT1";
+use crate::error::{Error, Result};
+use crate::manifest::{SegmentMeta, StreamKey};
+use crate::segment::{self, SegmentOptions};
+
+/// Rows per decoded input batch and per output batch (one Parquet row group
+/// at the default `max_row_group_rows`).
+pub const BATCH_ROWS: usize = 64 * 1024;
 /// Sort and deduplicate the pending trace-id hashes once this many collect.
 const HASH_COMPACT_AT: usize = 1 << 22;
 
@@ -207,20 +207,6 @@ fn open_verified(
     Ok((reader, n))
 }
 
-/// Production's trace-filter file bytes for a set of distinct hashes.
-pub fn trace_filter_bytes(hashes: &[u64]) -> Result<Vec<u8>> {
-    let f = BinaryFuse8::try_from(hashes)
-        .map_err(|e| Error::InvalidArgument(format!("building trace filter: {e}")))?;
-    let mut out = Vec::with_capacity(8 + 4 + BinaryFuse8::DESCRIPTOR_LEN + f.fingerprints.len());
-    out.extend_from_slice(FILTER_MAGIC);
-    out.extend_from_slice(&(BinaryFuse8::DESCRIPTOR_LEN as u32).to_le_bytes());
-    let mut desc = vec![0u8; BinaryFuse8::DESCRIPTOR_LEN];
-    f.dma_copy_descriptor_to(&mut desc);
-    out.extend_from_slice(&desc);
-    out.extend_from_slice(f.dma_fingerprints());
-    Ok(out)
-}
-
 fn compact_hashes(h: &mut Vec<u64>) {
     h.sort_unstable();
     h.dedup();
@@ -285,6 +271,7 @@ pub fn merge_streaming(
     let props = segment::parquet_writer_props(signal, opts, &schema)?;
     let t_all = Instant::now();
     let mut other = 0.0f64; // time attributed to named steps inside the loop
+    crate::failpoint!("compaction-before-write");
     let written = segment::write_atomic_with(&path, |w| {
         let mut aw = ArrowWriter::try_new(w, schema.clone(), Some(props))?;
         let mut idx: Vec<(usize, usize)> = Vec::with_capacity(batch_rows);
@@ -428,7 +415,7 @@ pub fn merge_streaming(
     let (trace_filter_path, trace_filter_crc32c) = if hashes.is_empty() {
         (None, None)
     } else {
-        let bytes = trace_filter_bytes(&hashes)?;
+        let bytes = segment::trace_filter_from_hashes(&hashes)?;
         drop(hashes);
         let frel = format!("{rel_dir}/{id:016}.tfilter");
         let w = segment::write_trace_filter(&bytes, &dir.join(&frel))?;
@@ -461,21 +448,32 @@ pub fn merge_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};
     use arrow::array::Array;
     use vraxelith_model::{convert_logs, synth};
-    use vraxelith_storage::{MergePhase, merge_segment_files};
 
     const BASE: u64 = 1_700_000_000_000_000_000;
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/stream-merge-tests")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("in")).unwrap();
-        std::fs::create_dir_all(d.join("a")).unwrap();
-        std::fs::create_dir_all(d.join("b")).unwrap();
+    fn scratch() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for sub in ["in", "a", "b"] {
+            std::fs::create_dir_all(d.path().join(sub)).unwrap();
+        }
         d
+    }
+
+    fn logs(seed: u64, rows: usize, base: u64, span_ns: u64) -> RecordBatch {
+        convert_logs(&synth::logs_request(seed, 1, rows, base, span_ns), 0)
+            .unwrap()
+            .batch
+    }
+
+    fn service(b: &RecordBatch) -> String {
+        b.column_by_name("service_name")
+            .unwrap()
+            .as_string::<i32>()
+            .value(0)
+            .to_string()
     }
 
     fn bodies(b: &RecordBatch) -> Vec<String> {
@@ -492,127 +490,142 @@ mod tests {
         arrow::compute::concat_batches(&Signal::Logs.schema(), &bs).unwrap()
     }
 
-    /// Equal sort keys with different payloads across and within inputs:
-    /// both merges keep every row; the streaming merge orders ties by input,
-    /// then by row within the input; production's order is unspecified.
-    #[test]
-    fn ties_keep_every_row_and_streaming_is_stable() {
-        let d = scratch("ties");
-        // All rows of a request share one service; span_ns = 1 gives every
-        // row the same timestamp, so the whole request is one tie group.
-        let tie = convert_logs(&synth::logs_request(7, 1, 6, BASE, 1), 0)
-            .unwrap()
-            .batch;
-        let svc = tie
-            .column_by_name("service_name")
-            .unwrap()
-            .as_string::<i32>()
-            .value(0)
-            .to_string();
-        // Rows of the same service (another seed) before and after the tie
-        // timestamp.
-        let around = (8..)
-            .map(|seed| {
-                convert_logs(&synth::logs_request(seed, 1, 6, BASE - 5, 10), 0)
-                    .unwrap()
-                    .batch
-            })
-            .find(|b| {
-                b.column_by_name("service_name")
-                    .unwrap()
-                    .as_string::<i32>()
-                    .value(0)
-                    == svc
-            })
-            .unwrap();
-        assert_eq!(
-            around
-                .column_by_name("service_name")
-                .unwrap()
-                .as_string::<i32>()
-                .value(0),
-            svc
-        );
-        let a =
-            arrow::compute::concat_batches(&tie.schema(), &[tie.slice(0, 3), around.slice(0, 3)])
-                .unwrap();
-        let b =
-            arrow::compute::concat_batches(&tie.schema(), &[tie.slice(3, 3), around.slice(3, 3)])
-                .unwrap();
-        let mut inputs = Vec::new();
-        let mut expected_order = Vec::new();
-        for (i, part) in [a, b].iter().enumerate() {
-            let sorted = segment::sort_batch(Signal::Logs, part).unwrap();
-            let p = d.join(format!("in/{i}.parquet"));
-            let w = segment::write_parquet(Signal::Logs, &sorted, &p, &SegmentOptions::default())
-                .unwrap();
-            inputs.push((p.clone(), w.crc32c));
-            expected_order.push(read_all(&p));
-        }
-        // Expected stable order: inputs in order, then a stable sort by key.
-        let all = arrow::compute::concat_batches(&tie.schema(), &expected_order).unwrap();
-        let conv = sort_converter(Signal::Logs).unwrap();
-        let keys = sort_keys(&conv, Signal::Logs, &all).unwrap();
-        let mut order: Vec<usize> = (0..all.num_rows()).collect();
-        order.sort_by(|x, y| keys.row(*x).cmp(&keys.row(*y)));
-        let want: Vec<String> = order.iter().map(|i| bodies(&all)[*i].clone()).collect();
-
-        let opts = SegmentOptions::default();
-        let mut st = StreamStats::default();
-        let ms = merge_streaming(
-            &d,
-            "a",
-            1,
-            Signal::Logs,
-            0,
-            &inputs,
-            &opts,
-            1,
-            0,
-            0,
-            4,
-            &mut st,
-        )
-        .unwrap();
-        let mp = merge_segment_files(
-            &d,
-            "b",
-            1,
-            Signal::Logs,
-            0,
-            &inputs,
-            &opts,
-            1,
-            0,
-            0,
-            &mut |_: MergePhase<'_>| {},
-        )
-        .unwrap();
-        let s_out = read_all(&d.join(&ms.path));
-        let p_out = read_all(&d.join(&mp.path));
-        assert_eq!(ms.rows, 12);
-        assert_eq!(bodies(&s_out), want, "streaming merge is stable");
-        // Same full rows (every column, multiplicity counted) in both
-        // outputs and the inputs.
+    /// Sorted encodings of every full row (all columns): equal multisets mean
+    /// the same rows and values with the same multiplicities.
+    fn multiset(b: &RecordBatch) -> Vec<Vec<u8>> {
         let full = RowConverter::new(
-            Signal::Logs
-                .schema()
+            b.schema()
                 .fields()
                 .iter()
                 .map(|f| SortField::new(f.data_type().clone()))
                 .collect(),
         )
         .unwrap();
-        let multiset = |b: &RecordBatch| {
-            let mut v: Vec<Vec<u8>> = full
-                .convert_columns(b.columns())
-                .unwrap()
-                .iter()
-                .map(|r| r.as_ref().to_vec())
-                .collect();
-            v.sort();
-            v
-        };
+        let mut v: Vec<Vec<u8>> = full
+            .convert_columns(b.columns())
+            .unwrap()
+            .iter()
+            .map(|r| r.as_ref().to_vec())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn assert_sorted(b: &RecordBatch) {
+        let conv = sort_converter(Signal::Logs).unwrap();
+        let k = sort_keys(&conv, Signal::Logs, b).unwrap();
+        assert!((1..b.num_rows()).all(|i| k.row(i - 1) <= k.row(i)));
+    }
+
+    fn assert_filter_has_all_ids(dir: &Path, meta: &SegmentMeta) {
+        let f = segment::TraceFilter::load(
+            &dir.join(meta.trace_filter_path.as_ref().unwrap()),
+            meta.trace_filter_crc32c,
+        )
+        .unwrap();
+        let out = read_all(&dir.join(&meta.path));
+        let ids = out.column_by_name("trace_id").unwrap().as_string::<i32>();
+        assert!(ids.null_count() < ids.len());
+        assert!(ids.iter().flatten().all(|id| f.may_contain(id)));
+    }
+
+    /// Write each batch, sorted, as an input segment.
+    fn write_inputs(dir: &Path, parts: &[RecordBatch]) -> Vec<(PathBuf, u32)> {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let sorted = segment::sort_batch(Signal::Logs, part).unwrap();
+                let p = dir.join(format!("in/{i}.parquet"));
+                let w =
+                    segment::write_parquet(Signal::Logs, &sorted, &p, &SegmentOptions::default())
+                        .unwrap();
+                (p, w.crc32c)
+            })
+            .collect()
+    }
+
+    fn concat(parts: &[RecordBatch]) -> RecordBatch {
+        arrow::compute::concat_batches(&Signal::Logs.schema(), parts).unwrap()
+    }
+
+    fn stream(dir: &Path, inputs: &[(PathBuf, u32)], batch_rows: usize) -> Result<SegmentMeta> {
+        merge_streaming(
+            dir,
+            "a",
+            1,
+            Signal::Logs,
+            0,
+            inputs,
+            &SegmentOptions::default(),
+            1,
+            0,
+            0,
+            batch_rows,
+            &mut StreamStats::default(),
+        )
+    }
+
+    fn in_memory(dir: &Path, inputs: &[(PathBuf, u32)]) -> SegmentMeta {
+        merge_segment_files_in_memory(
+            dir,
+            "b",
+            1,
+            Signal::Logs,
+            0,
+            inputs,
+            &SegmentOptions::default(),
+            1,
+            0,
+            0,
+            &mut |_: MergePhase<'_>| {},
+        )
+        .unwrap()
+    }
+
+    /// Equal sort keys with different payloads, split across inputs: both
+    /// merges keep every row; the streaming merge orders them by input, then
+    /// by row within the input (the in-memory merge's order is unspecified).
+    #[test]
+    fn equal_keys_with_different_payloads_keep_every_row_in_input_order() {
+        let d = scratch();
+        // span_ns = 1: every row of the request has the same timestamp and
+        // service, so the request is one group of equal keys.
+        let tie = logs(7, 6, BASE, 1);
+        assert_eq!(
+            bodies(&tie)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            6,
+            "the tied rows have different payloads"
+        );
+        // Rows of the same service before and after the tied timestamp.
+        let around = (8..)
+            .map(|seed| logs(seed, 6, BASE - 5, 10))
+            .find(|b| service(b) == service(&tie))
+            .unwrap();
+        let inputs = write_inputs(
+            d.path(),
+            &[
+                concat(&[tie.slice(0, 3), around.slice(0, 3)]),
+                concat(&[tie.slice(3, 3), around.slice(3, 3)]),
+            ],
+        );
+        // Expected order: the inputs in order, then a stable sort by key.
+        let all = concat(&inputs.iter().map(|(p, _)| read_all(p)).collect::<Vec<_>>());
+        let conv = sort_converter(Signal::Logs).unwrap();
+        let keys = sort_keys(&conv, Signal::Logs, &all).unwrap();
+        let mut order: Vec<usize> = (0..all.num_rows()).collect();
+        order.sort_by(|x, y| keys.row(*x).cmp(&keys.row(*y)));
+        let want: Vec<String> = order.iter().map(|i| bodies(&all)[*i].clone()).collect();
+
+        let ms = stream(d.path(), &inputs, 4).unwrap();
+        let mp = in_memory(d.path(), &inputs);
+        let s_out = read_all(&d.path().join(&ms.path));
+        let p_out = read_all(&d.path().join(&mp.path));
+        assert_eq!(ms.rows, 12);
+        assert_eq!(bodies(&s_out), want, "streaming merge is stable");
         assert_eq!(
             multiset(&s_out),
             multiset(&all),
@@ -621,163 +634,109 @@ mod tests {
         assert_eq!(
             multiset(&p_out),
             multiset(&all),
-            "production keeps every row"
+            "in-memory keeps every row"
         );
-        eprintln!(
-            "tie fixture: production output order equals the stable (input) order: {}",
-            bodies(&p_out) == want
-        );
-        eprintln!(
-            "  stable order:     {:?}",
-            want.iter()
-                .map(|b| &b[..b.len().min(40)])
-                .collect::<Vec<_>>()
-        );
-        eprintln!(
-            "  production order: {:?}",
-            bodies(&p_out)
-                .iter()
-                .map(|b| &b[..b.len().min(40)])
-                .collect::<Vec<_>>()
-        );
-        let tie_bodies: std::collections::BTreeSet<String> = bodies(&tie).into_iter().collect();
-        assert_eq!(tie_bodies.len(), 6, "tie rows have differing payloads");
-        // Both outputs sorted by key.
-        for out in [&s_out, &p_out] {
-            let k = sort_keys(&conv, Signal::Logs, out).unwrap();
-            assert!((1..out.num_rows()).all(|i| k.row(i - 1) <= k.row(i)));
+        for (out, meta) in [(&s_out, &ms), (&p_out, &mp)] {
+            assert_sorted(out);
+            assert_filter_has_all_ids(d.path(), meta);
         }
-        // Trace filters (production format) contain every trace id.
-        for meta in [&ms, &mp] {
-            let f = vraxelith_storage::TraceFilter::load(
-                &d.join(meta.trace_filter_path.as_ref().unwrap()),
-                meta.trace_filter_crc32c,
-            )
-            .unwrap();
-            let out = read_all(&d.join(&meta.path));
-            let ids = out.column_by_name("trace_id").unwrap().as_string::<i32>();
-            assert!(ids.null_count() < ids.len());
-            assert!(ids.iter().flatten().all(|id| f.may_contain(id)));
-        }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A corrupt input is refused before decoding, as in production.
+    /// Exact duplicate rows, within one input and across inputs, keep their
+    /// multiplicity, through `merge_segment_files` (the engine's entry point)
+    /// as well as with small batches.
     #[test]
-    fn input_checksum_mismatch_is_corruption() {
-        let d = scratch("crc");
-        let b = convert_logs(&synth::logs_request(1, 1, 5, BASE, 100), 0)
-            .unwrap()
-            .batch;
-        let p = d.join("in/0.parquet");
-        let w = segment::write_parquet(
+    fn duplicate_rows_keep_their_multiplicity() {
+        let d = scratch();
+        let a = logs(1, 40, BASE, 1_000_000);
+        let b = logs(2, 40, BASE, 1_000_000);
+        // `a` twice in the first input; its first ten rows again in the second.
+        let inputs = write_inputs(
+            d.path(),
+            &[
+                concat(&[a.clone(), a.clone()]),
+                concat(&[b.clone(), a.slice(0, 10)]),
+            ],
+        );
+        let all = concat(&[a.clone(), a.clone(), b, a.slice(0, 10)]);
+        let ms = stream(d.path(), &inputs, 7).unwrap();
+        let me = merge_segment_files(
+            d.path(),
+            "b",
+            1,
             Signal::Logs,
-            &segment::sort_batch(Signal::Logs, &b).unwrap(),
-            &p,
+            0,
+            &inputs,
             &SegmentOptions::default(),
+            1,
+            0,
+            0,
+            &mut |_: MergePhase<'_>| {},
         )
         .unwrap();
-        let mut st = StreamStats::default();
-        let r = merge_streaming(
-            &d,
-            "a",
-            1,
-            Signal::Logs,
-            0,
-            &[(p, w.crc32c ^ 1)],
-            &SegmentOptions::default(),
-            1,
-            0,
-            0,
-            4,
-            &mut st,
-        );
-        assert!(matches!(r, Err(Error::Corruption(_))));
-        let _ = std::fs::remove_dir_all(&d);
+        for meta in [&ms, &me] {
+            let out = read_all(&d.path().join(&meta.path));
+            assert_eq!(out.num_rows(), 130);
+            assert_eq!(multiset(&out), multiset(&all));
+            assert_sorted(&out);
+            assert_filter_has_all_ids(d.path(), meta);
+        }
+        assert!(me.created_ms > 0);
+    }
+
+    /// A corrupt input is refused before decoding, as in the in-memory merge.
+    #[test]
+    fn input_checksum_mismatch_is_corruption() {
+        let d = scratch();
+        let inputs = write_inputs(d.path(), &[logs(1, 5, BASE, 100)]);
+        let bad = [(inputs[0].0.clone(), inputs[0].1 ^ 1)];
+        assert!(matches!(
+            stream(d.path(), &bad, 4),
+            Err(Error::Corruption(_))
+        ));
+        assert!(!d.path().join("a/0000000000000001.parquet").exists());
     }
 
     /// Inputs with a valid CRC but rows out of sort order, at a batch
-    /// boundary and within a batch: the merge fails as corruption, nothing
-    /// is published at the output path, and the inputs are unchanged.
+    /// boundary and within a batch: the merge fails as corruption naming the
+    /// input, nothing is published at the output path, and the inputs are
+    /// unchanged.
     #[test]
     fn input_out_of_sort_order_is_corruption() {
-        for (case, boundary) in [("boundary", true), ("within", false)] {
-            let d = scratch(&format!("order-{case}"));
-            let opts = SegmentOptions::default();
-            let sorted = segment::sort_batch(
-                Signal::Logs,
-                &convert_logs(&synth::logs_request(3, 1, 8, BASE, 1_000_000_000), 0)
-                    .unwrap()
-                    .batch,
-            )
-            .unwrap();
+        for boundary in [true, false] {
+            let d = scratch();
+            let sorted =
+                segment::sort_batch(Signal::Logs, &logs(3, 8, BASE, 1_000_000_000)).unwrap();
             let bad = if boundary {
                 // Each 4-row batch is sorted; the second starts below the
                 // first's last row.
-                arrow::compute::concat_batches(
-                    &sorted.schema(),
-                    &[sorted.slice(4, 4), sorted.slice(0, 4)],
-                )
-                .unwrap()
+                concat(&[sorted.slice(4, 4), sorted.slice(0, 4)])
             } else {
                 let idx = arrow::array::UInt32Array::from(vec![0, 2, 1, 3, 4, 5, 6, 7]);
                 arrow::compute::take_record_batch(&sorted, &idx).unwrap()
             };
-            let good = segment::sort_batch(
-                Signal::Logs,
-                &convert_logs(&synth::logs_request(4, 1, 8, BASE, 1_000_000_000), 0)
-                    .unwrap()
-                    .batch,
-            )
-            .unwrap();
+            let good = segment::sort_batch(Signal::Logs, &logs(4, 8, BASE, 1_000_000_000)).unwrap();
+            let opts = SegmentOptions::default();
             let mut inputs = Vec::new();
             for (i, b) in [good, bad].iter().enumerate() {
-                let p = d.join(format!("in/{i}.parquet"));
+                // Written as is (not re-sorted), with a valid CRC.
+                let p = d.path().join(format!("in/{i}.parquet"));
                 let w = segment::write_parquet(Signal::Logs, b, &p, &opts).unwrap();
                 inputs.push((p, w.crc32c));
             }
-            let mut st = StreamStats::default();
-            let r = merge_streaming(
-                &d,
-                "a",
-                1,
-                Signal::Logs,
-                0,
-                &inputs,
-                &opts,
-                1,
-                0,
-                0,
-                4,
-                &mut st,
-            );
-            match r {
+            match stream(d.path(), &inputs, 4) {
                 Err(Error::Corruption(m)) => {
-                    assert!(m.contains("out of sort order"), "{case}: {m}");
-                    assert_eq!(m.contains("batch boundary"), boundary, "{case}: {m}");
+                    assert!(m.contains("out of sort order"), "{m}");
+                    assert_eq!(m.contains("batch boundary"), boundary, "{m}");
                     assert!(m.contains("1.parquet"), "names the bad input: {m}");
                 }
-                other => panic!(
-                    "{case}: expected corruption, got {:?}",
-                    other.map(|m| m.rows)
-                ),
+                other => panic!("expected corruption, got {:?}", other.map(|m| m.rows)),
             }
-            assert!(
-                !d.join("a/0000000000000001.parquet").exists(),
-                "nothing published"
-            );
-            assert!(
-                !d.join("a/0000000000000001.tfilter").exists(),
-                "no filter published"
-            );
+            assert!(!d.path().join("a/0000000000000001.parquet").exists());
+            assert!(!d.path().join("a/0000000000000001.tfilter").exists());
             for (p, crc) in &inputs {
-                assert_eq!(
-                    crc32c::crc32c(&std::fs::read(p).unwrap()),
-                    *crc,
-                    "input unchanged"
-                );
+                assert_eq!(crc32c::crc32c(&std::fs::read(p).unwrap()), *crc);
             }
-            let _ = std::fs::remove_dir_all(&d);
         }
     }
 }

@@ -1250,6 +1250,9 @@ impl Engine {
 /// [`merge_segment_files`] (used by benchmarks to measure each step).
 #[doc(hidden)]
 pub enum MergePhase<'a> {
+    /// A streaming merge (logs) finished: its steps interleave, so it
+    /// reports where its time and memory went once, at the end.
+    Streamed(&'a crate::stream_merge::StreamStats),
     /// All inputs read, checked and decoded.
     Decoded(&'a [RecordBatch]),
     /// Inputs concatenated; the decoded batches have been released.
@@ -1261,15 +1264,71 @@ pub enum MergePhase<'a> {
 }
 
 /// The work of one compaction merge, run on a blocking thread by
-/// `Engine::merge`: read and check every input against its manifest CRC,
-/// decode, concatenate, then sort and write the merged segment
-/// (`write_segment`). Returns the new segment's metadata (stream unset).
+/// `Engine::merge`. Returns the new segment's metadata (stream unset).
+///
+/// Logs use the streaming merge (`stream_merge::merge_streaming`), whose
+/// memory does not grow with the inputs' row count. Spans and metrics use
+/// [`merge_segment_files_in_memory`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn merge_segment_files(
+    dir: &Path,
+    rel_dir: &str,
+    id: u64,
+    signal: Signal,
+    partition_start: i64,
+    inputs: &[(PathBuf, u32)],
+    opts: &SegmentOptions,
+    level: u32,
+    min_seq: u64,
+    max_seq: u64,
+    observe: &mut dyn FnMut(MergePhase<'_>),
+) -> Result<SegmentMeta> {
+    if signal != Signal::Logs {
+        return merge_segment_files_in_memory(
+            dir,
+            rel_dir,
+            id,
+            signal,
+            partition_start,
+            inputs,
+            opts,
+            level,
+            min_seq,
+            max_seq,
+            observe,
+        );
+    }
+    let mut stats = crate::stream_merge::StreamStats::default();
+    let mut meta = crate::stream_merge::merge_streaming(
+        dir,
+        rel_dir,
+        id,
+        signal,
+        partition_start,
+        inputs,
+        opts,
+        level,
+        min_seq,
+        max_seq,
+        crate::stream_merge::BATCH_ROWS,
+        &mut stats,
+    )?;
+    meta.created_ms = now_ms();
+    observe(MergePhase::Streamed(&stats));
+    Ok(meta)
+}
+
+/// Compaction merge that holds every input in memory: read and check every
+/// input against its manifest CRC, decode, concatenate, then sort and write
+/// the merged segment (`write_segment`). Used for spans and metrics, and by
+/// benchmarks as the baseline for logs.
 ///
 /// The decoded input batches are released as soon as they are concatenated,
 /// so they are no longer live while the merged batch is sorted and written.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn merge_segment_files(
+pub fn merge_segment_files_in_memory(
     dir: &Path,
     rel_dir: &str,
     id: u64,

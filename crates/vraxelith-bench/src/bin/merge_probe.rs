@@ -5,11 +5,13 @@
 //!
 //! - `production` (default): the engine's own merge function
 //!   (`vraxelith_storage::merge_segment_files`, which `Engine::merge` runs
-//!   on a blocking thread);
-//! - `streaming`: the benchmark-only streaming k-way merge in
-//!   `src/stream_merge.rs` (not used by the engine).
+//!   on a blocking thread). Logs merges stream their inputs
+//!   (`vraxelith_storage::stream_merge`); spans and metrics use the
+//!   in-memory merge;
+//! - `in-memory`: `vraxelith_storage::merge_segment_files_in_memory`, the
+//!   merge logs used before streaming (baseline).
 //!
-//! In the production arm, the phase callbacks (`MergePhase`) delimit the
+//! In the in-memory merge, the phase callbacks (`MergePhase`) delimit the
 //! measured phases:
 //!
 //! 1. decode: read and CRC-check every input, decode it to Arrow;
@@ -18,7 +20,7 @@
 //! 4. write: write the Parquet segment;
 //! 5. filter: build and write the trace filter.
 //!
-//! The streaming arm interleaves these steps; it reports cumulative time
+//! The streaming merge interleaves these steps; it reports cumulative time
 //! per step and the largest buffers it held instead (`stream_stats`).
 //!
 //! Afterwards (not measured) it checks the output, streaming through it: length
@@ -45,10 +47,10 @@ use arrow::row::{RowConverter, SortField};
 use clap::Parser;
 use serde::Serialize;
 use vraxelith_model::Signal;
-use vraxelith_storage::{EngineConfig, MergePhase, merge_segment_files, segment};
-
-#[path = "../stream_merge.rs"]
-mod stream_merge;
+use vraxelith_storage::{
+    EngineConfig, MergePhase, merge_segment_files, merge_segment_files_in_memory, segment,
+    stream_merge,
+};
 
 /// The system allocator (glibc defaults) with live and peak byte counters.
 struct Counting;
@@ -114,12 +116,10 @@ struct Args {
     /// that the new output must equal byte for byte.
     #[arg(long)]
     reference: Option<PathBuf>,
-    /// Merge implementation: production or streaming.
+    /// Merge implementation: production (`merge_segment_files`) or
+    /// in-memory (`merge_segment_files_in_memory`).
     #[arg(long, default_value = "production")]
     arm: String,
-    /// Streaming arm: rows per decoded input batch and per output batch.
-    #[arg(long, default_value_t = 64 * 1024)]
-    batch_rows: usize,
 }
 
 #[derive(serde::Deserialize, Serialize, Clone)]
@@ -592,55 +592,39 @@ fn main() -> anyhow::Result<()> {
     let mut clock = PhaseClock::start();
     let mut n_batches = 0;
     let mut stream_stats = None;
-    let meta = match args.arm.as_str() {
-        "production" => merge_segment_files(
-            &args.scratch,
-            rel_dir,
-            1,
-            signal,
-            0,
-            &paths,
-            &opts,
-            cap.output_level,
-            0,
-            0,
-            &mut |phase| match phase {
-                MergePhase::Decoded(b) => {
-                    n_batches = b.len();
-                    clock.close("decode", arrow_bytes(b));
-                }
-                MergePhase::Concatenated(b) => {
-                    clock.close("concat", b.get_array_memory_size() as u64)
-                }
-                MergePhase::Sorted(b) => clock.close("sort", b.get_array_memory_size() as u64),
-                MergePhase::Written(_) => clock.close("write", 0),
-                MergePhase::Filtered => clock.close("filter", 0),
-            },
-        )?,
-        "streaming" => {
-            let mut st = stream_merge::StreamStats::default();
-            let meta = stream_merge::merge_streaming(
-                &args.scratch,
-                rel_dir,
-                1,
-                signal,
-                0,
-                &paths,
-                &opts,
-                cap.output_level,
-                0,
-                0,
-                args.batch_rows,
-                &mut st,
-            )?;
-            n_batches = st.input_batches as usize;
-            clock.close("stream_merge", 0);
-            eprintln!("stream stats: {st:?}");
-            stream_stats = Some(st);
-            meta
-        }
+    let merge = match args.arm.as_str() {
+        "production" => merge_segment_files,
+        "in-memory" => merge_segment_files_in_memory,
         a => anyhow::bail!("unknown --arm {a}"),
     };
+    let meta = merge(
+        &args.scratch,
+        rel_dir,
+        1,
+        signal,
+        0,
+        &paths,
+        &opts,
+        cap.output_level,
+        0,
+        0,
+        &mut |phase| match phase {
+            MergePhase::Decoded(b) => {
+                n_batches = b.len();
+                clock.close("decode", arrow_bytes(b));
+            }
+            MergePhase::Concatenated(b) => clock.close("concat", b.get_array_memory_size() as u64),
+            MergePhase::Sorted(b) => clock.close("sort", b.get_array_memory_size() as u64),
+            MergePhase::Written(_) => clock.close("write", 0),
+            MergePhase::Filtered => clock.close("filter", 0),
+            MergePhase::Streamed(st) => {
+                n_batches = st.input_batches as usize;
+                clock.close("stream_merge", 0);
+                eprintln!("stream stats: {st:?}");
+                stream_stats = Some(st.clone());
+            }
+        },
+    )?;
     let total = t0.elapsed().as_secs_f64();
     phases
         .lock()
@@ -711,8 +695,8 @@ fn main() -> anyhow::Result<()> {
         output_rows,
         output_file_bytes: written_bytes,
         decoded_batches: n_batches,
-        merge_function: if args.arm == "streaming" {
-            "stream_merge::merge_streaming (benchmark only)"
+        merge_function: if args.arm == "in-memory" {
+            "vraxelith_storage::merge_segment_files_in_memory"
         } else {
             "vraxelith_storage::merge_segment_files"
         },

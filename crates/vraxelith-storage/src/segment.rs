@@ -282,7 +282,13 @@ pub fn build_trace_filter(batch: &RecordBatch) -> Result<Option<Vec<u8>>> {
     if hashes.is_empty() {
         return Ok(None);
     }
-    let f = BinaryFuse8::try_from(&hashes)
+    trace_filter_from_hashes(&hashes).map(Some)
+}
+
+/// Trace-filter file bytes for distinct trace-id hashes (`trace_id_hash`),
+/// sorted ascending.
+pub(crate) fn trace_filter_from_hashes(hashes: &[u64]) -> Result<Vec<u8>> {
+    let f = BinaryFuse8::try_from(hashes)
         .map_err(|e| Error::InvalidArgument(format!("building trace filter: {e}")))?;
     let mut out = Vec::with_capacity(8 + 4 + BinaryFuse8::DESCRIPTOR_LEN + f.fingerprints.len());
     out.extend_from_slice(FILTER_MAGIC);
@@ -291,7 +297,7 @@ pub fn build_trace_filter(batch: &RecordBatch) -> Result<Option<Vec<u8>>> {
     f.dma_copy_descriptor_to(&mut desc);
     out.extend_from_slice(&desc);
     out.extend_from_slice(f.dma_fingerprints());
-    Ok(Some(out))
+    Ok(out)
 }
 
 pub fn write_trace_filter(bytes: &[u8], path: &Path) -> Result<WrittenFile> {

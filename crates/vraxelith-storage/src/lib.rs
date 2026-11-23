@@ -18,13 +18,15 @@ mod error;
 pub mod manifest;
 pub mod payload;
 pub mod segment;
+#[doc(hidden)]
+pub mod stream_merge;
 
 pub use engine::{
     CompactionOptions, Engine, EngineConfig, EngineStats, IngestOutcome, IntegrityReport,
     OtlpRequest, RecoveryInfo, SegmentHandle, StreamSnapshot, validate_tenant,
 };
 #[doc(hidden)]
-pub use engine::{MergePhase, merge_segment_files};
+pub use engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};
 pub use error::{Error, Result};
 pub use manifest::{Manifest, SegmentMeta, StreamKey};
 pub use segment::{SegmentOptions, TraceFilter};
