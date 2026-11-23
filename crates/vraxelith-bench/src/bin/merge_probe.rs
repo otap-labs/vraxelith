@@ -1,10 +1,16 @@
 //! Isolated compaction merge probe (PLAN step 12).
 //!
 //! Replays one compaction merge on captured input segments, with no
-//! ingestion, queries or maintenance running, by calling the engine's own
-//! merge function (`vraxelith_storage::merge_segment_files`, which
-//! `Engine::merge` runs on a blocking thread). Its phase callbacks
-//! (`MergePhase`) delimit the measured phases:
+//! ingestion, queries or maintenance running. Two arms (`--arm`):
+//!
+//! - `production` (default): the engine's own merge function
+//!   (`vraxelith_storage::merge_segment_files`, which `Engine::merge` runs
+//!   on a blocking thread);
+//! - `streaming`: the benchmark-only streaming k-way merge in
+//!   `src/stream_merge.rs` (not used by the engine).
+//!
+//! In the production arm, the phase callbacks (`MergePhase`) delimit the
+//! measured phases:
 //!
 //! 1. decode: read and CRC-check every input, decode it to Arrow;
 //! 2. concat: concatenate the decoded batches (and release them);
@@ -12,9 +18,16 @@
 //! 4. write: write the Parquet segment;
 //! 5. filter: build and write the trace filter.
 //!
-//! Afterwards (not measured) it checks the output: length and CRC, a full
-//! decode with the input row count, the declared sort order, and optionally
-//! byte equality with a reference output (`--reference`).
+//! The streaming arm interleaves these steps; it reports cumulative time
+//! per step and the largest buffers it held instead (`stream_stats`).
+//!
+//! Afterwards (not measured) it checks the output, streaming through it: length
+//! and CRC; row count; the declared sort order; every trace id present in
+//! the trace filter; the multiset of full rows (every column, duplicates
+//! counted) equal to the inputs'; how many rows share a sort key (ties) and
+//! whether their payloads differ; and, with `--reference`, byte equality
+//! with a reference output, or else whether the two files differ only in the
+//! order of rows with equal sort keys.
 //!
 //! Inputs come from a capture directory: the input segment files plus
 //! `capture.json` with their manifest entries (written by a diagnostic hook
@@ -28,12 +41,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arrow::array::RecordBatch;
-use arrow::compute::SortOptions;
 use arrow::row::{RowConverter, SortField};
 use clap::Parser;
 use serde::Serialize;
 use vraxelith_model::Signal;
 use vraxelith_storage::{EngineConfig, MergePhase, merge_segment_files, segment};
+
+#[path = "../stream_merge.rs"]
+mod stream_merge;
 
 /// The system allocator (glibc defaults) with live and peak byte counters.
 struct Counting;
@@ -99,6 +114,12 @@ struct Args {
     /// that the new output must equal byte for byte.
     #[arg(long)]
     reference: Option<PathBuf>,
+    /// Merge implementation: production or streaming.
+    #[arg(long, default_value = "production")]
+    arm: String,
+    /// Streaming arm: rows per decoded input batch and per output batch.
+    #[arg(long, default_value_t = 64 * 1024)]
+    batch_rows: usize,
 }
 
 #[derive(serde::Deserialize, Serialize, Clone)]
@@ -133,10 +154,29 @@ struct Checks {
     /// trace filter (no false negatives). Filter bytes are not compared:
     /// xorf fills unused fingerprint slots with random values.
     trace_ids_checked: u64,
+    distinct_trace_ids: u64,
     trace_filter_has_all_ids: Option<bool>,
+    trace_filter_bytes: Option<u64>,
+    /// Sorted multiset of 128-bit hashes of every full row (all columns,
+    /// `RowConverter` encoding), output vs inputs: equal means the same rows
+    /// and values with the same multiplicities.
+    full_rows_equal_inputs: bool,
+    /// Rows whose full row hash also occurs elsewhere (exact duplicates),
+    /// in the output.
+    duplicate_rows: u64,
+    /// Groups of consecutive output rows with equal sort keys (size >= 2).
+    tie_groups: u64,
+    rows_in_tie_groups: u64,
+    /// Tie groups whose rows are not all identical: their order is visible
+    /// in the file bytes.
+    tie_groups_with_differing_rows: u64,
     reference: Option<String>,
     reference_crc32c: Option<u32>,
     identical_to_reference: Option<bool>,
+    /// When not identical: row-by-row comparison with the reference.
+    reference_rows: Option<u64>,
+    sort_keys_equal_to_reference_row_by_row: Option<bool>,
+    rows_at_different_positions_than_reference: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -167,6 +207,8 @@ struct Report {
     output_file_bytes: u64,
     decoded_batches: usize,
     merge_function: &'static str,
+    arm: String,
+    stream_stats: Option<stream_merge::StreamStats>,
     phases: Vec<Phase>,
     checks: Checks,
     total_seconds: f64,
@@ -279,35 +321,77 @@ impl PhaseClock {
     }
 }
 
-/// Check the merged file: length and CRC, full decode, row count, and the
-/// sort order `segment::sort_batch` declares (the signal's sort columns,
-/// ascending, nulls first).
+/// CRC-check a Parquet file and stream its batches (64K rows).
+fn for_each_batch(
+    path: &std::path::Path,
+    crc: Option<u32>,
+    mut f: impl FnMut(&RecordBatch) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let bytes = bytes::Bytes::from(std::fs::read(path)?);
+    if let Some(crc) = crc {
+        anyhow::ensure!(
+            crc32c::crc32c(&bytes) == crc,
+            "checksum mismatch in {}",
+            path.display()
+        );
+    }
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)?
+        .with_batch_size(64 * 1024)
+        .build()?;
+    for b in reader {
+        f(&b?)?;
+    }
+    Ok(())
+}
+
+/// Encoder of whole rows (every column) for value comparison.
+fn full_row_converter(signal: Signal) -> anyhow::Result<RowConverter> {
+    let fields = signal
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| SortField::new(f.data_type().clone()))
+        .collect();
+    Ok(RowConverter::new(fields)?)
+}
+
+fn row_hashes(conv: &RowConverter, b: &RecordBatch) -> anyhow::Result<Vec<u128>> {
+    let rows = conv.convert_columns(b.columns())?;
+    Ok(rows
+        .iter()
+        .map(|r| xxhash_rust::xxh3::xxh3_128(r.as_ref()))
+        .collect())
+}
+
+/// Sorted multiset of full-row hashes of the inputs.
+fn input_row_multiset(signal: Signal, inputs: &[(PathBuf, u32)]) -> anyhow::Result<Vec<u128>> {
+    let conv = full_row_converter(signal)?;
+    let mut all = Vec::new();
+    for (p, crc) in inputs {
+        for_each_batch(p, Some(*crc), |b| {
+            all.extend(row_hashes(&conv, b)?);
+            Ok(())
+        })?;
+    }
+    all.sort_unstable();
+    Ok(all)
+}
+
+/// Check the merged file, streaming through it: length and CRC, row count,
+/// the sort order `segment::sort_batch` declares (the signal's sort columns,
+/// ascending, nulls first), trace-filter membership, full-row multiset
+/// against the inputs, and ties.
 fn check_output(
     signal: Signal,
     path: &std::path::Path,
     meta: &vraxelith_storage::SegmentMeta,
     input_rows: u64,
+    inputs: &[(PathBuf, u32)],
 ) -> anyhow::Result<Checks> {
     let file = std::fs::File::open(path)?;
     let length_and_crc_match =
         segment::verify_open_file(&file, path, meta.file_bytes, meta.file_crc32c).is_ok();
-    let batches = segment::read_parquet_verified(path, meta.file_crc32c)?;
-    let decoded_rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
     let cols = signal.sort_columns();
-    let schema = signal.schema();
-    let fields = cols
-        .iter()
-        .map(|c| {
-            let f = schema.field_with_name(c)?;
-            Ok(SortField::new_with_options(
-                f.data_type().clone(),
-                SortOptions {
-                    descending: false,
-                    nulls_first: true,
-                },
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
     let filter = match (&meta.trace_filter_path, meta.trace_filter_crc32c) {
         (Some(p), crc) => {
             let fp = path
@@ -318,39 +402,65 @@ fn check_output(
         }
         _ => None,
     };
+    let key_conv = stream_merge::sort_converter(signal)?;
+    let row_conv = full_row_converter(signal)?;
+    let mut decoded_rows = 0u64;
     let mut trace_ids_checked = 0u64;
+    let mut trace_hashes: Vec<u64> = Vec::new();
     let mut filter_ok = true;
-    if let Some(f) = &filter {
-        for b in &batches {
-            if let Some(col) = b.column_by_name("trace_id") {
-                use arrow::array::AsArray;
-                for id in col.as_string::<i32>().iter().flatten() {
-                    trace_ids_checked += 1;
-                    if !f.may_contain(id) {
-                        filter_ok = false;
-                    }
+    let mut sorted = true;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut out_hashes: Vec<u128> = Vec::new();
+    let (mut tie_groups, mut rows_in_ties, mut differing) = (0u64, 0u64, 0u64);
+    let mut group: Vec<u128> = Vec::new();
+    let mut close_group = |g: &mut Vec<u128>| {
+        if g.len() >= 2 {
+            tie_groups += 1;
+            rows_in_ties += g.len() as u64;
+            if g.iter().any(|h| *h != g[0]) {
+                differing += 1;
+            }
+        }
+        g.clear();
+    };
+    for_each_batch(path, Some(meta.file_crc32c), |b| {
+        decoded_rows += b.num_rows() as u64;
+        if let Some(f) = &filter
+            && let Some(col) = b.column_by_name("trace_id")
+        {
+            use arrow::array::AsArray;
+            for id in col.as_string::<i32>().iter().flatten() {
+                trace_ids_checked += 1;
+                trace_hashes.push(segment::trace_id_hash(id));
+                if !f.may_contain(id) {
+                    filter_ok = false;
                 }
             }
         }
-    }
-    let conv = RowConverter::new(fields)?;
-    let mut prev: Option<Vec<u8>> = None;
-    let mut sorted = true;
-    for b in &batches {
-        let arrays = cols
-            .iter()
-            .map(|c| b.column_by_name(c).cloned().context("sort column"))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let rows = conv.convert_columns(&arrays)?;
-        for r in rows.iter() {
-            if let Some(p) = &prev
-                && p.as_slice() > r.as_ref()
-            {
-                sorted = false;
+        let keys = stream_merge::sort_keys(&key_conv, signal, b)?;
+        let hashes = row_hashes(&row_conv, b)?;
+        for (r, h) in keys.iter().zip(&hashes) {
+            match &prev {
+                Some(p) if p.as_slice() > r.as_ref() => sorted = false,
+                Some(p) if p.as_slice() == r.as_ref() => {}
+                _ => close_group(&mut group),
             }
+            group.push(*h);
             prev = Some(r.as_ref().to_vec());
         }
-    }
+        out_hashes.extend(hashes);
+        Ok(())
+    })?;
+    close_group(&mut group);
+    trace_hashes.sort_unstable();
+    trace_hashes.dedup();
+    out_hashes.sort_unstable();
+    let duplicate_rows = out_hashes.len() as u64 - {
+        let mut d = out_hashes.clone();
+        d.dedup();
+        d.len() as u64
+    };
+    let in_hashes = input_row_multiset(signal, inputs)?;
     Ok(Checks {
         output_path: path.display().to_string(),
         output_crc32c: meta.file_crc32c,
@@ -360,9 +470,42 @@ fn check_output(
         sorted_by: cols.iter().map(|c| c.to_string()).collect(),
         sort_order_holds: sorted,
         trace_ids_checked,
+        distinct_trace_ids: trace_hashes.len() as u64,
         trace_filter_has_all_ids: filter.as_ref().map(|_| filter_ok),
+        trace_filter_bytes: filter.as_ref().map(|f| f.size_bytes() as u64),
+        full_rows_equal_inputs: in_hashes == out_hashes,
+        duplicate_rows,
+        tie_groups,
+        rows_in_tie_groups: rows_in_ties,
+        tie_groups_with_differing_rows: differing,
         ..Default::default()
     })
+}
+
+/// Row-by-row comparison of two sorted segment files: whether the sort keys
+/// agree at every position, and how many positions hold different rows.
+fn compare_with_reference(
+    signal: Signal,
+    out: &std::path::Path,
+    reference: &std::path::Path,
+) -> anyhow::Result<(u64, bool, u64)> {
+    let key_conv = stream_merge::sort_converter(signal)?;
+    let row_conv = full_row_converter(signal)?;
+    let collect = |p: &std::path::Path| -> anyhow::Result<(Vec<u64>, Vec<u128>)> {
+        let (mut k, mut h) = (Vec::new(), Vec::new());
+        for_each_batch(p, None, |b| {
+            let keys = stream_merge::sort_keys(&key_conv, signal, b)?;
+            k.extend(keys.iter().map(|r| xxhash_rust::xxh3::xxh3_64(r.as_ref())));
+            h.extend(row_hashes(&row_conv, b)?);
+            Ok(())
+        })?;
+        Ok((k, h))
+    };
+    let (ka, ha) = collect(out)?;
+    let (kb, hb) = collect(reference)?;
+    anyhow::ensure!(ha.len() == hb.len(), "row counts differ from the reference");
+    let moved = ha.iter().zip(&hb).filter(|(a, b)| a != b).count() as u64;
+    Ok((ha.len() as u64, ka == kb, moved))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -448,28 +591,56 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(args.scratch.join(rel_dir))?;
     let mut clock = PhaseClock::start();
     let mut n_batches = 0;
-    let meta = merge_segment_files(
-        &args.scratch,
-        rel_dir,
-        1,
-        signal,
-        0,
-        &paths,
-        &opts,
-        cap.output_level,
-        0,
-        0,
-        &mut |phase| match phase {
-            MergePhase::Decoded(b) => {
-                n_batches = b.len();
-                clock.close("decode", arrow_bytes(b));
-            }
-            MergePhase::Concatenated(b) => clock.close("concat", b.get_array_memory_size() as u64),
-            MergePhase::Sorted(b) => clock.close("sort", b.get_array_memory_size() as u64),
-            MergePhase::Written(_) => clock.close("write", 0),
-            MergePhase::Filtered => clock.close("filter", 0),
-        },
-    )?;
+    let mut stream_stats = None;
+    let meta = match args.arm.as_str() {
+        "production" => merge_segment_files(
+            &args.scratch,
+            rel_dir,
+            1,
+            signal,
+            0,
+            &paths,
+            &opts,
+            cap.output_level,
+            0,
+            0,
+            &mut |phase| match phase {
+                MergePhase::Decoded(b) => {
+                    n_batches = b.len();
+                    clock.close("decode", arrow_bytes(b));
+                }
+                MergePhase::Concatenated(b) => {
+                    clock.close("concat", b.get_array_memory_size() as u64)
+                }
+                MergePhase::Sorted(b) => clock.close("sort", b.get_array_memory_size() as u64),
+                MergePhase::Written(_) => clock.close("write", 0),
+                MergePhase::Filtered => clock.close("filter", 0),
+            },
+        )?,
+        "streaming" => {
+            let mut st = stream_merge::StreamStats::default();
+            let meta = stream_merge::merge_streaming(
+                &args.scratch,
+                rel_dir,
+                1,
+                signal,
+                0,
+                &paths,
+                &opts,
+                cap.output_level,
+                0,
+                0,
+                args.batch_rows,
+                &mut st,
+            )?;
+            n_batches = st.input_batches as usize;
+            clock.close("stream_merge", 0);
+            eprintln!("stream stats: {st:?}");
+            stream_stats = Some(st);
+            meta
+        }
+        a => anyhow::bail!("unknown --arm {a}"),
+    };
     let total = t0.elapsed().as_secs_f64();
     phases
         .lock()
@@ -487,23 +658,36 @@ fn main() -> anyhow::Result<()> {
     // Checks (not measured).
     let input_rows: u64 = cap.inputs.iter().map(|i| i.rows).sum();
     let out_path = args.scratch.join(&meta.path);
-    let mut checks = check_output(signal, &out_path, &meta, input_rows)?;
+    let mut checks = check_output(signal, &out_path, &meta, input_rows, &paths)?;
     if let Some(r) = &args.reference {
         let a = std::fs::read(&out_path)?;
         let b = std::fs::read(r)?;
         checks.reference = Some(r.display().to_string());
         checks.reference_crc32c = Some(crc32c::crc32c(&b));
         checks.identical_to_reference = Some(a == b);
+        if a != b {
+            let (n, keys_equal, moved) = compare_with_reference(signal, &out_path, r)?;
+            checks.reference_rows = Some(n);
+            checks.sort_keys_equal_to_reference_row_by_row = Some(keys_equal);
+            checks.rows_at_different_positions_than_reference = Some(moved);
+        }
     }
     eprintln!(
-        "checks: length+crc {} rows {} (equal {}) sorted {} filter has all {} trace ids {:?} identical to reference {:?}",
+        "checks: length+crc {} rows {} (equal {}) sorted {} full rows equal inputs {} ties {} groups ({} rows, {} differing) filter has all {:?} ({} ids, {} distinct) identical to reference {:?} keys equal {:?} moved {:?}",
         checks.length_and_crc_match,
         checks.decoded_rows,
         checks.rows_equal_input,
         checks.sort_order_holds,
-        checks.trace_ids_checked,
+        checks.full_rows_equal_inputs,
+        checks.tie_groups,
+        checks.rows_in_tie_groups,
+        checks.tie_groups_with_differing_rows,
         checks.trace_filter_has_all_ids,
-        checks.identical_to_reference
+        checks.trace_ids_checked,
+        checks.distinct_trace_ids,
+        checks.identical_to_reference,
+        checks.sort_keys_equal_to_reference_row_by_row,
+        checks.rows_at_different_positions_than_reference,
     );
     let written_bytes = meta.file_bytes;
     let output_rows = meta.rows;
@@ -527,7 +711,13 @@ fn main() -> anyhow::Result<()> {
         output_rows,
         output_file_bytes: written_bytes,
         decoded_batches: n_batches,
-        merge_function: "vraxelith_storage::merge_segment_files",
+        merge_function: if args.arm == "streaming" {
+            "stream_merge::merge_streaming (benchmark only)"
+        } else {
+            "vraxelith_storage::merge_segment_files"
+        },
+        arm: args.arm.clone(),
+        stream_stats,
         checks,
         peak_live_heap_mb: peak_live,
         peak_rss_mb: peak_rss_merge,

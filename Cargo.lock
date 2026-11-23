@@ -4047,6 +4047,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow",
+ "bytes",
  "clap",
  "crc32c",
  "datafusion",
@@ -4064,6 +4065,7 @@ dependencies = [
  "vraxelith-query",
  "vraxelith-storage",
  "vraxelith-wal",
+ "xorf",
  "xxhash-rust",
 ]
 
