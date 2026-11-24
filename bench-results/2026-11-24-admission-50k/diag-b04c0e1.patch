@@ -1,0 +1,338 @@
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index 351e37b..79ac22b 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -618,10 +618,11 @@ impl Engine {
+     /// Insert into the active memtable; returns whether a flush should be triggered.
+     fn insert_mem(&self, key: StreamKey, seq: u64, batch: RecordBatch) -> bool {
+         let mut st = self.state.write();
+-        let sm = st.mem.entry(key).or_default();
++        let sm = st.mem.entry(key.clone()).or_default();
+         let added = sm.active.push(seq, batch);
+         let freeze = sm.active.bytes >= self.cfg.memtable_flush_bytes;
+         if freeze {
++            crate::events::record("memtable_due_size", &key, sm.active.bytes as u64);
+             sm.freeze();
+         }
+         st.mem_bytes += added;
+@@ -689,7 +690,10 @@ impl Engine {
+         }
+         let payload_len = payload.len() as u64;
+         let pending = {
++            let wait = std::time::Instant::now();
+             let _order = self.ingest_order.lock().await;
++            crate::events::ORDER_WAIT.record_since(wait);
++            let hold = std::time::Instant::now();
+             self.check_writable()?;
+             // Final admission. Memtable inserts happen only under this lock,
+             // so buffered bytes cannot grow between this check and the insert
+@@ -708,12 +712,15 @@ impl Engine {
+             if self.insert_mem(StreamKey::new(tenant, signal), pending.seq(), conv.batch) {
+                 self.flush_needed.notify_one();
+             }
++            crate::events::ORDER_HOLD.record_since(hold);
+             pending
+         };
++        let wait = std::time::Instant::now();
+         let seq = pending
+             .wait()
+             .await
+             .map_err(|e| self.set_fatal(format!("WAL commit failed: {e}")))?;
++        crate::events::COMMIT_WAIT.record_since(wait);
+         self.counters
+             .ingested_rows
+             .fetch_add(outcome.accepted, Ordering::Relaxed);
+@@ -770,8 +777,12 @@ impl Engine {
+     /// Freeze memtables that are due (or all, if `force`), then flush every
+     /// frozen memtable. Returns the number of segments written.
+     pub async fn flush(&self, force: bool) -> Result<usize> {
++        crate::events::record("flush_lock_wait", "", force as u64);
+         let mut manifest = self.manifest.lock().await;
+-        self.flush_locked(&mut manifest, force).await
++        crate::events::record("flush_lock_acquired", "", 0);
++        let r = self.flush_locked(&mut manifest, force).await;
++        crate::events::record("flush_round_end", "", *r.as_ref().unwrap_or(&0) as u64);
++        r
+     }
+ 
+     async fn flush_locked(&self, manifest: &mut Manifest, force: bool) -> Result<usize> {
+@@ -783,6 +794,15 @@ impl Engine {
+             let mut work = Vec::new();
+             for (k, sm) in st.mem.iter_mut() {
+                 if force || self.active_due(&sm.active) {
++                    crate::events::record(
++                        if force {
++                            "memtable_due_forced"
++                        } else {
++                            "memtable_due_age_or_size"
++                        },
++                        k,
++                        sm.active.bytes as u64,
++                    );
+                     sm.freeze();
+                 }
+                 work.extend(sm.frozen.iter().map(|m| (k.clone(), m.clone())));
+@@ -806,6 +826,7 @@ impl Engine {
+         let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else {
+             return Ok(0);
+         };
++        crate::events::record("flush_work_start", key, mt.bytes as u64);
+         // Never persist rows whose WAL record is not durable.
+         self.wal
+             .wait_committed(max_seq)
+@@ -882,6 +903,7 @@ impl Engine {
+             .flushed_bytes
+             .fetch_add(bytes, Ordering::Relaxed);
+         tracing::debug!(stream = %key, rows, bytes, max_seq, "flushed memtable");
++        crate::events::record("flush_work_end", key, rows);
+         Ok(1)
+     }
+ 
+@@ -939,18 +961,25 @@ impl Engine {
+         if !self.cfg.compaction.enabled {
+             return Ok(round);
+         }
++        crate::events::record("compaction_lock_wait", "", 0);
+         let mut manifest = self.manifest.lock().await;
++        crate::events::record("compaction_lock_acquired", "", 0);
+         loop {
+             let Some((key, inputs)) = self.pick_compaction() else {
+                 break;
+             };
+             if yield_to_flush && round.merges > 0 && self.flush_due() {
+                 round.yielded = true;
++                crate::events::record("compaction_yield", "", round.merges as u64);
+                 break;
+             }
++            let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
++            crate::events::record("merge_start", &key, bytes_in);
+             self.merge(&mut manifest, &key, inputs).await?;
++            crate::events::record("merge_end", &key, 0);
+             round.merges += 1;
+         }
++        crate::events::record("compaction_round_end", "", round.merges as u64);
+         Ok(round)
+     }
+ 
+@@ -1266,6 +1295,11 @@ impl Engine {
+     /// Background maintenance loop: flush, compaction, retention. Runs until
+     /// [`Engine::shutdown`] is called.
+     pub async fn run_maintenance(self: Arc<Self>, tick: Duration) {
++        crate::events::record(
++            "diag_trim_order_trim_first",
++            "",
++            crate::events::trim_first() as u64,
++        );
+         let mut last_retention = Instant::now() - Duration::from_secs(3600);
+         let mut again = false;
+         loop {
+@@ -1336,7 +1370,10 @@ impl Engine {
+         if !(self.cfg.compaction.malloc_trim && alloc::TRIM_SUPPORTED) || self.stopping() {
+             return;
+         }
+-        if self.flush_due() {
++        // DIAGNOSTIC (ordering A/B): VRAXELITH_DIAG_TRIM_ORDER=trim_first
++        // skips the pre-trim flush (trim immediately after compaction).
++        if self.flush_due() && !crate::events::trim_first() {
++            crate::events::record("pre_trim_flush", "", 0);
+             #[cfg(feature = "failpoints")]
+             fail::fail_point!("maintenance-pre-trim-flush");
+             if let Err(e) = self.flush(false).await {
+@@ -1348,6 +1385,7 @@ impl Engine {
+         }
+         #[cfg(feature = "failpoints")]
+         fail::fail_point!("maintenance-before-malloc-trim");
++        crate::events::record("trim_start", "", 0);
+         let t = Instant::now();
+         let released = match tokio::task::spawn_blocking(alloc::malloc_trim).await {
+             Ok(r) => r,
+@@ -1357,6 +1395,7 @@ impl Engine {
+             }
+         };
+         let micros = t.elapsed().as_micros() as u64;
++        crate::events::record("trim_end", "", released as u64);
+         self.counters.malloc_trims.fetch_add(1, Ordering::Relaxed);
+         self.counters
+             .malloc_trim_micros
+diff --git a/crates/vraxelith-storage/src/events.rs b/crates/vraxelith-storage/src/events.rs
+new file mode 100644
+index 0000000..bb881cf
+--- /dev/null
++++ b/crates/vraxelith-storage/src/events.rs
+@@ -0,0 +1,164 @@
++//! DIAGNOSTIC ONLY (trim ordering A/B): timestamped flush, compaction and
++//! trim events, and a switch that restores the trim-first order. Applied as
++//! a patch in a disposable build; not production code.
++//!
++//! - `VRAXELITH_DIAG_EVENTS=PATH`: append one JSON line per event to PATH,
++//!   `t` in CLOCK_MONOTONIC seconds.
++//! - `VRAXELITH_DIAG_TRIM_ORDER=trim_first`: skip the pre-trim flush pass.
++//! - Ingest timers (admission A/B; definitions and histogram from the R-33
++//!   `diag.patch`): `order_wait` (waiting to acquire `ingest_order`),
++//!   `order_hold` (acquired until the memtable insert is done; includes the
++//!   final admission check where present), `commit_wait` (after releasing
++//!   the lock until the WAL commit is acknowledged). With
++//!   `VRAXELITH_DIAG_EVENTS` set, one `ingest_timers` line per second with
++//!   per-window sparse histograms, and one `slow_<timer>` event (value ns,
++//!   `t` at the end) for every sample of at least 50 ms.
++
++use std::fmt::Display;
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++
++static OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
++static TRIM: OnceLock<bool> = OnceLock::new();
++
++pub fn monotonic_s() -> f64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: clock_gettime writes into the provided timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
++}
++
++pub fn record(kind: &str, stream: impl Display, value: u64) {
++    let out = OUT.get_or_init(|| {
++        std::env::var_os("VRAXELITH_DIAG_EVENTS").map(|p| {
++            Mutex::new(
++                OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(p)
++                    .expect("open VRAXELITH_DIAG_EVENTS"),
++            )
++        })
++    });
++    if let Some(f) = out {
++        let line = serde_json::json!({
++            "t": monotonic_s(),
++            "kind": kind,
++            "stream": stream.to_string(),
++            "value": value,
++        });
++        let _ = writeln!(f.lock().unwrap(), "{line}");
++    }
++}
++
++/// Ordering A/B: `VRAXELITH_DIAG_TRIM_ORDER=trim_first` trims right after
++/// compaction, without the pre-trim flush pass.
++pub fn trim_first() -> bool {
++    *TRIM
++        .get_or_init(|| std::env::var("VRAXELITH_DIAG_TRIM_ORDER").is_ok_and(|v| v == "trim_first"))
++}
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::Instant;
++
++const SUB: usize = 4; // sub-buckets per power of two (about 19% resolution)
++const BUCKETS: usize = 64 * SUB;
++const SLOW_NS: u64 = 50_000_000;
++
++pub struct Timer {
++    name: &'static str,
++    count: AtomicU64,
++    sum: AtomicU64,
++    window_max: AtomicU64,
++    buckets: [AtomicU64; BUCKETS],
++}
++
++fn bucket(v: u64) -> usize {
++    if v < SUB as u64 {
++        return v as usize;
++    }
++    let p = 63 - v.leading_zeros() as usize;
++    let sub = ((v >> (p - 2)) & 3) as usize;
++    p * SUB + sub
++}
++
++impl Timer {
++    pub const fn new(name: &'static str) -> Self {
++        Timer {
++            name,
++            count: AtomicU64::new(0),
++            sum: AtomicU64::new(0),
++            window_max: AtomicU64::new(0),
++            buckets: [const { AtomicU64::new(0) }; BUCKETS],
++        }
++    }
++
++    pub fn record_since(&'static self, t: Instant) {
++        if OUT.get().is_some_and(|o| o.is_none()) {
++            return;
++        }
++        start_dumper();
++        let v = t.elapsed().as_nanos() as u64;
++        self.count.fetch_add(1, Relaxed);
++        self.sum.fetch_add(v, Relaxed);
++        self.window_max.fetch_max(v, Relaxed);
++        self.buckets[bucket(v)].fetch_add(1, Relaxed);
++        if v >= SLOW_NS {
++            record(&format!("slow_{}", self.name), "", v);
++        }
++    }
++}
++
++pub static ORDER_WAIT: Timer = Timer::new("order_wait");
++pub static ORDER_HOLD: Timer = Timer::new("order_hold");
++pub static COMMIT_WAIT: Timer = Timer::new("commit_wait");
++
++fn start_dumper() {
++    static STARTED: OnceLock<()> = OnceLock::new();
++    STARTED.get_or_init(|| {
++        record("ingest_timers_start", "", 0);
++        std::thread::spawn(|| {
++            let timers: [&'static Timer; 3] = [&ORDER_WAIT, &ORDER_HOLD, &COMMIT_WAIT];
++            let mut prev = vec![vec![0u64; BUCKETS + 2]; timers.len()];
++            loop {
++                std::thread::sleep(std::time::Duration::from_secs(1));
++                let mut obj = serde_json::Map::new();
++                for (i, tm) in timers.iter().enumerate() {
++                    let mut cur: Vec<u64> = tm.buckets.iter().map(|b| b.load(Relaxed)).collect();
++                    cur.push(tm.count.load(Relaxed));
++                    cur.push(tm.sum.load(Relaxed));
++                    let mut sparse = serde_json::Map::new();
++                    for (j, (c, p)) in cur[..BUCKETS].iter().zip(&prev[i][..BUCKETS]).enumerate() {
++                        if c > p {
++                            sparse.insert(j.to_string(), (c - p).into());
++                        }
++                    }
++                    obj.insert(
++                        tm.name.to_string(),
++                        serde_json::json!({
++                            "count": cur[BUCKETS] - prev[i][BUCKETS],
++                            "sum_ns": cur[BUCKETS + 1] - prev[i][BUCKETS + 1],
++                            "max_ns": tm.window_max.swap(0, Relaxed),
++                            "buckets": sparse,
++                        }),
++                    );
++                    prev[i] = cur;
++                }
++                if let Some(Some(f)) = OUT.get() {
++                    let line = serde_json::json!({
++                        "t": monotonic_s(),
++                        "kind": "ingest_timers",
++                        "stream": "",
++                        "value": 0,
++                        "timers": obj,
++                    });
++                    let _ = writeln!(f.lock().unwrap(), "{line}");
++                }
++            }
++        });
++    });
++}
+diff --git a/crates/vraxelith-storage/src/lib.rs b/crates/vraxelith-storage/src/lib.rs
+index f18b657..17c8d88 100644
+--- a/crates/vraxelith-storage/src/lib.rs
++++ b/crates/vraxelith-storage/src/lib.rs
+@@ -15,6 +15,7 @@
+ 
+ mod engine;
+ mod error;
++pub mod events;
+ pub mod manifest;
+ pub mod payload;
+ pub mod segment;
