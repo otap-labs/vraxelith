@@ -231,8 +231,11 @@ ingest(tenant, request):
   rows, rejected = convert(request, ingest_ns)     # validation; no I/O
   if rows empty: return partial-success(rejected)
   if memtable_bytes + size(rows) > hard_limit: return RESOURCE_EXHAUSTED (retryable)
+                                                   # early check, skips encoding
   payload = encode(tenant, ingest_ns, request)
   lock(ingest_order):                              # short critical section
+      if memtable_bytes + size(rows) > hard_limit: # final admission
+          return RESOURCE_EXHAUSTED (retryable)    # nothing written to the WAL
       pending = wal.submit(payload)                # assigns seq, enqueues
       memtable[tenant, signal].push(seq, rows)     # unsorted append
   wal_seq = await pending                          # group-committed fsync
@@ -247,6 +250,7 @@ sequenceDiagram
   participant M as Memtable
   H->>H: convert + validate (no I/O)
   H->>L: acquire
+  H->>H: final memtable admission check
   H->>W: submit(payload), assigns seq
   H->>M: push(seq, rows), unsorted
   H->>L: release
@@ -324,6 +328,14 @@ It makes two invariants hold at all times:
   been assigned is in some memtable. WAL truncation computes its safe point under the
   same lock, so it can never delete the only copy of a record that was assigned but not
   yet inserted.
+
+It also makes the memtable hard limit exact under concurrency: memtable inserts
+happen only under the lock, so the final admission check (with the converted
+batch size) and the insert see the same buffered bytes, apart from flushes, which
+only shrink them. Two requests that each fit, but not together, cannot both be
+admitted. A rejected request is not written to the WAL, so replay does not
+restore it. The check covers only buffered memtable bytes, not the temporary
+memory of decoding and conversion before it.
 
 The lock covers a channel send and a vector push - no I/O. So it is not a throughput
 bottleneck at the rates measured so far (see `BENCHMARKS.md`).
@@ -724,7 +736,7 @@ Tests per scenario:
 | Consumer | Bound | Config |
 |---|---|---|
 | WAL queue | `max(256 MiB, max_record)` bytes in flight | derived |
-| Memtables (hard limit) | Exceeding it -> retryable `RESOURCE_EXHAUSTED` | `storage.*` |
+| Memtables (hard limit) | Exceeding it -> retryable `RESOURCE_EXHAUSTED`; checked under `ingest_order`, exact under concurrency | `storage.*` |
 | Memtables (freeze) | Freeze at `memtable_flush_bytes` or `memtable_max_age` | `storage.*` |
 | Query operators | Per-query `FairSpillPool` | `query.memory_limit_bytes` |
 | Concurrent queries | Semaphore | `query.max_concurrent_queries` |

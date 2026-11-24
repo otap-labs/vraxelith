@@ -628,6 +628,21 @@ impl Engine {
         freeze
     }
 
+    /// Whether `batch_bytes` more fit under `memtable_hard_limit_bytes`;
+    /// otherwise a retryable `ResourceExhausted` (and a flush is requested).
+    fn admit_to_memtables(&self, batch_bytes: usize) -> Result<()> {
+        if self.state.read().mem_bytes + batch_bytes <= self.cfg.memtable_hard_limit_bytes {
+            return Ok(());
+        }
+        self.counters
+            .backpressure_rejections
+            .fetch_add(1, Ordering::Relaxed);
+        self.flush_needed.notify_one();
+        Err(Error::ResourceExhausted(
+            "memtable memory budget exceeded; retry later".into(),
+        ))
+    }
+
     /// Validate, persist, and buffer one OTLP request. Returns once accepted
     /// rows satisfy the WAL durability policy.
     pub async fn ingest(&self, tenant: &str, req: OtlpRequest) -> Result<IngestOutcome> {
@@ -652,15 +667,12 @@ impl Engine {
             return Ok(outcome);
         }
         let batch_bytes = segment::batch_bytes(&conv.batch);
-        if self.state.read().mem_bytes + batch_bytes > self.cfg.memtable_hard_limit_bytes {
-            self.counters
-                .backpressure_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            self.flush_needed.notify_one();
-            return Err(Error::ResourceExhausted(
-                "memtable memory budget exceeded; retry later".into(),
-            ));
-        }
+        // Early check: skip encoding a request that cannot fit now. The
+        // decision is made again below, under the ingest-order lock.
+        self.admit_to_memtables(batch_bytes)?;
+        // Tests: hold concurrent requests here, after the early check.
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("ingest-after-early-admission");
         let payload = IngestPayload {
             signal,
             tenant: tenant.to_string(),
@@ -679,6 +691,13 @@ impl Engine {
         let pending = {
             let _order = self.ingest_order.lock().await;
             self.check_writable()?;
+            // Final admission. Memtable inserts happen only under this lock,
+            // so buffered bytes cannot grow between this check and the insert
+            // below (flushes only shrink them): concurrent requests cannot both
+            // be admitted against the same room. A rejected request never
+            // reaches the WAL. No engine state lock is held across the WAL
+            // await.
+            self.admit_to_memtables(batch_bytes)?;
             let pending = match self.wal.submit(signal.as_u8(), payload).await {
                 Ok(p) => p,
                 Err(e @ vraxelith_wal::WalError::RecordTooLarge { .. }) => {

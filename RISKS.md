@@ -501,6 +501,14 @@ Short form. Full description and mitigation for each risk are in
     the pre-trim flush, with waits of at most 4.3 s against up to 22 s.
     Memory, CPU and latency were the same.
   - **Still open:** peak live memory in a round and process-wide budgeting.
+- **Memtable limit enforced under concurrent ingestion (2026-11-24, PLAN
+  step 13).** The early capacity check ran outside the ingest-order lock,
+  so concurrent requests that each fit could all be admitted and overshoot
+  `memtable_hard_limit_bytes`. The final check now runs under that lock
+  with the converted batch size, before WAL submission
+  (`tests/admission.rs`). This bounds only buffered memtable bytes: not
+  temporary decode/conversion allocations, query memory, or live merge
+  memory.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator

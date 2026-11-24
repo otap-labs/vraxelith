@@ -28,7 +28,7 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --all-features` | 110 tests pass |
+| `cargo test --workspace --all-features` | 126 tests pass |
 | `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
@@ -165,6 +165,9 @@ In `PLAN.md` order:
    wait fell from 17-19.5 to 10-16 s. A flush still waits for the merge
    already running (R-36)
    (`bench-results/2026-11-24-flush-priority-50k/`).
+   Step 13 started: the memtable hard limit is now enforced under
+   concurrent ingestion (final check under the ingest-order lock, before
+   WAL submission); memtable bytes only (R-28).
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.
