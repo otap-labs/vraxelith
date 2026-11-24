@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow::array::RecordBatch;
@@ -405,7 +405,9 @@ pub struct Engine {
     wal: Wal,
     state: RwLock<State>,
     /// Current manifest. The async mutex also serializes all maintenance work
-    /// (flush, compaction, retention, backup) that publishes manifests.
+    /// (flush, compaction, retention, backup) that publishes manifests. That
+    /// work runs on its own task ([`Engine::run_owned`]), so the guard is held
+    /// until it completes even if the caller is cancelled.
     manifest: tokio::sync::Mutex<Manifest>,
     manifest_version: AtomicU64,
     /// Held across sequence assignment and memtable insertion so that, for
@@ -418,6 +420,8 @@ pub struct Engine {
     counters: Counters,
     /// Exclusive lock on the data directory, held for the engine's lifetime.
     _lock: fs::File,
+    /// This engine, for spawning work that must outlive a cancelled caller.
+    this: Weak<Engine>,
 }
 
 impl Engine {
@@ -508,7 +512,8 @@ impl Engine {
         let (wal, wal_report) = Wal::open(wcfg)?;
         info.wal_truncated_bytes = wal_report.truncated_bytes;
 
-        let engine = Arc::new(Engine {
+        let engine = Arc::new_cyclic(|this| Engine {
+            this: this.clone(),
             manifest_version: AtomicU64::new(manifest.version),
             cfg,
             wal,
@@ -780,11 +785,40 @@ impl Engine {
         }
     }
 
+    /// Run manifest-locked work `op` on its own task and wait for it.
+    ///
+    /// Flush, compaction, retention and backup hold the manifest lock across
+    /// awaits on blocking workers that write segment files or the manifest,
+    /// and update in-memory state after them. If the caller's future were
+    /// dropped at such an await, the guard would be released while the worker
+    /// still runs: a later flush could take the same segment id and the worker
+    /// would overwrite its published file, or two manifest stores could
+    /// interleave. On its own task the work cannot be cancelled by the caller
+    /// (dropping the caller only detaches it), so the lock is released only
+    /// once the work, including its in-memory updates, is complete.
+    async fn run_owned<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: FnOnce(Arc<Engine>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let this = self
+            .this
+            .upgrade()
+            .ok_or_else(|| Error::Fatal("storage engine dropped".into()))?;
+        tokio::spawn(op(this))
+            .await
+            .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
+    }
+
     /// Freeze memtables that are due (or all, if `force`), then flush every
     /// frozen memtable. Returns the number of segments written.
     pub async fn flush(&self, force: bool) -> Result<usize> {
-        let mut manifest = self.manifest.lock().await;
-        self.flush_locked(&mut manifest, force).await
+        self.run_owned(move |e| async move {
+            let mut manifest = e.manifest.lock().await;
+            e.flush_locked(&mut manifest, force).await
+        })
+        .await
     }
 
     async fn flush_locked(&self, manifest: &mut Manifest, force: bool) -> Result<usize> {
@@ -945,7 +979,8 @@ impl Engine {
 
     /// Run one round of size-tiered compaction. Returns the number of merges.
     pub async fn compact(&self) -> Result<usize> {
-        Ok(self.compact_round(false).await?.merges)
+        self.run_owned(|e| async move { Ok(e.compact_round(false).await?.merges) })
+            .await
     }
 
     /// Merge eligible groups, holding the manifest lock, until none is left.
@@ -1080,6 +1115,11 @@ impl Engine {
 
     /// Drop segments entirely older than their signal's retention, as of `now_ns`.
     pub async fn apply_retention(&self, now_ns: i64) -> Result<usize> {
+        self.run_owned(move |e| async move { e.apply_retention_owned(now_ns).await })
+            .await
+    }
+
+    async fn apply_retention_owned(&self, now_ns: i64) -> Result<usize> {
         let mut manifest = self.manifest.lock().await;
         let expired: Vec<(StreamKey, Arc<SegmentHandle>)> = {
             let st = self.state.read();
@@ -1203,6 +1243,12 @@ impl Engine {
     /// contains every write acknowledged before this call. The copy is a valid
     /// data directory.
     pub async fn backup(&self, dest: &Path) -> Result<Manifest> {
+        let dest = dest.to_path_buf();
+        self.run_owned(move |e| async move { e.backup_owned(&dest).await })
+            .await
+    }
+
+    async fn backup_owned(&self, dest: &Path) -> Result<Manifest> {
         if dest.exists() {
             return Err(Error::InvalidArgument(format!(
                 "backup destination {} already exists",
@@ -1324,7 +1370,10 @@ impl Engine {
             tracing::error!(error = %e, "flush failed");
             return MaintenancePass::FlushFailed;
         }
-        match self.compact_round(true).await {
+        match self
+            .run_owned(|e| async move { e.compact_round(true).await })
+            .await
+        {
             Ok(round) => {
                 if round.merges > 0 {
                     self.after_compaction().await;

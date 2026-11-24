@@ -1167,3 +1167,137 @@ fn wal_reclamation_faults_are_fatal_and_lose_nothing() {
         assert_eq!(reopened[0], new_start, "{fp}: {reopened:?}");
     }
 }
+
+/// Cancelling `compact()` while its blocking worker is paused at
+/// `pause_at` (before the merge output is written, or before the merge's
+/// manifest rename), then starting a flush of the same stream, then
+/// releasing the worker. Serialization (the manifest lock) must not be
+/// released while that worker can still write or publish: the flush must
+/// wait, segment ids must not collide, the manifest must load (checksum),
+/// `verify` must pass, and the exact acknowledged rows (a multiset, so
+/// duplicates count) must be present before and after reopening.
+fn cancelled_compaction_then_flush(pause_at: &str, via_maintenance: bool) {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const BOUND: Duration = Duration::from_secs(10);
+
+    let d = tempfile::tempdir().unwrap();
+    // Compaction runs on its own runtime so that, after the test, shutting
+    // it down waits (bounded) for any blocking worker left behind.
+    let rt_c = rt();
+    let rt = rt();
+    let cfg = config(d.path());
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    rt.block_on(async {
+        // Three flushed segments in one partition (eligible), then rows of
+        // the same stream that only the later flush persists.
+        for i in 1..=4 {
+            let r = synth::logs_request(i, 1, 50, BASE, 10_000_000_000);
+            model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            if i < 4 {
+                engine.flush(true).await.unwrap();
+            }
+        }
+    });
+    model.check(&engine);
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let armed = AtomicBool::new(true);
+    fail::cfg_callback(pause_at, move || {
+        if armed.swap(false, SeqCst) {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(BOUND)
+                .expect("never released");
+        }
+    })
+    .unwrap();
+
+    let e = engine.clone();
+    // The server aborts its maintenance task on shutdown, so both entry
+    // points are cancelled the same way.
+    let compaction = rt_c.spawn(async move {
+        if via_maintenance {
+            e.maintenance_pass().await;
+            Ok(0)
+        } else {
+            e.compact().await
+        }
+    });
+    entered_rx
+        .recv_timeout(BOUND)
+        .expect("merge worker never paused");
+    compaction.abort();
+    let cancelled = rt_c.block_on(async { tokio::time::timeout(BOUND, compaction).await });
+    assert!(
+        cancelled
+            .expect("cancel timed out")
+            .unwrap_err()
+            .is_cancelled()
+    );
+
+    let e = engine.clone();
+    let flush = rt.spawn(async move { e.flush(true).await });
+    // While the worker is paused the flush must not get through.
+    std::thread::sleep(Duration::from_millis(500));
+    let flushed_while_paused = flush.is_finished();
+    release_tx.send(()).unwrap();
+    let flushed = rt
+        .block_on(async { tokio::time::timeout(BOUND, flush).await })
+        .expect("flush did not settle")
+        .unwrap();
+    // Settle any worker left behind by the cancelled caller (bounded).
+    rt_c.shutdown_timeout(BOUND);
+    fail::remove(pause_at);
+    assert!(
+        !flushed_while_paused,
+        "{pause_at}: the flush ran while the cancelled compaction's worker was paused \
+         (serialization released)"
+    );
+    flushed.unwrap();
+
+    let manifest = Manifest::load(d.path()).unwrap().unwrap();
+    let ids: Vec<u64> = manifest.all_segments().map(|s| s.id).collect();
+    let unique: HashSet<u64> = ids.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        ids.len(),
+        "{pause_at}: duplicate segment ids {ids:?}"
+    );
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{pause_at}: {:?}", report.errors);
+    model.check(&engine);
+    drop(engine);
+    let (engine, info) = rt.block_on(Engine::open(cfg)).unwrap();
+    assert_eq!(info.wal_records_replayed, 0, "{pause_at}");
+    model.check(&engine);
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{pause_at}: {:?}", report.errors);
+}
+
+#[test]
+fn cancelled_compaction_cannot_overwrite_a_later_flush() {
+    let _scenario = fail::FailScenario::setup();
+    cancelled_compaction_then_flush("compaction-before-write", false);
+}
+
+#[test]
+fn cancelled_maintenance_compaction_cannot_overwrite_a_later_flush() {
+    let _scenario = fail::FailScenario::setup();
+    cancelled_compaction_then_flush("compaction-before-write", true);
+}
+
+#[test]
+fn cancelled_compaction_publication_cannot_race_a_later_flush() {
+    let _scenario = fail::FailScenario::setup();
+    cancelled_compaction_then_flush("manifest-before-rename", false);
+}

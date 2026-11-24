@@ -703,6 +703,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F27 | A required WAL segment (at or after the recorded start) deleted or lost, later segments and `SYNCED` intact | Records of that segment gone | Startup refuses with a corruption error naming the segment, before any change; every file kept |
 | F28 | Crash during WAL reclamation: after the new start is durable, before or part-way through unlinking | Segments below the recorded start remain | Startup removes them as leftovers; every needed record is at or after the start |
 | F29 | WAL reclamation cannot record the new start (write or `fdatasync` of `SYNCED` fails) | Nothing unlinked; slot possibly written | WAL poisoned -> engine read-only (1); restart recovers with either start |
+| F30 | Caller of flush, compaction (or the maintenance task), retention or backup cancelled while a blocking worker writes a segment or the manifest | Worker still running | The operation continues on its own task and keeps the manifest lock until it completes; later operations wait; no segment id is reused |
 
 (1) Restart recovers from disk.
 
@@ -745,6 +746,7 @@ Tests per scenario:
 | F27 | `crash.rs` `missing_first_wal_segment_with_unflushed_records_is_refused` (review's case), `missing_needed_wal_segment_below_manifest_max_seq_is_refused` (two streams; with `MANIFEST.tmp`, a WAL temp file and an orphan segment left in place), control `legitimately_reclaimed_wal_prefix_opens_with_every_row`; `manifest_max_seq_beyond_the_wal_does_not_move_its_start`; `vraxelith-wal` `version_1_watermark_adopts_its_first_segment_and_records_it`, `missing_empty_start_segment_is_recreated_only_if_nothing_was_synced_in_it` |
 | F28 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoints `wal-reclaim-before-unlink`, `wal-reclaim-after-unlink`) |
 | F29 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoint `wal-watermark-sync`); `vraxelith-wal` `stale_and_equal_reclaim_requests_are_no_ops`, `rotation_after_reclaim_keeps_the_recorded_start` |
+| F30 | `crash.rs` `cancelled_compaction_cannot_overwrite_a_later_flush`, `cancelled_maintenance_compaction_cannot_overwrite_a_later_flush` (paused before the merge output write), `cancelled_compaction_publication_cannot_race_a_later_flush` (paused before the manifest rename) |
 
 ## 8. Concurrency model
 
@@ -756,7 +758,13 @@ Tests per scenario:
 | **Queries** | Take a snapshot and never block ingestion (3) |
 
 1. Held only for in-memory updates (never across I/O).
-2. Their I/O runs on Tokio's blocking pool.
+2. Their I/O runs on Tokio's blocking pool. Each operation runs on its own task
+   (`Engine::run_owned`), which owns the manifest guard until the operation is complete:
+   its blocking workers have finished writing segment files or the manifest, and the
+   in-memory state matches what was published. Cancelling the caller (a dropped future,
+   an aborted maintenance task) only detaches it. Before, a cancelled `compact()` released
+   the lock while its merge worker kept running; a later flush of the same stream took
+   the same segment id, and the worker then overwrote the flushed file (RISKS R-38).
 3. Memtable batches are `Arc`-shared Arrow arrays; segments are `Arc` handles.
 
 ## 9. Memory bounds

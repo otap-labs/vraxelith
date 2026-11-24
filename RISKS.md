@@ -23,7 +23,7 @@ Contents:
 | Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36, R-37 |
 | Mitigated | R-03, R-08, R-15, R-30, R-35 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
-| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34 |
+| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34, R-38 |
 
 ## Risk register
 
@@ -69,6 +69,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
 | [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
 | [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST` or a lost first unreclaimed WAL segment silently lost acknowledged rows | Open (missing `MANIFEST` and missing WAL prefix fixed; loss of the whole `wal/` directory not detected) |
+| [R-38](#r-38) | Cancelling a maintenance caller released the manifest lock while its worker still ran | A cancelled compaction's merge overwrote a segment a later flush had published (wrong file under a valid manifest entry) | **Resolved** |
 | [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
 
 ## Details
@@ -864,3 +865,36 @@ Short form. Full description and mitigation for each risk are in
   `wal/` (for example in the manifest). Missing or truncated segment files
   that the manifest references are already refused (size check at
   startup).
+
+### R-38
+
+- **Risk:** flush, compaction, retention and backup hold the manifest
+  mutex across awaits on blocking workers that write segment files or the
+  manifest. Dropping the caller's future at such an await (a cancelled
+  `compact()`, or the server aborting its maintenance task) released the
+  mutex while the worker kept running.
+- **Found (2026-11-24, on `b1af5e3`):** `compact()` cancelled while its
+  merge worker was paused before writing its output; a flush of the same
+  stream then took the lock at once, reused the same `next_segment_id`,
+  and published segment 4; the released worker then renamed its merge
+  output over that file. `verify` reported "segment 4 has more than 18572
+  bytes, manifest says 13668" (startup would refuse it). Paused before the
+  merge's manifest rename instead, the flush also ran while the worker was
+  paused (serialization released), but in that interleaving rows and the
+  manifest checksum survived: the stale in-memory manifest rolled the
+  merge back and the worker's late rename found no `MANIFEST.tmp`.
+- **Resolution:** each of these operations runs on its own task
+  (`Engine::run_owned`), which owns the manifest guard until the operation
+  completes, including its in-memory updates. A cancelled caller only
+  detaches. Residual: shutting down the Tokio runtime itself still cancels
+  such a task at its next await; nothing else can then run on that runtime.
+- **Tests:** `crates/vraxelith-storage/tests/crash.rs`
+  `cancelled_compaction_cannot_overwrite_a_later_flush`,
+  `cancelled_maintenance_compaction_cannot_overwrite_a_later_flush`,
+  `cancelled_compaction_publication_cannot_race_a_later_flush`: pause the
+  worker with a failpoint, abort the caller, start a flush, check that it
+  does not complete while the worker is paused, release, wait (bounded)
+  for both, then check unique segment ids, the manifest checksum, `verify`,
+  and the exact acknowledged rows (multiset) before and after reopening.
+  All three fail without the fix (removing only the maintenance wrapper
+  fails the maintenance variant).
