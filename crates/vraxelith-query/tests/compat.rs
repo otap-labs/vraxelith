@@ -123,9 +123,17 @@ fn current_build_reads_a_schema_v2_database_written_by_aa1cc07() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("db");
     copy_dir(&fixtures().join("v2-aa1cc07"), &dir);
+    // aa1cc07 wrote version 1 watermark slots, which do not record the start
+    // of the log (RISKS R-37); the first open adopts it and writes version 2.
+    let slot_magics = |dir: &Path| {
+        let b = std::fs::read(dir.join("wal/SYNCED")).unwrap();
+        [b[0..8].to_vec(), b[4096..4104].to_vec()]
+    };
+    assert!(!slot_magics(&dir).iter().any(|m| m == b"VRXSYNC2"));
     let rt = rt();
     rt.block_on(async {
         let (engine, info) = Engine::open(EngineConfig::new(&dir)).await.unwrap();
+        assert!(slot_magics(&dir).iter().any(|m| m == b"VRXSYNC2"));
         assert!(info.segments > 0, "fixture has flushed segments");
         assert!(
             info.wal_records_replayed > 0,

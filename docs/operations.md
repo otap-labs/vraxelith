@@ -163,15 +163,21 @@ echo -n "$KEY" | vraxelith hash-key    # sha256 of an existing key
   MANIFEST            checksummed JSON: live segments, table schema version
   wal/
     <seq>.wal         WAL segments, named by their first sequence number
-    SYNCED            synced watermark (8 KiB)
+    SYNCED            synced watermark and start of the log (8 KiB)
   segments/<tenant>/<signal>/
     <id>.parquet      immutable segments
     <id>.tfilter      trace-id filter sidecars (spans, logs)
 ```
 
-* `wal/SYNCED` records how far the active WAL segment is known to be fsynced.
+* `wal/SYNCED` records how far the active WAL segment is known to be fsynced,
+  and where the required log starts (the first WAL file that must exist).
   On startup it separates a torn tail of never-acknowledged writes (truncated)
-  from damage to acknowledged records (startup refused).
+  from damage to acknowledged records (startup refused), and a WAL prefix the
+  server reclaimed from one that was lost.
+* **Deleting WAL files is never safe.** A missing WAL file at or after the
+  recorded start fails startup with every file left in place (RISKS R-37).
+  WAL files below the start are leftovers of an interrupted cleanup and are
+  removed on startup.
 * Recovery is conservative: if it cannot prove that discarded data was never
   acknowledged, startup fails instead of truncating.
   * Any damaged `SYNCED` slot (one or both): startup fails, even if the other
@@ -267,6 +273,17 @@ Audit events are logged on the `audit` target:
 **Rollback:** restore the backup taken in step 2 if the new version wrote
 newer formats.
 
+**WAL start record (2026-11-24, RISKS R-37):** builds from this change write
+version 2 `SYNCED` slots, which record the start of the log.
+
+* Upgrade: the first start of the new build adopts the first WAL file on disk
+  as the start (startup warning `the WAL start is not recorded ...`) and
+  records it. A WAL file lost **before** that first start cannot be
+  detected; afterwards a lost WAL file is refused.
+* Downgrade: an older build reads a version 2 slot as damaged and refuses to
+  start ("a written slot of the synced watermark is damaged"). Roll back by
+  restoring the backup from step 2 (`docs/compatibility.md`).
+
 ### Table schema version
 
 This build uses table schema version **2** (`SCHEMA_VERSION`). Version 2
@@ -304,7 +321,7 @@ previous build can still open it.
 |---|---|---|
 | WAL segment header | `format_version` (writes 2, reads 1..=2) | Yes (newer/unknown rejected; tested for WAL) |
 | WAL payload | `converter_version` | Yes (older -> `IncompatibleSchema`; newer/unknown -> corruption) |
-| WAL synced watermark (`wal/SYNCED`) | Magic `VRXSYNC1` per slot | Yes (any damaged slot -> refused; see [Recovery](#recovery-and-troubleshooting)) |
+| WAL synced watermark (`wal/SYNCED`) | Magic per slot: writes `VRXSYNC2` (with the start of the log), reads `VRXSYNC1` and `VRXSYNC2` | Yes (any damaged slot -> refused; see [Recovery](#recovery-and-troubleshooting)) |
 | Manifest envelope | `format_version` | Yes (newer rejected) |
 | Table schema (manifest) | `table_schema_version` (absent => 1) | Yes (reader rule above) |
 | Segment entries (manifest) | `schema_version` (absent => 1) | Recorded |
@@ -387,6 +404,11 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | Startup error `WAL corruption ... in <file>` (not the last file) | Media corruption in a sealed WAL segment | See (1) |
 | Startup error `WAL corruption in <last .wal file> ...: ... inside the synced region ...: acknowledged records are damaged` (or `... are missing`) | Acknowledged records in the last WAL file are damaged or truncated | See (4) |
 | Startup error `WAL corruption in .../wal/SYNCED ...: synced watermark refers to WAL segment N which does not exist` | The newest WAL file was deleted or lost | See (4) |
+| Startup error `WAL corruption in .../wal/<N>.wal ...: required WAL segment <N>.wal is missing: the log starts at sequence N ...` | A WAL file that still held unreclaimed records was deleted or lost (files left unchanged) | See (4) |
+| Startup error `WAL corruption in .../wal ...: the log ends at sequence X and still holds unreclaimed records ..., but sequence numbers through Y are already in use` | Segments hold rows the WAL no longer reaches (possible with `wal_sync = "interval"`/`"never"` after an OS crash, R-32) | See (4) |
+| Startup error `WAL corruption in .../wal/SYNCED ...: a version 1 slot of the synced watermark is newer than a version 2 slot` | `SYNCED` replaced or damaged | See (5) |
+| Startup warning `the WAL start is not recorded ... adopting the first surviving segment` | First start after upgrading from a build without the WAL start record | None; recorded on this start |
+| Startup warning `removed WAL segments below the recorded start (interrupted reclamation)` | Crash while the server was removing reclaimed WAL files | None |
 | Startup error `WAL corruption in .../wal/SYNCED ...: a written slot of the synced watermark is damaged; recovery cannot prove which acknowledged WAL records exist` (or `... has the wrong length`) | Damaged `SYNCED` file (one or both slots): storage corruption | See (5) |
 | Startup error `WAL corruption in .../wal/SYNCED ...: the synced watermark is missing or was never written, but segment ... was written by a watermark-aware build and holds data ...` | `SYNCED` deleted, lost or zeroed | See (5) |
 | Startup warning `WAL segments predate the synced watermark (format version 1) ...` | Legacy WAL written before the watermark existed | None; `SYNCED` is created on open |

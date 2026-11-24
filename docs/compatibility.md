@@ -47,10 +47,29 @@ uncommitted compatibility tooling.
 | Old build | Current build opens the old database | Old build opens a current database |
 |---|---|---|
 | `4f3fb7b` (v1) | Refused: `IncompatibleSchema` ("holds segments with table schema version 1, but this build reads only version 2"). Directory byte-identical; the old build then reads exactly the same rows. | Refused: "WAL corruption ... unsupported WAL format version 2". Directory byte-identical. |
-| `aa1cc07` (v2) | Opens (3 segments, 3 WAL records replayed); reads exactly the old build's rows. | Opens; reads exactly the rows the current build reads. |
+| `aa1cc07` (v2) | Opens (3 segments, 3 WAL records replayed); reads exactly the old build's rows. | Opens; reads exactly the rows the current build reads. Since the WAL start record (below): refused, directory byte-identical. |
 
 Exact outputs: `NAME.rows.txt`, `NAME.current.txt` and `NAME.reverse.txt`
 next to each fixture.
+
+## WAL start record (2026-11-24, RISKS R-37)
+
+The R-37 fix writes version 2 `wal/SYNCED` slots (magic `VRXSYNC2`, with the
+start of the log). Rerun against `aa1cc07`, which writes version 1 slots:
+`COMPAT_REUSE_OLD=1 COMPAT_KEEP_FIXTURE=1 scripts/compat.sh aa1cc07 v2-aa1cc07`
+(the existing old build and the committed fixture; the current build was the
+R-37 working tree).
+
+| Direction | Result |
+|---|---|
+| Current build opens the `aa1cc07` database (version 1 slots) | Opens (3 segments, 3 WAL records replayed); reads exactly the old build's rows. The start is not recorded, so it adopts the first WAL segment and records it in a version 2 slot. A WAL prefix lost before this first open could not be detected. |
+| `aa1cc07` opens a database written by the current build | **Refused**: "WAL corruption in <copy>/wal/SYNCED at offset 0: a written slot of the synced watermark is damaged; recovery cannot prove which acknowledged WAL records exist". Directory byte-identical. Downgrade requires restoring a backup taken before the upgrade. |
+
+Before this change the reverse direction opened. Regression test without an
+old build: `current_build_reads_a_schema_v2_database_written_by_aa1cc07` now
+also checks that the first open writes a version 2 slot;
+`version_1_watermark_adopts_its_first_segment_and_records_it`
+(`vraxelith-wal`) covers adoption, including the undetectable earlier loss.
 
 The current-side checks are also regression tests that need no old build
 (`crates/vraxelith-query/tests/compat.rs`):

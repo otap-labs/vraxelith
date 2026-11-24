@@ -7,16 +7,27 @@
 //!
 //! `SYNCED` holds two slots, at offsets 0 and [`SLOT_STRIDE`], in separate
 //! 4 KiB blocks so one torn write cannot damage both. Each slot (little
-//! endian):
+//! endian; this build writes version 2 and reads both):
 //!
 //! | Bytes | Field |
 //! |---|---|
-//! | 0..8 | magic `VRXSYNC1` |
+//! | 0..8 | magic `VRXSYNC2` (version 1: `VRXSYNC1`) |
 //! | 8..16 | counter (incremented on every update) |
 //! | 16..24 | segment base sequence number |
 //! | 24..32 | synced byte offset within that segment |
 //! | 32..40 | last synced sequence number |
-//! | 40..44 | CRC32C of bytes 0..40 |
+//! | 40..48 | start base: the first WAL segment that must exist (version 2) |
+//! | 48..52 | CRC32C of bytes 0..48 (version 1: bytes 40..44, over 0..40) |
+//!
+//! The start base (RISKS R-37) records where the required log begins:
+//! every record with a smaller sequence number was reclaimed after the
+//! storage engine had made it durable elsewhere. Reclamation writes and
+//! syncs a slot with the new start *before* unlinking any segment, so
+//! recovery can tell a reclaimed prefix from a lost one. Version 1 slots
+//! (written before the start base existed) do not record it; recovery then
+//! adopts the first surviving segment and the next slot write records it.
+//! A version 1 slot that is newer than a version 2 slot cannot be produced
+//! by this build and counts as damage.
 //!
 //! Updates alternate slots (`counter % 2`); readers take the valid slot with
 //! the highest counter. An all-zero slot was never written. A slot that is
@@ -44,26 +55,34 @@ use std::path::{Path, PathBuf};
 use crate::error::{Result, WalError};
 
 pub const WATERMARK_FILE: &str = "SYNCED";
-const MAGIC: [u8; 8] = *b"VRXSYNC1";
-const SLOT_LEN: usize = 44;
+const MAGIC_V1: [u8; 8] = *b"VRXSYNC1";
+const MAGIC: [u8; 8] = *b"VRXSYNC2";
+const SLOT_LEN_V1: usize = 44;
+const SLOT_LEN: usize = 52;
 pub const SLOT_STRIDE: u64 = 4096;
 const FILE_LEN: u64 = 2 * SLOT_STRIDE;
 
 /// Everything up to `offset` bytes of segment `segment_base` (and every
-/// earlier segment) was synced; `last_seq` is the last record in that range.
+/// earlier required segment) was synced; `last_seq` is the last record in
+/// that range. `start_base` is the first segment that must exist (`None`:
+/// a version 1 slot, which does not record it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Watermark {
     pub segment_base: u64,
     pub offset: u64,
     pub last_seq: u64,
+    pub start_base: Option<u64>,
 }
 
 pub(crate) struct WatermarkFile {
     file: File,
     path: PathBuf,
     counter: u64,
+    /// The newest slot known to be durable (`None`: none yet).
+    last: Option<Watermark>,
 }
 
+/// Encode a version 2 slot. `w.start_base` must be set.
 fn encode(counter: u64, w: &Watermark) -> [u8; SLOT_LEN] {
     let mut b = [0u8; SLOT_LEN];
     b[0..8].copy_from_slice(&MAGIC);
@@ -71,18 +90,29 @@ fn encode(counter: u64, w: &Watermark) -> [u8; SLOT_LEN] {
     b[16..24].copy_from_slice(&w.segment_base.to_le_bytes());
     b[24..32].copy_from_slice(&w.offset.to_le_bytes());
     b[32..40].copy_from_slice(&w.last_seq.to_le_bytes());
-    let crc = crc32c::crc32c(&b[0..40]);
-    b[40..44].copy_from_slice(&crc.to_le_bytes());
+    b[40..48].copy_from_slice(&w.start_base.expect("start base recorded").to_le_bytes());
+    let crc = crc32c::crc32c(&b[0..48]);
+    b[48..52].copy_from_slice(&crc.to_le_bytes());
     b
 }
 
-fn decode(b: &[u8]) -> Option<(u64, Watermark)> {
+/// Decode a slot of either version (`b` is `SLOT_LEN` bytes; a version 1
+/// slot uses the first `SLOT_LEN_V1`). Returns the counter, the watermark,
+/// and whether it is a version 2 slot.
+fn decode(b: &[u8]) -> Option<(u64, Watermark, bool)> {
     let u = |r: std::ops::Range<usize>| u64::from_le_bytes(b[r].try_into().unwrap());
-    if b[0..8] != MAGIC {
+    let v2 = match b[0..8].try_into().unwrap() {
+        MAGIC => true,
+        MAGIC_V1 => false,
+        _ => return None,
+    };
+    let (body, crc_at) = if v2 { (48, 48) } else { (40, 40) };
+    let crc = u32::from_le_bytes(b[crc_at..crc_at + 4].try_into().unwrap());
+    if crc32c::crc32c(&b[0..body]) != crc {
         return None;
     }
-    let crc = u32::from_le_bytes(b[40..44].try_into().unwrap());
-    if crc32c::crc32c(&b[0..40]) != crc {
+    // A version 1 slot is 44 bytes; the rest of the area must be empty.
+    if !v2 && b[SLOT_LEN_V1..SLOT_LEN].iter().any(|&x| x != 0) {
         return None;
     }
     // The writer increments the counter once per commit, so u64::MAX cannot
@@ -96,7 +126,9 @@ fn decode(b: &[u8]) -> Option<(u64, Watermark)> {
             segment_base: u(16..24),
             offset: u(24..32),
             last_seq: u(32..40),
+            start_base: v2.then(|| u(40..48)),
         },
+        v2,
     ))
 }
 
@@ -145,14 +177,25 @@ pub fn read(dir: &Path) -> Result<WatermarkState> {
         }
     };
     let slots = [slot(0), slot(SLOT_STRIDE as usize)];
-    let valid: Vec<(u64, Watermark)> = slots.iter().filter_map(|s| s.ok().flatten()).collect();
+    let valid: Vec<(u64, Watermark, bool)> =
+        slots.iter().filter_map(|s| s.ok().flatten()).collect();
     let damaged = slots.iter().filter(|s| s.is_err()).count();
-    let newest = valid.iter().max_by_key(|(c, _)| *c).map(|(_, w)| *w);
+    let newest = valid.iter().max_by_key(|(c, _, _)| *c);
+    // This build writes only version 2 slots, so a version 1 slot newer than
+    // a version 2 slot was not written by the update protocol.
+    if let Some((c, _, false)) = newest
+        && valid.iter().any(|(o, _, v2)| *v2 && o < c)
+    {
+        return Err(corrupt(
+            "a version 1 slot of the synced watermark is newer than a version 2 slot",
+        ));
+    }
+    let newest = newest.map(|(_, w, _)| *w);
     // A damaged slot is never accepted. It may have held the newest
     // watermark, and no other durable evidence says how far acknowledged
     // records extend: valid records after the remaining slot do not prove
     // the log is complete (it could have been cut at a record boundary).
-    // Slots are 44 bytes inside one sector-aligned block, so a crash during
+    // Slots are at most 52 bytes inside one sector-aligned block, so a crash during
     // an update does not tear them on devices with atomic sector writes (the
     // assumption PostgreSQL makes for pg_control); damage means corruption.
     match (newest, damaged) {
@@ -188,11 +231,10 @@ impl WatermarkFile {
         // Continue the counter from the newest slot (recovery has already
         // refused any damaged one).
         let bytes = fs::read(&path).map_err(|e| WalError::io(&path, e))?;
-        let counter = [0usize, SLOT_STRIDE as usize]
+        let newest = [0usize, SLOT_STRIDE as usize]
             .iter()
-            .filter_map(|&at| decode(&bytes[at..at + SLOT_LEN]).map(|(c, _)| c))
-            .max()
-            .unwrap_or(0);
+            .filter_map(|&at| decode(&bytes[at..at + SLOT_LEN]))
+            .max_by_key(|(c, _, _)| *c);
         let file = OpenOptions::new()
             .write(true)
             .open(&path)
@@ -200,16 +242,26 @@ impl WatermarkFile {
         Ok(WatermarkFile {
             file,
             path,
-            counter,
+            counter: newest.map_or(0, |(c, _, _)| c),
+            last: newest.map(|(_, w, _)| w),
         })
+    }
+
+    /// The newest slot known to be durable.
+    pub(crate) fn last(&self) -> Option<Watermark> {
+        self.last
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Durably record `w` (steps 3 and 4 of the ordering above).
+    /// Durably record `w` (steps 3 and 4 of the ordering above) as a
+    /// version 2 slot; `w.start_base` must be set.
     pub(crate) fn store(&mut self, w: &Watermark) -> std::io::Result<()> {
+        if w.start_base.is_none() {
+            return Err(std::io::Error::other("watermark without a start base"));
+        }
         let counter = self
             .counter
             .checked_add(1)
@@ -224,6 +276,7 @@ impl WatermarkFile {
         });
         self.file.sync_data()?;
         self.counter = counter;
+        self.last = Some(*w);
         Ok(())
     }
 }
@@ -237,7 +290,74 @@ mod tests {
             segment_base: 1,
             offset: 100 * i,
             last_seq: i,
+            start_base: Some(1),
         }
+    }
+
+    /// A version 1 slot, as builds before the start base wrote it.
+    fn encode_v1(counter: u64, w: &Watermark) -> [u8; SLOT_LEN_V1] {
+        let mut b = [0u8; SLOT_LEN_V1];
+        b[0..8].copy_from_slice(&MAGIC_V1);
+        b[8..16].copy_from_slice(&counter.to_le_bytes());
+        b[16..24].copy_from_slice(&w.segment_base.to_le_bytes());
+        b[24..32].copy_from_slice(&w.offset.to_le_bytes());
+        b[32..40].copy_from_slice(&w.last_seq.to_le_bytes());
+        let crc = crc32c::crc32c(&b[0..40]);
+        b[40..44].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    fn write_slots(dir: &Path, slots: [Option<Vec<u8>>; 2]) {
+        let mut b = vec![0u8; FILE_LEN as usize];
+        for (i, s) in slots.iter().enumerate() {
+            if let Some(s) = s {
+                let at = i * SLOT_STRIDE as usize;
+                b[at..at + s.len()].copy_from_slice(s);
+            }
+        }
+        fs::write(dir.join(WATERMARK_FILE), &b).unwrap();
+    }
+
+    #[test]
+    fn version_1_slots_read_without_a_start_base_and_upgrade_on_write() {
+        let d = tempfile::tempdir().unwrap();
+        write_slots(d.path(), [Some(encode_v1(7, &wm(7)).to_vec()), None]);
+        let w = Watermark {
+            start_base: None,
+            ..wm(7)
+        };
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(w));
+        // The next write is version 2 and wins; the old slot stays readable.
+        let mut f = WatermarkFile::open_or_create(d.path(), &read(d.path()).unwrap()).unwrap();
+        assert_eq!(f.last(), Some(w));
+        f.store(&Watermark {
+            start_base: Some(1),
+            ..wm(8)
+        })
+        .unwrap();
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(wm(8)));
+    }
+
+    #[test]
+    fn version_1_slot_newer_than_a_version_2_slot_is_corruption() {
+        let d = tempfile::tempdir().unwrap();
+        write_slots(
+            d.path(),
+            [
+                Some(encode(4, &wm(4)).to_vec()),
+                Some(encode_v1(5, &wm(5)).to_vec()),
+            ],
+        );
+        assert!(matches!(read(d.path()), Err(WalError::Corruption { .. })));
+        // The other order is the upgrade itself and is valid.
+        write_slots(
+            d.path(),
+            [
+                Some(encode_v1(4, &wm(4)).to_vec()),
+                Some(encode(5, &wm(5)).to_vec()),
+            ],
+        );
+        assert_eq!(read(d.path()).unwrap(), WatermarkState::Exact(wm(5)));
     }
 
     fn file_with(dir: &Path, updates: u64) -> WatermarkFile {

@@ -1,1 +1,1 @@
-opened: 3 segments, 3 WAL records replayed
+Error: WAL corruption in <copy>/wal/SYNCED at offset 0: a written slot of the synced watermark is damaged; recovery cannot prove which acknowledged WAL records exist

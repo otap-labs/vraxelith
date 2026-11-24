@@ -169,10 +169,13 @@ In `PLAN.md` order:
    concurrent ingestion (final check under the ingest-order lock, before
    WAL submission); memtable bytes only (R-28). Its 50k cost check is
    partial, 1 of 6 runs, no comparison yet
-   (`bench-results/2026-11-24-admission-50k/`). Recovery fix: a missing
-   `MANIFEST` in an existing database is now refused instead of
-   initialized as empty (R-37; a missing first unreclaimed WAL segment
-   remains open).
+   (`bench-results/2026-11-24-admission-50k/`). Recovery fixes (R-37): a
+   missing `MANIFEST` in an existing database, and a lost WAL segment at or
+   after the start of the log (now recorded in `wal/SYNCED`, version 2
+   slots), are refused with every file kept instead of silently losing
+   acknowledged rows. Still open: loss of the whole `wal/` directory; a WAL
+   prefix lost before the first start after upgrading is not detected.
+   Performance work is paused.
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

@@ -53,6 +53,18 @@
 //! Only a WAL whose segments are all format version 1 (written before the
 //! watermark existed) falls back to truncating an invalid suffix of the last
 //! segment, with a warning; the watermark file is created on open.
+//!
+//! # Start of the log
+//!
+//! The watermark also records the first segment that must exist
+//! (`start_base`, RISKS R-37). [`Wal::reclaim_through`] records a new start
+//! durably, on the writer thread, before unlinking the segments below it.
+//! Recovery ([`validate`], also used read-only by the storage engine's
+//! startup preflight) refuses a missing start segment instead of treating
+//! the first surviving segment as the start, and removes segments below the
+//! start (an interrupted reclamation). A watermark written before the start
+//! existed (version 1 slots) makes recovery adopt the first surviving
+//! segment once; a prefix lost before that cannot be detected.
 
 mod error;
 pub mod format;
@@ -157,6 +169,14 @@ pub struct RecoveryReport {
     /// Synced watermark found on disk (`None`: never written, or no
     /// watermark file existed).
     pub watermark: Option<Watermark>,
+    /// First required segment after recovery (recorded in the watermark).
+    pub start_base: u64,
+    /// The start was not recorded on disk (a watermark from before the start
+    /// base existed) and was adopted from the first surviving segment.
+    pub start_adopted: bool,
+    /// Segments below the recorded start that recovery removed (left by an
+    /// interrupted reclamation).
+    pub leftover_segments_removed: usize,
 }
 
 enum Cmd {
@@ -169,6 +189,12 @@ enum Cmd {
     },
     Sync {
         done: oneshot::Sender<Result<u64>>,
+    },
+    /// Advance the start of the log past segments whose records all have
+    /// `seq <= checkpoint`, then unlink them (see [`Wal::reclaim_through`]).
+    Reclaim {
+        checkpoint: u64,
+        done: oneshot::Sender<Result<usize>>,
     },
 }
 
@@ -306,11 +332,255 @@ fn list_segments(dir: &Path) -> Result<Vec<u64>> {
     Ok(bases)
 }
 
+/// What the read-only recovery checks found; see [`validate`].
+#[derive(Debug, Clone)]
+pub struct Validated {
+    /// The synced watermark as read.
+    pub watermark: WatermarkState,
+    /// First required segment: recorded in the watermark (version 2 slot),
+    /// or adopted from the first surviving segment when the watermark does
+    /// not record it. `None`: no segment and nothing recorded.
+    pub start_base: Option<u64>,
+    /// Whether `start_base` was recorded rather than adopted.
+    pub start_recorded: bool,
+    /// Segments below the recorded start, left by a reclamation that crashed
+    /// after recording the new start. [`Wal::open`] removes them.
+    pub leftover_segments: Vec<u64>,
+    /// Required segments (from the start), ascending.
+    pub segments: Vec<u64>,
+    /// The recorded start segment is missing, but the watermark proves it
+    /// held no synced record (it is the synced segment, synced through its
+    /// header only). [`Wal::open`] recreates it.
+    pub recreate_start: bool,
+    /// Valid records in the required segments.
+    pub records: u64,
+    pub first_seq: Option<u64>,
+    pub last_seq: Option<u64>,
+    /// The sequence number the log continues with.
+    pub next_seq: u64,
+    jump: bool,
+    torn_tail: Option<(u64, String, u64)>,
+    legacy_segments: bool,
+    last_segment_empty: bool,
+}
+
+/// The read-only part of recovery, shared by [`Wal::open`] and callers that
+/// must refuse a damaged WAL before changing anything else on disk.
+///
+/// Fails with [`WalError::Corruption`] when acknowledged records may be
+/// missing: a required segment (from the recorded start through the synced
+/// watermark) is absent, segments are not contiguous, synced bytes are
+/// damaged or missing, the watermark is damaged or lost while current data
+/// exists, or `min_next_seq` lies beyond the end of a log that still holds
+/// unreclaimed records (continuing would leave a gap recovery could not tell
+/// from a lost segment). Never creates or modifies a file.
+pub fn validate(dir: &Path, max_record_bytes: usize, min_next_seq: u64) -> Result<Validated> {
+    let (bases, wm_state) = if dir.is_dir() {
+        // Read the watermark rather than create it, so a lost file is
+        // detected instead of silently replaced.
+        (list_segments(dir)?, watermark::read(dir)?)
+    } else {
+        (Vec::new(), WatermarkState::Missing)
+    };
+    let wm = wm_state.watermark();
+    let corrupt = |path: PathBuf, reason: String| WalError::Corruption {
+        path,
+        offset: 0,
+        reason,
+    };
+    let (start, start_recorded) = match wm.and_then(|w| w.start_base) {
+        Some(s) => (Some(s), true),
+        None => (bases.first().copied(), false),
+    };
+    let (leftover_segments, segments): (Vec<u64>, Vec<u64>) =
+        bases.iter().partition(|&&b| start.is_some_and(|s| b < s));
+    let mut recreate_start = false;
+    if let (Some(s), Some(w)) = (start, wm)
+        && start_recorded
+    {
+        if s > w.segment_base {
+            return Err(corrupt(
+                dir.join(WATERMARK_FILE),
+                format!(
+                    "the recorded start of the log (segment {s}) is after the synced \
+                     segment {}",
+                    w.segment_base
+                ),
+            ));
+        }
+        if segments.first() != Some(&s) {
+            recreate_start = segments.is_empty()
+                && s == w.segment_base
+                && w.offset == format::SEGMENT_HEADER_LEN as u64
+                && w.last_seq.checked_add(1) == Some(s);
+            if !recreate_start {
+                let end = segments.first().map_or(w.last_seq, |&b| b - 1);
+                return Err(corrupt(
+                    dir.join(segment_file_name(s)),
+                    format!(
+                        "required WAL segment {} is missing: the log starts at sequence {s} \
+                         (recorded in {WATERMARK_FILE}) and sequence numbers {s}..={end} \
+                         were never reclaimed, so acknowledged records may be lost; \
+                         recovery refuses and leaves the surviving files unchanged",
+                        segment_file_name(s)
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(w) = wm
+        && !recreate_start
+        && segments.last().is_none_or(|&last| w.segment_base > last)
+    {
+        return Err(corrupt(
+            dir.join(WATERMARK_FILE),
+            format!(
+                "synced watermark refers to WAL segment {} which does not exist",
+                w.segment_base
+            ),
+        ));
+    }
+    let mut v = Validated {
+        watermark: wm_state,
+        start_base: start,
+        start_recorded,
+        leftover_segments,
+        segments: Vec::new(),
+        recreate_start,
+        records: 0,
+        first_seq: None,
+        last_seq: None,
+        next_seq: min_next_seq,
+        jump: false,
+        torn_tail: None,
+        legacy_segments: false,
+        last_segment_empty: false,
+    };
+    let mut prev_end: Option<u64> = None; // next expected base
+    if recreate_start {
+        prev_end = start;
+        v.last_segment_empty = true;
+    }
+    let n = segments.len();
+    for (i, &base) in segments.iter().enumerate() {
+        let path = dir.join(segment_file_name(base));
+        let scan = scan_segment(&path, max_record_bytes, |_| Ok(()))?;
+        if scan.header.base_seq != base {
+            return Err(WalError::Corruption {
+                path,
+                offset: 0,
+                reason: format!(
+                    "header base_seq {} does not match file name",
+                    scan.header.base_seq
+                ),
+            });
+        }
+        if let Some(expected) = prev_end
+            && expected != base
+        {
+            return Err(WalError::Corruption {
+                path,
+                offset: 0,
+                reason: format!("gap between segments: expected base {expected}, found {base}"),
+            });
+        }
+        if wm.is_none() {
+            if scan.header.format_version >= 2 && scan.file_len > format::SEGMENT_HEADER_LEN as u64
+            {
+                return Err(WalError::Corruption {
+                    path: dir.join(WATERMARK_FILE),
+                    offset: 0,
+                    reason: format!(
+                        "the synced watermark is missing or was never written, but segment \
+                         {} was written by a watermark-aware build and holds data; \
+                         acknowledged records cannot be told apart from a torn tail",
+                        path.display()
+                    ),
+                });
+            }
+            v.legacy_segments |= scan.header.format_version < 2;
+        }
+        if let Some(w) = wm
+            && w.segment_base == base
+        {
+            if let ScanEnd::Invalid { offset, reason } = &scan.end
+                && *offset < w.offset
+            {
+                return Err(WalError::Corruption {
+                    path,
+                    offset: *offset,
+                    reason: format!(
+                        "{reason}, inside the synced region (synced through offset {} \
+                         and sequence {}): acknowledged records are damaged",
+                        w.offset, w.last_seq
+                    ),
+                });
+            }
+            if scan.valid_len < w.offset && scan.end == ScanEnd::Clean {
+                return Err(WalError::Corruption {
+                    path,
+                    offset: scan.valid_len,
+                    reason: format!(
+                        "segment ends at {} but was synced through offset {} (sequence {}): \
+                         acknowledged records are missing",
+                        scan.valid_len, w.offset, w.last_seq
+                    ),
+                });
+            }
+        }
+        if let ScanEnd::Invalid { offset, reason } = &scan.end {
+            if i + 1 < n {
+                return Err(WalError::Corruption {
+                    path,
+                    offset: *offset,
+                    reason: reason.clone(),
+                });
+            }
+            v.torn_tail = Some((*offset, reason.clone(), scan.file_len));
+        }
+        if scan.records > 0 {
+            v.first_seq.get_or_insert(base);
+            v.last_seq = scan.last_seq;
+        }
+        v.records += scan.records;
+        prev_end = Some(scan.last_seq.map_or(base, |s| s + 1));
+        v.last_segment_empty = scan.records == 0;
+    }
+    v.segments = segments;
+    if let Some(end) = prev_end {
+        v.next_seq = v.next_seq.max(end);
+        v.jump = v.next_seq > end;
+    }
+    if v.jump && v.records > 0 {
+        return Err(corrupt(
+            dir.to_path_buf(),
+            format!(
+                "the log ends at sequence {} and still holds unreclaimed records from \
+                 sequence {}, but sequence numbers through {} are already in use \
+                 (min_next_seq {min_next_seq}); continuing would leave a gap that \
+                 recovery could not tell from a lost segment",
+                prev_end.unwrap_or(0).saturating_sub(1),
+                start.unwrap_or(0),
+                v.next_seq - 1
+            ),
+        ));
+    }
+    Ok(v)
+}
+
 impl Wal {
     /// Open (creating if necessary) the WAL in `config.dir`, running recovery.
+    ///
+    /// The read-only checks of [`validate`] run first, so a refused open
+    /// changes nothing on disk. Only then does recovery remove temporary
+    /// files and segments below the recorded start, recreate an empty start
+    /// segment, truncate a torn tail, choose the active segment, and write
+    /// the watermark.
     pub fn open(config: WalConfig) -> Result<(Wal, RecoveryReport)> {
         config.validate()?;
         let dir = config.dir.clone();
+        let v = validate(&dir, config.max_record_bytes, config.min_next_seq)?;
+
         if !dir.exists() {
             fs::create_dir_all(&dir).map_err(|e| WalError::io(&dir, e))?;
             if let Some(parent) = dir.parent() {
@@ -324,158 +594,111 @@ impl Wal {
                 fs::remove_file(entry.path()).map_err(|e| WalError::io(entry.path(), e))?;
             }
         }
-
-        let mut bases = list_segments(&dir)?;
-        // Read (never create) the watermark before looking at the segments, so
-        // a lost file is detected rather than silently replaced.
-        let wm_state = watermark::read(&dir)?;
-        let wm = wm_state.watermark();
-        if let Some(w) = wm
-            && bases.last().is_none_or(|&last| w.segment_base > last)
+        // Segments below the recorded start: a reclamation recorded the new
+        // start durably and crashed before (or while) unlinking them.
+        for &b in &v.leftover_segments {
+            let path = dir.join(segment_file_name(b));
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(WalError::io(&path, e)),
+            }
+        }
+        if !v.leftover_segments.is_empty() {
+            tracing::warn!(
+                segments = ?v.leftover_segments, start = ?v.start_base,
+                "removed WAL segments below the recorded start (interrupted reclamation)"
+            );
+            fsync_dir(&dir)?;
+        }
+        if !v.start_recorded && !v.segments.is_empty() {
+            tracing::warn!(
+                dir = %dir.display(), start = ?v.start_base,
+                "the WAL start is not recorded (watermark written before the start base \
+                 existed): adopting the first surviving segment; a segment removed before \
+                 this upgrade cannot be detected"
+            );
+        }
+        let mut bases = v.segments.clone();
+        let start_base = v.start_base;
+        if v.recreate_start
+            && let Some(s) = start_base
         {
-            return Err(WalError::Corruption {
-                path: dir.join(WATERMARK_FILE),
-                offset: 0,
-                reason: format!(
-                    "synced watermark refers to WAL segment {} which does not exist",
-                    w.segment_base
-                ),
-            });
+            tracing::warn!(base = s, "recreating the empty start segment of the WAL");
+            drop(create_segment(&dir, s)?);
+            bases = vec![s];
+        }
+        if let Some((offset, reason, file_len)) = &v.torn_tail {
+            let path = dir.join(segment_file_name(*bases.last().expect("torn segment")));
+            tracing::warn!(
+                path = %path.display(), offset, reason = %reason,
+                discarded = file_len - offset,
+                "truncating torn tail of last WAL segment"
+            );
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|e| WalError::io(&path, e))?;
+            f.set_len(*offset).map_err(|e| WalError::io(&path, e))?;
+            f.sync_all().map_err(|e| WalError::io(&path, e))?;
         }
         let mut report = RecoveryReport {
             segments: bases.len(),
-            watermark: wm,
-            ..Default::default()
+            records: v.records,
+            first_seq: v.first_seq,
+            last_seq: v.last_seq,
+            truncated_bytes: v.torn_tail.as_ref().map_or(0, |(o, _, len)| len - o),
+            truncation_reason: v.torn_tail.as_ref().map(|(_, r, _)| r.clone()),
+            next_seq: v.next_seq,
+            watermark: v.watermark.watermark(),
+            start_base: 0,
+            start_adopted: !v.start_recorded && !v.segments.is_empty(),
+            leftover_segments_removed: v.leftover_segments.len(),
         };
-        let mut legacy_segments = false;
-        let mut prev_end: Option<u64> = None; // next expected base
-        let mut last_record_seq: Option<u64> = None;
-        let n = bases.len();
-        let mut last_segment_empty = false;
-        for (i, &base) in bases.iter().enumerate() {
-            let path = dir.join(segment_file_name(base));
-            let scan = scan_segment(&path, config.max_record_bytes, |_| Ok(()))?;
-            if scan.header.base_seq != base {
-                return Err(WalError::Corruption {
-                    path,
-                    offset: 0,
-                    reason: format!(
-                        "header base_seq {} does not match file name",
-                        scan.header.base_seq
-                    ),
-                });
-            }
-            if let Some(expected) = prev_end
-                && expected != base
-            {
-                return Err(WalError::Corruption {
-                    path,
-                    offset: 0,
-                    reason: format!("gap between segments: expected base {expected}, found {base}"),
-                });
-            }
-            if wm.is_none() {
-                if scan.header.format_version >= 2
-                    && scan.file_len > format::SEGMENT_HEADER_LEN as u64
-                {
-                    return Err(WalError::Corruption {
-                        path: dir.join(WATERMARK_FILE),
-                        offset: 0,
-                        reason: format!(
-                            "the synced watermark is missing or was never written, but segment \
-                             {} was written by a watermark-aware build and holds data; \
-                             acknowledged records cannot be told apart from a torn tail",
-                            path.display()
-                        ),
-                    });
-                }
-                legacy_segments |= scan.header.format_version < 2;
-            }
-            if let Some(w) = wm
-                && w.segment_base == base
-            {
-                if let ScanEnd::Invalid { offset, reason } = &scan.end
-                    && *offset < w.offset
-                {
-                    return Err(WalError::Corruption {
-                        path,
-                        offset: *offset,
-                        reason: format!(
-                            "{reason}, inside the synced region (synced through offset {} \
-                             and sequence {}): acknowledged records are damaged",
-                            w.offset, w.last_seq
-                        ),
-                    });
-                }
-                if scan.valid_len < w.offset && scan.end == ScanEnd::Clean {
-                    return Err(WalError::Corruption {
-                        path,
-                        offset: scan.valid_len,
-                        reason: format!(
-                            "segment ends at {} but was synced through offset {} (sequence {}): \
-                             acknowledged records are missing",
-                            scan.valid_len, w.offset, w.last_seq
-                        ),
-                    });
-                }
-            }
-            if let ScanEnd::Invalid { offset, reason } = &scan.end {
-                if i + 1 < n {
-                    return Err(WalError::Corruption {
-                        path,
-                        offset: *offset,
-                        reason: reason.clone(),
-                    });
-                }
-                tracing::warn!(
-                    path = %path.display(), offset, reason = %reason,
-                    discarded = scan.file_len - offset,
-                    "truncating torn tail of last WAL segment"
-                );
-                let f = OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| WalError::io(&path, e))?;
-                f.set_len(*offset).map_err(|e| WalError::io(&path, e))?;
-                f.sync_all().map_err(|e| WalError::io(&path, e))?;
-                report.truncated_bytes = scan.file_len - offset;
-                report.truncation_reason = Some(reason.clone());
-            }
-            if scan.records > 0 {
-                report.first_seq.get_or_insert(base);
-                last_record_seq = scan.last_seq;
-            }
-            report.records += scan.records;
-            prev_end = Some(scan.last_seq.map_or(base, |s| s + 1));
-            last_segment_empty = scan.records == 0;
-        }
-        report.last_seq = last_record_seq;
-
-        let mut next_seq = config.min_next_seq;
-        if let Some(end) = prev_end {
-            next_seq = next_seq.max(end);
-        }
-        report.next_seq = next_seq;
+        let next_seq = v.next_seq;
+        let mut start = start_base.unwrap_or(next_seq);
+        let mut wm_file = WatermarkFile::open_or_create(&dir, &v.watermark)?;
 
         // Choose the active segment: reuse an empty last segment with the right
         // base, otherwise start a new one so sequence numbers stay contiguous
         // within every file.
-        let active = if last_segment_empty && bases.last() == Some(&next_seq) {
+        let active = if v.jump {
+            // `min_next_seq` is beyond the end of a log whose required
+            // segments hold no record (`validate` refuses otherwise): nothing
+            // at or after the start is needed, so the start may move to
+            // `next_seq`. Record it before removing the empty segments; a
+            // crash before the new segment exists leaves an empty start
+            // segment that recovery recreates.
+            wm_file
+                .store(&Watermark {
+                    segment_base: next_seq,
+                    offset: format::SEGMENT_HEADER_LEN as u64,
+                    last_seq: next_seq - 1,
+                    start_base: Some(next_seq),
+                })
+                .map_err(|e| WalError::io(wm_file.path(), e))?;
+            start = next_seq;
+            for &b in &bases {
+                let path = dir.join(segment_file_name(b));
+                fs::remove_file(&path).map_err(|e| WalError::io(&path, e))?;
+            }
+            if !bases.is_empty() {
+                fsync_dir(&dir)?;
+            }
+            bases = vec![next_seq];
+            create_segment(&dir, next_seq)?
+        } else if v.last_segment_empty && bases.last() == Some(&next_seq) {
             let path = dir.join(segment_file_name(next_seq));
             OpenOptions::new()
                 .append(true)
                 .open(&path)
                 .map_err(|e| WalError::io(&path, e))?
         } else {
-            if last_segment_empty && let Some(&b) = bases.last() {
-                let path = dir.join(segment_file_name(b));
-                fs::remove_file(&path).map_err(|e| WalError::io(&path, e))?;
-                bases.pop();
-            }
             let f = create_segment(&dir, next_seq)?;
             bases.push(next_seq);
             f
         };
+        report.start_base = start;
         let active_len = active.metadata().map_err(|e| WalError::io(&dir, e))?.len();
         // Every earlier segment is now sealed; make sure its bytes (possibly
         // only in the page cache after a process crash) are durable before the
@@ -486,7 +709,7 @@ impl Wal {
                 .and_then(|f| f.sync_all())
                 .map_err(|e| WalError::io(&prev, e))?;
         }
-        if legacy_segments {
+        if v.legacy_segments {
             tracing::warn!(
                 dir = %dir.display(),
                 "WAL segments predate the synced watermark (format version 1): an invalid \
@@ -494,12 +717,12 @@ impl Wal {
             );
         }
         let active_base = *bases.last().expect("active segment");
-        let mut wm_file = WatermarkFile::open_or_create(&dir, &wm_state)?;
         wm_file
             .store(&Watermark {
                 segment_base: active_base,
                 offset: active_len,
                 last_seq: next_seq - 1,
+                start_base: Some(start),
             })
             .map_err(|e| WalError::io(wm_file.path(), e))?;
 
@@ -523,6 +746,7 @@ impl Wal {
             sync: config.sync,
             buf: Vec::with_capacity(1 << 20),
             watermark: wm_file,
+            start,
         };
         let handle = std::thread::Builder::new()
             .name("vraxelith-wal-writer".into())
@@ -531,7 +755,7 @@ impl Wal {
 
         tracing::info!(
             dir = %dir.display(), segments = report.segments, records = report.records,
-            next_seq, truncated_bytes = report.truncated_bytes, "WAL opened"
+            next_seq, start, truncated_bytes = report.truncated_bytes, "WAL opened"
         );
         let wal = Wal {
             inflight: Arc::new(Semaphore::new(config.max_inflight_bytes)),
@@ -658,26 +882,26 @@ impl Wal {
         Ok(n)
     }
 
-    /// Delete segment files that contain only records with `seq <= checkpoint`.
-    /// The active segment is never removed. Returns the number of files deleted.
-    pub fn remove_through(&self, checkpoint: u64) -> Result<usize> {
-        let mut segs = self.shared.segments.lock();
-        let mut removed = 0;
-        while segs.len() > 1 && segs[1] <= checkpoint.saturating_add(1) {
-            let path = self.shared.dir.join(segment_file_name(segs[0]));
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(WalError::io(&path, e)),
-            }
-            segs.remove(0);
-            removed += 1;
+    /// Reclaim the segments whose records all have `seq <= checkpoint`; the
+    /// caller guarantees those records are no longer needed. The active
+    /// segment is never removed.
+    ///
+    /// The writer thread serializes this with group commits and rotation: it
+    /// durably records the new start of the log in the synced watermark
+    /// (under every sync policy) before unlinking any segment, then syncs the
+    /// directory. A request that would not advance the start (equal or
+    /// older) is a successful no-op. If recording the start fails, nothing is
+    /// unlinked; any failure poisons the WAL. Returns the number of segments
+    /// removed.
+    pub async fn reclaim_through(&self, checkpoint: u64) -> Result<usize> {
+        let (done, rx) = oneshot::channel();
+        {
+            let st = self.submit.lock();
+            let tx = st.tx.as_ref().ok_or(WalError::Closed)?;
+            tx.send(Cmd::Reclaim { checkpoint, done })
+                .map_err(|_| WalError::Closed)?;
         }
-        drop(segs);
-        if removed > 0 {
-            fsync_dir(&self.shared.dir)?;
-        }
-        Ok(removed)
+        rx.await.map_err(|_| WalError::Closed)?
     }
 
     /// Number of live segment files.
@@ -718,6 +942,8 @@ struct Writer {
     sync: SyncPolicy,
     buf: Vec<u8>,
     watermark: WatermarkFile,
+    /// First required segment, carried by every watermark slot.
+    start: u64,
 }
 
 /// Error returned by an I/O failpoint. The action arguments `enospc` and
@@ -777,7 +1003,7 @@ impl Writer {
                 fn cost(c: &Cmd) -> usize {
                     match c {
                         Cmd::Append { payload, .. } => payload.len() + RECORD_HEADER_LEN,
-                        Cmd::Sync { .. } => 0,
+                        Cmd::Sync { .. } | Cmd::Reclaim { .. } => 0,
                     }
                 }
                 let mut bytes = cost(&c);
@@ -840,7 +1066,66 @@ impl Writer {
             segment_base: base,
             offset: self.file_len,
             last_seq: self.written_seq,
+            start_base: Some(self.start),
         })
+    }
+
+    /// Handle [`Cmd::Reclaim`]: record the new start durably, then unlink.
+    fn reclaim(&mut self, checkpoint: u64) -> Result<usize> {
+        let (victims, new_start) = {
+            let segs = self.shared.segments.lock();
+            let mut k = 0;
+            while k + 1 < segs.len() && segs[k + 1] <= checkpoint.saturating_add(1) {
+                k += 1;
+            }
+            (segs[..k].to_vec(), segs[k])
+        };
+        if victims.is_empty() || new_start <= self.start {
+            return Ok(0);
+        }
+        let mut w = self.watermark.last().expect("watermark written at open");
+        w.start_base = Some(new_start);
+        if let Err(e) = self.watermark.store(&w) {
+            // The slot may or may not be durable: unlink nothing, poison.
+            let msg = format!(
+                "recording WAL start {new_start} in {} failed: {e}",
+                self.watermark.path().display()
+            );
+            self.shared.poison(msg.clone());
+            return Err(WalError::Poisoned(msg));
+        }
+        self.start = new_start;
+        if let Err(e) = self.unlink_segments(&victims) {
+            let msg = format!("removing reclaimed WAL segments failed: {e}");
+            self.shared.poison(msg.clone());
+            return Err(WalError::Poisoned(msg));
+        }
+        self.shared.segments.lock().drain(..victims.len());
+        tracing::debug!(
+            removed = victims.len(),
+            start = new_start,
+            "reclaimed WAL segments"
+        );
+        Ok(victims.len())
+    }
+
+    /// Unlink reclaimed segments (all below the recorded start), then sync
+    /// the directory.
+    fn unlink_segments(&self, victims: &[u64]) -> std::io::Result<()> {
+        // Crash simulation: the new start is durable, no segment unlinked.
+        failpoint!("wal-reclaim-before-unlink");
+        for &b in victims {
+            let path = self.shared.dir.join(segment_file_name(b));
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            // Crash simulation: part of the victims unlinked, directory not
+            // synced.
+            failpoint!("wal-reclaim-after-unlink");
+        }
+        File::open(&self.shared.dir)?.sync_all()
     }
 
     fn fail_batch(batch: &mut Vec<Cmd>, err: impl Fn() -> WalError) {
@@ -850,6 +1135,9 @@ impl Writer {
                     let _ = done.send(Err(err()));
                 }
                 Cmd::Sync { done } => {
+                    let _ = done.send(Err(err()));
+                }
+                Cmd::Reclaim { done, .. } => {
                     let _ = done.send(Err(err()));
                 }
             }
@@ -876,6 +1164,7 @@ impl Writer {
                     last = *seq;
                 }
                 Cmd::Sync { .. } => want_sync = true,
+                Cmd::Reclaim { .. } => {}
             }
         }
         if !self.buf.is_empty() {
@@ -911,6 +1200,10 @@ impl Writer {
                 Cmd::Sync { done } => {
                     let _ = done.send(Ok(self.synced_seq));
                 }
+                Cmd::Reclaim { checkpoint, done } => {
+                    let r = self.reclaim(checkpoint);
+                    let _ = done.send(r);
+                }
             }
         }
         if self.file_len >= self.segment_bytes
@@ -938,6 +1231,7 @@ impl Writer {
                 segment_base: base,
                 offset: self.file_len,
                 last_seq: self.written_seq,
+                start_base: Some(self.start),
             })
             .map_err(|e| WalError::io(self.watermark.path(), e))?;
         tracing::debug!(base, "rotated WAL segment");

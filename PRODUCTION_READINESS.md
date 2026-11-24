@@ -85,7 +85,8 @@ Benchmarks are split in two columns:
 | Corruption in synced WAL region reported | Yes (synced watermark) | Yes (property + acceptance tests) | No (note 3) | - | See note 3 |
 | Damaged or lost watermark refused, not truncated | Yes | Yes | - | - | See note 4 |
 | Older-converter WAL refused on replay | Yes (`IncompatibleSchema`) | Yes | - | - | See note 5 |
-| Missing `MANIFEST` in an existing database refused, files kept | Yes (`Corruption`) | Yes | - | - | See note 6; a missing first unreclaimed WAL segment is not detected (RISKS R-37) |
+| Missing `MANIFEST` in an existing database refused, files kept | Yes (`Corruption`) | Yes | - | - | See note 6 |
+| Missing required WAL segment refused, files kept (start of the log recorded in `SYNCED`) | Yes (`Corruption`) | Yes (incl. reclamation crash points) | - | - | See note 6; a prefix lost before the first start after upgrading, or the whole `wal/` directory, is not detected (RISKS R-37) |
 | fsync failure handling (poison, read-only) | Yes | Yes (fault injection) | - | - | `failpoints.rs`, `crash.rs` |
 | Crash during flush / compaction / manifest publication | Yes | Yes (8 injection points) | - | - | `vraxelith-storage/tests/crash.rs` |
 | Disk-full and I/O errors (ENOSPC, EIO) | Yes (same path as other I/O errors) | Yes: WAL write, segment write (restart and same-process retry), manifest publication (both sides of the rename); injected faults (Gate 2) | - | - | PLAN step 2; `vraxelith-storage/tests/crash.rs` |
@@ -117,7 +118,12 @@ Benchmarks are split in two columns:
 6. R-37: `missing_manifest_with_flushed_segments_is_refused_and_preserved`
    (row flushed and its WAL record reclaimed; two refused opens leave the
    tree byte-identical), `missing_manifest_with_wal_data_is_refused_and_keeps_manifest_tmp`,
-   `fresh_directory_with_lock_file_and_empty_dirs_initializes`.
+   `fresh_directory_with_lock_file_and_empty_dirs_initializes`. Missing WAL
+   prefix: `missing_first_wal_segment_with_unflushed_records_is_refused`,
+   `missing_needed_wal_segment_below_manifest_max_seq_is_refused`,
+   `legitimately_reclaimed_wal_prefix_opens_with_every_row`,
+   `wal_reclamation_faults_are_fatal_and_lose_nothing`; WAL crate tests for
+   stale reclaims, rotation, v1 adoption and the empty start segment.
 
 ### Storage and resources
 

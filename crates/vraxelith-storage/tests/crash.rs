@@ -913,9 +913,9 @@ fn remove_wal_segment(dir: &std::path::Path, base: u64) {
 }
 
 /// Open after a WAL segment was removed: must refuse with a WAL corruption
-/// error twice and change nothing. Today startup accepts the first
-/// surviving segment as the start of the log (RISKS R-37).
-fn assert_missing_wal_segment_refused(
+/// error twice and change nothing. Before the WAL recorded its start, startup
+/// accepted the first surviving segment as the start of the log (RISKS R-37).
+fn assert_wal_refused_twice(
     rt: &tokio::runtime::Runtime,
     dir: &std::path::Path,
     cfg: &vraxelith_storage::EngineConfig,
@@ -948,7 +948,6 @@ fn assert_missing_wal_segment_refused(
 /// separate WAL segments, neither flushed; only the first segment is
 /// removed (the later segment and SYNCED stay intact).
 #[test]
-#[ignore = "R-37: fails until the WAL records where it starts (design review)"]
 fn missing_first_wal_segment_with_unflushed_records_is_refused() {
     let _scenario = fail::FailScenario::setup();
     let d = tempfile::tempdir().unwrap();
@@ -973,7 +972,7 @@ fn missing_first_wal_segment_with_unflushed_records_is_refused() {
     assert_eq!(layout[..2], [(1, vec![1]), (2, vec![2])], "{layout:?}");
     assert!(!tree(d.path()).keys().any(|k| k.starts_with("segments/")));
     remove_wal_segment(d.path(), 1);
-    assert_missing_wal_segment_refused(&rt, d.path(), &cfg, &model);
+    assert_wal_refused_twice(&rt, d.path(), &cfg, &model);
 }
 
 /// Two streams, so a later sequence is flushed while an earlier one from
@@ -1017,9 +1016,15 @@ fn two_stream_reclaimed_prefix(
     assert_eq!(manifest.max_seq, 3);
     assert_eq!(manifest.flushed_seq(&ka), 3);
     assert_eq!(manifest.flushed_seq(&kb), 0);
-    // Segment 1 was legitimately reclaimed; segment 2 still holds seq 2.
+    // Segment 1 was legitimately reclaimed (the recorded start is 2);
+    // segment 2 still holds seq 2; the last (active) segment is empty.
     let layout = wal_layout(dir);
-    assert_eq!(layout[..2], [(2, vec![2]), (3, vec![3])], "{layout:?}");
+    assert_eq!(
+        layout,
+        [(2, vec![2]), (3, vec![3]), (4, vec![])],
+        "{layout:?}"
+    );
+    assert_eq!(wal_start(dir), Some(2));
     (cfg, model)
 }
 
@@ -1027,15 +1032,37 @@ fn two_stream_reclaimed_prefix(
 /// succeed and return every row (seq 2 replayed from the WAL). A rule that
 /// required every stream's `flushed_seq` to reach the first surviving
 /// segment would refuse this directory (stream b has `flushed_seq = 0`).
+/// The empty last segment does not move the start: seq 2 stays required.
 #[test]
 fn legitimately_reclaimed_wal_prefix_opens_with_every_row() {
     let _scenario = fail::FailScenario::setup();
     let d = tempfile::tempdir().unwrap();
     let rt = rt();
     let (cfg, model) = two_stream_reclaimed_prefix(&rt, d.path());
-    let (engine, info) = rt.block_on(Engine::open(cfg)).unwrap();
-    assert_eq!(info.wal_records_replayed, 1);
-    model.check(&engine);
+    for _ in 0..2 {
+        let (engine, info) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        assert_eq!(info.wal_records_replayed, 1);
+        model.check(&engine);
+        assert_eq!(wal_start(d.path()), Some(2));
+    }
+}
+
+/// Empty tail plus a manifest whose `max_seq` (10) is beyond the end of the
+/// WAL (seq 3) while seq 2 is still needed. Moving the start to
+/// `max_seq + 1` would drop seq 2, and continuing behind a gap would make
+/// the next start fail: `max_seq` alone cannot authorize either, so startup
+/// is refused with every file kept.
+#[test]
+fn manifest_max_seq_beyond_the_wal_does_not_move_its_start() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (cfg, model) = two_stream_reclaimed_prefix(&rt, d.path());
+    let mut m = Manifest::load(d.path()).unwrap().unwrap();
+    m.max_seq = 10;
+    m.store(d.path()).unwrap();
+    assert_wal_refused_twice(&rt, d.path(), &cfg, &model);
+    assert_eq!(wal_start(d.path()), Some(2));
 }
 
 /// Same directory, but the first segment still needed (segment 2, seq 2 of
@@ -1043,12 +1070,100 @@ fn legitimately_reclaimed_wal_prefix_opens_with_every_row() {
 /// surviving segment (base 3), so a rule based on `max_seq` alone would
 /// accept this directory and lose seq 2.
 #[test]
-#[ignore = "R-37: fails until the WAL records where it starts (design review)"]
 fn missing_needed_wal_segment_below_manifest_max_seq_is_refused() {
     let _scenario = fail::FailScenario::setup();
     let d = tempfile::tempdir().unwrap();
     let rt = rt();
     let (cfg, model) = two_stream_reclaimed_prefix(&rt, d.path());
     remove_wal_segment(d.path(), 2);
-    assert_missing_wal_segment_refused(&rt, d.path(), &cfg, &model);
+    // Crash leftovers that a successful start would clean up must survive
+    // the refusal: a manifest temp file, a WAL temp file, an orphan segment.
+    std::fs::write(d.path().join("MANIFEST.tmp"), b"partial").unwrap();
+    std::fs::write(d.path().join("wal/00000000000000000009.wal.tmp"), b"tmp").unwrap();
+    std::fs::create_dir_all(d.path().join("segments/orphan")).unwrap();
+    std::fs::write(
+        d.path().join("segments/orphan/0000000000000099.parquet"),
+        b"x",
+    )
+    .unwrap();
+    assert_wal_refused_twice(&rt, d.path(), &cfg, &model);
+}
+
+/// The start of the log recorded in the newest `SYNCED` slot.
+fn wal_start(dir: &std::path::Path) -> Option<u64> {
+    vraxelith_wal::watermark::read(&dir.join("wal"))
+        .unwrap()
+        .watermark()
+        .unwrap()
+        .start_base
+}
+
+/// A reclamation fault after flushed rows were published: the flush fails
+/// fatally (engine read-only) and no acknowledged row is lost on restart.
+/// - `wal-watermark-sync`: recording the new start fails; nothing unlinked.
+/// - `wal-reclaim-before-unlink`: the new start is durable, nothing unlinked.
+/// - `wal-reclaim-after-unlink`: one of several victims unlinked, directory
+///   not synced.
+///
+/// In the last two, restart removes the remaining segments below the start.
+#[test]
+fn wal_reclamation_faults_are_fatal_and_lose_nothing() {
+    let _scenario = fail::FailScenario::setup();
+    for fp in [
+        "wal-watermark-sync",
+        "wal-reclaim-before-unlink",
+        "wal-reclaim-after-unlink",
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        cfg.wal_segment_bytes = 4096;
+        let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+        let mut model = Model::default();
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        rt.block_on(async {
+            // Each large request fills a segment. The writer rotates after
+            // acknowledging, so a final small request (too small to rotate)
+            // makes the layout settled when it returns.
+            for i in 1..=5 {
+                let rows = if i < 5 { 100 } else { 1 };
+                let r = synth::logs_request(i, 1, rows, BASE, 60_000_000_000);
+                model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+                engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            }
+        });
+        let before = vraxelith_wal::segment_bases(&d.path().join("wal")).unwrap();
+        // Everything is flushed below, so every segment but the active one is
+        // a victim and the active one becomes the start.
+        assert!(before.len() >= 4, "{fp}: {before:?}");
+        let new_start = *before.last().unwrap();
+        fail::cfg(fp, "return").unwrap();
+        let err = rt.block_on(engine.flush(true)).unwrap_err();
+        fail::remove(fp);
+        assert!(matches!(err, Error::Fatal(_)), "{fp}: {err}");
+        let r = synth::logs_request(9, 1, 1, BASE, 1_000);
+        assert!(
+            rt.block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+                .is_err(),
+            "{fp}"
+        );
+        let after = vraxelith_wal::segment_bases(&d.path().join("wal")).unwrap();
+        match fp {
+            "wal-watermark-sync" => assert_eq!(after, before, "{fp}"),
+            "wal-reclaim-before-unlink" => {
+                assert_eq!(after, before, "{fp}");
+                assert_eq!(wal_start(d.path()), Some(new_start), "{fp}");
+            }
+            _ => {
+                assert_eq!(after, before[1..], "{fp}");
+                assert_eq!(wal_start(d.path()), Some(new_start), "{fp}");
+            }
+        }
+        drop(engine);
+        let (engine, _) = rt.block_on(Engine::open(cfg)).unwrap();
+        model.check(&engine);
+        // No segment below the start survives the restart.
+        let reopened = vraxelith_wal::segment_bases(&d.path().join("wal")).unwrap();
+        assert_eq!(reopened[0], new_start, "{fp}: {reopened:?}");
+    }
 }

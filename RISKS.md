@@ -68,7 +68,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
 | [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
-| [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST` made startup initialize an empty database and delete the surviving segments; a missing WAL segment is still not detected in every case | Open (missing `MANIFEST` fixed; missing first unreclaimed WAL segment open) |
+| [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST` or a lost first unreclaimed WAL segment silently lost acknowledged rows | Open (missing `MANIFEST` and missing WAL prefix fixed; loss of the whole `wal/` directory not detected) |
 | [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
 
 ## Details
@@ -803,15 +803,59 @@ Short form. Full description and mitigation for each risk are in
   new check disabled (the startup path before the fix), the first two
   opened as fresh databases; the first removed 14 segment and filter
   files as orphans.
-- **Still open:** a missing first unreclaimed WAL segment (the oldest WAL
-  segment still holding records above a stream's `flushed_seq`). This
-  change does not detect it. Reproduced from source (2026-11-24,
-  `tests/crash.rs`, `#[ignore]` until fixed):
-  `missing_first_wal_segment_with_unflushed_records_is_refused` opens with
-  100 of 200 rows, and `missing_needed_wal_segment_below_manifest_max_seq_is_refused`
-  opens with 400 of 460 rows. The second shows that `manifest.max_seq`
-  alone cannot tell a lost segment from a reclaimed one; the legitimate
-  counterpart `legitimately_reclaimed_wal_prefix_opens_with_every_row`
-  passes. Proposed fix, under design review:
-  `docs/design/wal-start-record.md`. Missing or truncated segment files that the
-  manifest references are already refused (size check at startup).
+- **Missing first unreclaimed WAL segment (fixed, 2026-11-24).** Reported
+  by an independent review against `b04c0e1`: two acknowledged requests in
+  separate WAL segments, nothing flushed, the first segment removed. WAL
+  recovery checked continuity only between surviving segments, accepted
+  the later one as the start, and returned one row instead of two. Neither
+  `manifest.max_seq` nor per-stream `flushed_seq` can tell a lost prefix
+  from a reclaimed one (two-stream fixture below). Fix
+  (`docs/design/wal-start-record.md`, ADR-0002 "Start of the log"):
+  - every `wal/SYNCED` slot (now version 2) records `start_base`, the first
+    WAL segment that must exist;
+  - reclamation (`Wal::reclaim_through`) runs on the WAL writer thread,
+    serialized with group commits and rotation: it writes and
+    `fdatasync`s a slot with the new start (under every sync policy)
+    before unlinking, then syncs the directory. Equal or older requests
+    are no-ops; if the slot cannot be made durable nothing is unlinked and
+    the engine becomes read-only;
+  - recovery (`vraxelith_wal::validate`, shared by `Wal::open` and the
+    engine's read-only startup preflight) refuses a missing start segment
+    with a corruption error before any file changes, and removes segments
+    below the start (an interrupted reclamation);
+  - the start moves at open only when no record remains at or after it;
+    `min_next_seq` (from `manifest.max_seq`) beyond the end of a log that
+    still holds records is refused instead of creating a gap. This makes
+    such a directory, possible with `wal_sync = interval`/`never` after an
+    OS crash (R-32), refuse to start; before, the first start succeeded
+    and created a gap that a later start refused.
+- **Tests:** `crates/vraxelith-storage/tests/crash.rs`:
+  `missing_first_wal_segment_with_unflushed_records_is_refused` (review's
+  case; before: 100 of 200 rows),
+  `missing_needed_wal_segment_below_manifest_max_seq_is_refused` (two
+  streams, `max_seq = 3` covers the surviving segment while seq 2 of
+  another stream is needed; before: 400 of 460 rows; `MANIFEST.tmp`, a WAL
+  temp file and an orphan segment are left in place; two refused opens,
+  byte-identical tree), control
+  `legitimately_reclaimed_wal_prefix_opens_with_every_row` (reclaimed
+  prefix, empty last segment, start unchanged across reopens),
+  `manifest_max_seq_beyond_the_wal_does_not_move_its_start`,
+  `wal_reclamation_faults_are_fatal_and_lose_nothing` (failed watermark
+  sync: nothing unlinked; crash after the start is durable, before the
+  first unlink and part-way through). `vraxelith-wal/tests/wal.rs`: stale
+  and equal requests, rotation after reclaim, v1 adoption, refused jump,
+  recreated empty start segment. Mutation-checked: removing the refusal,
+  unlinking before recording the start, or skipping the engine preflight
+  each fails a test.
+- **Upgrade and downgrade:** a version 1 `SYNCED` slot does not record the
+  start, so the first start of this build adopts the first surviving WAL
+  segment and records it. **A WAL prefix lost before that first start
+  cannot be detected.** An older build reads a version 2 slot as damaged
+  and refuses to start (checked with the `aa1cc07` build,
+  `docs/compatibility.md`).
+- **Still open:** loss of the **whole `wal/` directory** (every segment and
+  `SYNCED`) still reads as an empty WAL, and acknowledged records above
+  `manifest.max_seq` are lost silently. Detecting it needs a record outside
+  `wal/` (for example in the manifest). Missing or truncated segment files
+  that the manifest references are already refused (size check at
+  startup).

@@ -1,7 +1,8 @@
-# WAL start record (proposed, RISKS R-37)
+# WAL start record (RISKS R-37)
 
-Status: **proposed, for design review; not implemented.** No on-disk format
-or reclamation change has been made.
+Status: **implemented** (2026-11-24), after design review. The review changed
+one rule: an empty last segment and `manifest.max_seq` alone never move the
+start (see "Open-time mutations"). Summary in ADR-0002, "Start of the log".
 
 ## Problem
 
@@ -13,10 +14,10 @@ startup, a prefix that reclamation deleted correctly looks the same as a
 prefix that was lost. Recovery accepts the first surviving segment as the
 start and silently drops the acknowledged records before it.
 
-Reproduced from current source (`tests/crash.rs`; both tests are
-`#[ignore]` until the fix and are run with `--include-ignored`):
+Reproduced from source before the fix (`tests/crash.rs`); both now refuse
+startup with a corruption error and leave the files unchanged:
 
-| Test | Fixture | Today |
+| Test | Fixture | Before the fix |
 |---|---|---|
 | `missing_first_wal_segment_with_unflushed_records_is_refused` | Reviewer's case: two acknowledged requests in WAL segments 1 and 2, nothing flushed, segment 1 removed (segment 2 and `SYNCED` intact) | Opens, replays 1 record: 100 of 200 rows |
 | `missing_needed_wal_segment_below_manifest_max_seq_is_refused` | Two-stream fixture below, segment 2 removed | Opens, replays 0 records: 400 of 460 rows |
@@ -103,15 +104,18 @@ renames it, and fsyncs the directory.
    `<= checkpoint + 1` (the current rule; the active segment is never a
    victim). If there are none, return. `new_start` is the base of the
    first kept segment.
-2. A new writer command, `Cmd::Reclaim(new_start)`, runs on the writer
-   thread. It sets `start = new_start`, writes the next slot (the current
-   synced position plus `start`), runs `fdatasync` on `SYNCED`, then
-   replies.
-3. Unlink the victims.
-4. `fsync` the `wal/` directory.
+2. The engine sends `Cmd::Reclaim(checkpoint)` to the WAL writer thread
+   (`Wal::reclaim_through`, async; no engine lock is held while it waits).
+   The writer computes the victims and `new_start`, writes the next slot
+   (the last durable position plus `new_start`), and runs `fdatasync` on
+   `SYNCED`. A request that would not advance the start is a no-op without
+   a slot write.
+3. The writer unlinks the victims.
+4. The writer `fsync`s the `wal/` directory, then replies.
 
 The start is durable before any unlink. Later slot writes carry the new
-`start` from the writer's memory.
+`start` from the writer's memory. If step 2 fails, nothing is unlinked; any
+failure poisons the WAL and the engine becomes read-only.
 
 ### Recovery rule
 
@@ -155,21 +159,28 @@ Open-time mutations:
   that holds data. `S` is unchanged and the new base is contiguous. A crash
   after creating the segment leaves an empty segment that the next open
   reuses (as today).
-- **Empty last segment whose base is below `next_seq`** (`next_seq` raised
-  by `manifest.max_seq`). Today this case removes the segment and then
-  creates a new one, and a crash in between is refused ("watermark refers
-  to a segment which does not exist") although nothing was lost. Proposed
-  order:
-  1. write the slot `{start = next_seq, segment = next_seq, offset =
-     header length, last_seq = next_seq - 1}` and `fdatasync` it;
-  2. unlink the empty segment;
-  3. create the new segment.
-
-  Recovery rule for this case: if the missing segment is `S` and also
-  `watermark.segment_base`, and the watermark records no synced records in
-  it (offset = header length, `last_seq = S - 1`), it cannot have held an
-  acknowledged record. Recovery recreates it instead of refusing. A crash
-  after step 1 therefore opens.
+- **`next_seq` beyond the end of the log** (`min_next_seq`, from
+  `manifest.max_seq`, is larger than the next sequence the WAL would use).
+  An empty last segment says nothing about earlier segments, and
+  `manifest.max_seq` is not a bound below which nothing is needed (the
+  two-stream fixture), so neither authorizes moving the start:
+  - if any required segment still holds a record, startup is refused with
+    a corruption error and no file changes. Moving the start could drop a
+    needed record; continuing behind a gap would make the next start fail
+    (the earlier code did that: the first start succeeded and created the
+    gap). Under `wal_sync = always` this state cannot arise; with
+    `interval`/`never` it can after an OS crash (R-32). Test:
+    `manifest_max_seq_beyond_the_wal_does_not_move_its_start`;
+  - if no required segment holds a record, nothing at or after the start is
+    needed (everything below it was reclaimed by the engine), so the start
+    moves to `next_seq`: write the slot `{start = next_seq, segment =
+    next_seq, offset = header length, last_seq = next_seq - 1}` and
+    `fdatasync` it, unlink the empty segments, create the new one. A crash
+    after the slot write leaves the start segment missing while the
+    watermark records no synced byte in it (it is the watermark's segment,
+    offset = header length, `last_seq = S - 1`): it cannot have held an
+    acknowledged record, and recovery recreates it. Test:
+    `missing_empty_start_segment_is_recreated_only_if_nothing_was_synced_in_it`.
 - **First open of a fresh WAL.** It creates segment `min_next_seq` and then
   writes the first slot with `start = min_next_seq`. A crash before the
   slot write leaves `SYNCED` never written and a segment without data,
@@ -202,13 +213,25 @@ Open-time mutations:
   deleted `SYNCED` while data exists (F17).
 - **Deliberate rewriting of `SYNCED`.**
 
-## Tests to add with the implementation
+## Tests
 
-- Remove `#[ignore]` from the two reproduction tests.
-- Failpoints `wal-reclaim-after-slot` and `wal-reclaim-after-unlink` (one
-  victim unlinked, directory not synced): every row present and the
-  leftovers deleted.
-- A v1-slot directory adopts its start, writes v2, and later refuses a
-  missing start segment.
-- The empty-last-segment open order, with a crash after the slot write.
-- A refusal leaves the tree byte-identical (the existing helper).
+- `crates/vraxelith-storage/tests/crash.rs`: the two reproductions above
+  (no longer ignored; two refused opens, byte-identical tree, with
+  `MANIFEST.tmp`, a WAL temp file and an orphan segment left in place in
+  the two-stream case), the legitimate control (empty last segment, start
+  unchanged across reopens), `manifest_max_seq_beyond_the_wal_does_not_move_its_start`,
+  and `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoints
+  `wal-watermark-sync`: nothing unlinked; `wal-reclaim-before-unlink`: start
+  durable, nothing unlinked; `wal-reclaim-after-unlink`: part-way; every
+  case read-only, then every row after restart).
+- `crates/vraxelith-wal/tests/wal.rs`: `stale_and_equal_reclaim_requests_are_no_ops`
+  (no slot write, no unlink), `rotation_after_reclaim_keeps_the_recorded_start`,
+  `version_1_watermark_adopts_its_first_segment_and_records_it` (a prefix
+  lost before adoption is not detected; after adoption it is),
+  `min_next_seq_beyond_a_log_with_records_is_refused`,
+  `missing_empty_start_segment_is_recreated_only_if_nothing_was_synced_in_it`.
+- `crates/vraxelith-wal/src/watermark.rs` unit tests: version 1 slots read
+  without a start and upgrade on write; a version 1 slot newer than a
+  version 2 slot is corruption.
+- Downgrade: the `aa1cc07` build refuses a directory written by this build
+  (`docs/compatibility.md`).

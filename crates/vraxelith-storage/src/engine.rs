@@ -440,7 +440,17 @@ impl Engine {
             refuse_missing_manifest(&dir)?;
         }
         let checked = loaded.map(|m| check_schema_version(m, &dir)).transpose()?;
-        check_wal_replayable(&dir.join(WAL_DIR), cfg.max_record_bytes)?;
+        // The same read-only WAL checks as `Wal::open` (shared code), here
+        // before the manifest temp file or orphans are removed: a missing
+        // required WAL segment is refused with every file left in place.
+        let min_next_seq = checked.as_ref().map_or(0, |(m, _)| m.max_seq) + 1;
+        let wal_checked =
+            vraxelith_wal::validate(&dir.join(WAL_DIR), cfg.max_record_bytes, min_next_seq)?;
+        check_wal_replayable(
+            &dir.join(WAL_DIR),
+            &wal_checked.segments,
+            cfg.max_record_bytes,
+        )?;
         Manifest::remove_temp(&dir)?;
         let (manifest, schema_upgrade) = match checked {
             Some(c) => c,
@@ -902,7 +912,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Delete WAL segments whose records are all contained in segments.
+    /// Reclaim WAL segments whose records are all contained in segments.
+    /// The checkpoint is computed under `ingest_order`, which is released
+    /// before waiting for the WAL writer (it records the new start of the
+    /// log durably before unlinking). A failure leaves durability uncertain
+    /// and is fatal.
     async fn truncate_wal(&self) -> Result<()> {
         let through = {
             let _order = self.ingest_order.lock().await;
@@ -922,7 +936,10 @@ impl Engine {
                 None => self.wal.next_seq() - 1,
             }
         };
-        self.wal.remove_through(through)?;
+        self.wal
+            .reclaim_through(through)
+            .await
+            .map_err(|e| self.set_fatal(format!("WAL reclamation failed: {e}")))?;
         Ok(())
     }
 
@@ -1579,11 +1596,8 @@ fn write_segment(
 /// Read-only check that this build can replay every WAL record
 /// (`IngestPayload::decode` refuses older converter versions). Runs before
 /// recovery mutates anything; other WAL problems are left to WAL recovery.
-fn check_wal_replayable(wal_dir: &Path, max_record_bytes: usize) -> Result<()> {
-    if !wal_dir.is_dir() {
-        return Ok(());
-    }
-    for base in vraxelith_wal::segment_bases(wal_dir)? {
+fn check_wal_replayable(wal_dir: &Path, segments: &[u64], max_record_bytes: usize) -> Result<()> {
+    for &base in segments {
         let path = wal_dir.join(vraxelith_wal::segment_file_name(base));
         let mut incompatible = None;
         let _ =

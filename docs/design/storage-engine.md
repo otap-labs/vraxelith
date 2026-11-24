@@ -502,7 +502,12 @@ open(data_dir):
   check table_schema_version == SCHEMA_VERSION     # no write here
       (no segments: upgrade needed, persisted after WAL decoding;
        otherwise fail: IncompatibleSchema)
-  check_wal_replayable: scan every WAL segment, decode each payload
+  vraxelith_wal::validate(min_next_seq = manifest.max_seq + 1)   # shared with wal.open
+      read wal/SYNCED (never create): start of the log, synced watermark
+      recorded start segment missing -> fail: Corruption ("required WAL segment")
+      continuity, watermark checks, gaps; min_next_seq beyond a log with records
+          -> fail: Corruption
+  check_wal_replayable: scan every required WAL segment, decode each payload
       older converter version -> fail: IncompatibleSchema
   # recovery: mutations start here
   delete MANIFEST.tmp
@@ -510,16 +515,19 @@ open(data_dir):
   delete files under segments/ not referenced by manifest   # orphans, *.tmp
   check every referenced segment exists with recorded size
   wal.open(min_next_seq = manifest.max_seq + 1):
+      validate again (same code; nothing has changed the WAL since)
       read wal/SYNCED, never create it here: Missing / NeverWritten / Exact
       any written slot damaged -> refuse (corruption)
-      scan all WAL files: CRC, length bounds, sequence continuity
+      version-1 slot (no start recorded): adopt the first segment, warn
+      remove *.wal.tmp and segments below the recorded start (interrupted reclaim)
+      scan required WAL files: CRC, length bounds, sequence continuity
       no watermark and a format-2 segment holds data -> refuse (corruption)
       LAST file: damage below the watermark -> refuse to start (corruption)
                  invalid suffix above it -> truncate (torn, never acknowledged)
                  legacy WAL (all format 1, no watermark) -> truncate, warn
       invalid data elsewhere / gaps -> refuse to start (corruption)
       fsync the previous last segment, create SYNCED if missing,
-      move the watermark to the active segment
+      move the watermark to the active segment (version-2 slot with the start)
   decode every WAL payload
   persist an in-place schema upgrade (only now, after all payloads decoded)
   for record in wal (in seq order):
@@ -534,8 +542,9 @@ flowchart TD
   A["flock(LOCK)"] -->|"already locked"| X1["fail"]
   A --> C["load MANIFEST,<br/>verify CRC32C"]
   C -->|"segments with another<br/>schema version"| X3["fail:<br/>IncompatibleSchema"]
-  C --> P["read-only scan:<br/>decode every<br/>WAL payload"]
+  C --> P["read-only WAL checks:<br/>start, continuity,<br/>payload versions"]
   P -->|"older converter<br/>version"| X4["fail:<br/>IncompatibleSchema"]
+  P -->|"required WAL segment<br/>missing"| X5["fail:<br/>Corruption,<br/>files unchanged"]
   P --> B["delete MANIFEST.tmp,<br/>create empty<br/>MANIFEST if none"]
   B --> D["delete unreferenced<br/>files<br/>under segments/"]
   D --> E["check referenced<br/>segments exist<br/>with recorded size"]
@@ -564,16 +573,20 @@ flowchart TD
    reclaimed;
 2. check the table schema version (`check_schema_version` no longer writes; it returns
    whether an in-place upgrade is needed);
-3. `check_wal_replayable`: a read-only scan of every WAL segment
-   (`vraxelith_wal::segment_bases` + `scan_segment`) that decodes each payload and
-   returns `IncompatibleSchema` for any converter-version-1 record.
+3. `vraxelith_wal::validate`: the read-only part of WAL recovery, the same code
+   `Wal::open` runs. It refuses a missing required segment (from the start recorded in
+   `wal/SYNCED`), gaps, damaged synced data or watermark slots, and `min_next_seq`
+   beyond the end of a log that still holds records (RISKS R-37);
+4. `check_wal_replayable`: a read-only scan of every required WAL segment that decodes
+   each payload and returns `IncompatibleSchema` for any converter-version-1 record.
 
 Only then does recovery mutate anything: `MANIFEST.tmp` removal, orphan removal,
 `Wal::open` (truncation, new segment, watermark), replay, and (if needed) persisting the
 schema upgrade.
 
 Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks,
-or `Corruption` for a missing `MANIFEST` in an existing database) leaves every file name and byte of the data directory unchanged (the lock file aside,
+`Corruption` for a missing `MANIFEST` in an existing database, or a WAL `Corruption` from
+`validate`) leaves every file name and byte of the data directory unchanged (the lock file aside,
 which already existed). The previous build can therefore still open it.
 
 Why: previously `Engine::open` called the mutating `Wal::open` (new segment
@@ -687,6 +700,9 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F24 | Corrupt compaction input (checksum mismatch, even if it still decodes) | Input file differs from the manifest CRC | Compaction fails with a corruption error before writing; nothing published; engine stays writable; `verify` reports the file |
 | F25 | Logs compaction input with a valid CRC but rows out of sort order | Input file matches the manifest; merge output partially written to `*.parquet.tmp` | Compaction fails with a corruption error naming the input; nothing published; inputs stay live and readable; engine stays writable; the temporary file is deleted as an orphan at the next start |
 | F26 | `MANIFEST` missing (deleted or lost) in an existing database | Segment files, WAL, possibly `MANIFEST.tmp`; no `MANIFEST` | Startup refuses with a corruption error before any change; every file kept, so restoring `MANIFEST` (for example from a backup) recovers. A fresh directory (lock file and empty directories only) still initializes |
+| F27 | A required WAL segment (at or after the recorded start) deleted or lost, later segments and `SYNCED` intact | Records of that segment gone | Startup refuses with a corruption error naming the segment, before any change; every file kept |
+| F28 | Crash during WAL reclamation: after the new start is durable, before or part-way through unlinking | Segments below the recorded start remain | Startup removes them as leftovers; every needed record is at or after the start |
+| F29 | WAL reclamation cannot record the new start (write or `fdatasync` of `SYNCED` fails) | Nothing unlinked; slot possibly written | WAL poisoned -> engine read-only (1); restart recovers with either start |
 
 (1) Restart recovers from disk.
 
@@ -726,6 +742,9 @@ Tests per scenario:
 | F24 | `engine.rs` `compaction_refuses_an_input_that_does_not_match_its_checksum` |
 | F25 | `engine.rs` `compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary`; unit `stream_merge::tests::input_out_of_sort_order_is_corruption` (within a batch and at a boundary) |
 | F26 | `crash.rs` `missing_manifest_with_flushed_segments_is_refused_and_preserved` (WAL record already reclaimed), `missing_manifest_with_wal_data_is_refused_and_keeps_manifest_tmp`, `fresh_directory_with_lock_file_and_empty_dirs_initializes` |
+| F27 | `crash.rs` `missing_first_wal_segment_with_unflushed_records_is_refused` (review's case), `missing_needed_wal_segment_below_manifest_max_seq_is_refused` (two streams; with `MANIFEST.tmp`, a WAL temp file and an orphan segment left in place), control `legitimately_reclaimed_wal_prefix_opens_with_every_row`; `manifest_max_seq_beyond_the_wal_does_not_move_its_start`; `vraxelith-wal` `version_1_watermark_adopts_its_first_segment_and_records_it`, `missing_empty_start_segment_is_recreated_only_if_nothing_was_synced_in_it` |
+| F28 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoints `wal-reclaim-before-unlink`, `wal-reclaim-after-unlink`) |
+| F29 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoint `wal-watermark-sync`); `vraxelith-wal` `stale_and_equal_reclaim_requests_are_no_ops`, `rotation_after_reclaim_keeps_the_recorded_start` |
 
 ## 8. Concurrency model
 

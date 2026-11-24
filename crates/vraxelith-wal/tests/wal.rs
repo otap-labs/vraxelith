@@ -83,12 +83,12 @@ fn append_reopen_replay_with_rotation() {
 }
 
 #[test]
-fn remove_through_keeps_unflushed_records() {
+fn reclaim_through_keeps_unflushed_records() {
     let d = tempfile::tempdir().unwrap();
     write_n(cfg(d.path()), 300, SyncPolicy::Always);
     let (wal, _) = Wal::open(cfg(d.path())).unwrap();
     let before = wal.segment_count();
-    let removed = wal.remove_through(150).unwrap();
+    let removed = rt().block_on(wal.reclaim_through(150)).unwrap();
     assert!(removed > 0 && removed < before);
     let got = collect(&wal, 151);
     assert_eq!(got.len(), 150);
@@ -522,4 +522,196 @@ fn legacy_wal_without_watermark_falls_back_to_tail_truncation() {
         vraxelith_wal::watermark::read(d.path()).unwrap(),
         WatermarkState::Exact(_)
     ));
+}
+
+// --- Start of the log (RISKS R-37) ---
+
+/// File name -> bytes for every file in a WAL directory.
+fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().to_string(),
+                fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The start of the log recorded in the newest watermark slot.
+fn start_of(dir: &Path) -> Option<u64> {
+    vraxelith_wal::watermark::read(dir)
+        .unwrap()
+        .watermark()
+        .unwrap()
+        .start_base
+}
+
+fn bases(dir: &Path) -> Vec<u64> {
+    vraxelith_wal::segment_bases(dir).unwrap()
+}
+
+#[test]
+fn stale_and_equal_reclaim_requests_are_no_ops() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(cfg(d.path()), 300, SyncPolicy::Always);
+    let (wal, _) = Wal::open(cfg(d.path())).unwrap();
+    let rt = rt();
+    assert!(rt.block_on(wal.reclaim_through(150)).unwrap() > 0);
+    let start = start_of(d.path()).unwrap();
+    assert_eq!(start, bases(d.path())[0]);
+    assert!(start <= 151);
+    // The same checkpoint (equal start) and older ones: no slot write, no
+    // unlink.
+    let before = tree(d.path());
+    for checkpoint in [150, start - 1, 100, 0] {
+        assert_eq!(rt.block_on(wal.reclaim_through(checkpoint)).unwrap(), 0);
+        assert_eq!(
+            tree(d.path()),
+            before,
+            "checkpoint {checkpoint} changed the WAL"
+        );
+    }
+    assert_eq!(collect(&wal, 151).len(), 150);
+}
+
+#[test]
+fn rotation_after_reclaim_keeps_the_recorded_start() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(cfg(d.path()), 300, SyncPolicy::Always);
+    let (wal, _) = Wal::open(cfg(d.path())).unwrap();
+    let rt = rt();
+    rt.block_on(wal.reclaim_through(150)).unwrap();
+    let start = start_of(d.path()).unwrap();
+    let segments = wal.segment_count();
+    rt.block_on(async {
+        for i in 300..600 {
+            assert_eq!(wal.append(1, payload(i)).await.unwrap(), i + 1);
+        }
+    });
+    assert!(wal.segment_count() > segments, "no rotation");
+    // Every slot written since (group commits and rotations) carries it.
+    assert_eq!(start_of(d.path()), Some(start));
+    wal.close().unwrap();
+    drop(wal);
+    let (wal, rep) = Wal::open(cfg(d.path())).unwrap();
+    assert_eq!(
+        (
+            rep.start_base,
+            rep.start_adopted,
+            rep.leftover_segments_removed
+        ),
+        (start, false, 0)
+    );
+    let got = collect(&wal, 151);
+    assert_eq!(got.len(), 450);
+    assert!(got.windows(2).all(|w| w[0].0 + 1 == w[1].0));
+}
+
+/// Rewrite `SYNCED` as a build without the start base left it: the newest
+/// watermark as a version 1 slot (44 bytes), the other slot empty.
+fn make_watermark_v1(dir: &Path) {
+    let w = vraxelith_wal::watermark::read(dir)
+        .unwrap()
+        .watermark()
+        .unwrap();
+    let mut b = vec![0u8; 2 * vraxelith_wal::watermark::SLOT_STRIDE as usize];
+    b[0..8].copy_from_slice(b"VRXSYNC1");
+    b[8..16].copy_from_slice(&1u64.to_le_bytes());
+    b[16..24].copy_from_slice(&w.segment_base.to_le_bytes());
+    b[24..32].copy_from_slice(&w.offset.to_le_bytes());
+    b[32..40].copy_from_slice(&w.last_seq.to_le_bytes());
+    let crc = crc32c::crc32c(&b[0..40]);
+    b[40..44].copy_from_slice(&crc.to_le_bytes());
+    fs::write(dir.join(WATERMARK_FILE), b).unwrap();
+}
+
+/// Upgrade from a version 1 watermark. Its start is not recorded, so the
+/// first open adopts the first surviving segment: a prefix lost *before*
+/// the upgrade cannot be detected. From then on the start is recorded, and
+/// losing it is refused with the directory left unchanged.
+#[test]
+fn version_1_watermark_adopts_its_first_segment_and_records_it() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(cfg(d.path()), 300, SyncPolicy::Always);
+    let b = bases(d.path());
+    assert!(b.len() >= 4, "{b:?}");
+    make_watermark_v1(d.path());
+    assert_eq!(start_of(d.path()), None);
+    fs::remove_file(d.path().join(segment_file_name(b[0]))).unwrap();
+
+    let (wal, rep) = Wal::open(cfg(d.path())).unwrap();
+    assert!(rep.start_adopted);
+    assert_eq!(rep.start_base, b[1]);
+    assert_eq!(start_of(d.path()), Some(b[1]));
+    // Undetectable: the records of the segment lost before adoption are gone.
+    assert_eq!(collect(&wal, 1)[0].0, b[1]);
+    wal.close().unwrap();
+    drop(wal);
+
+    fs::remove_file(d.path().join(segment_file_name(b[1]))).unwrap();
+    let before = tree(d.path());
+    for _ in 0..2 {
+        match Wal::open(cfg(d.path())) {
+            Err(WalError::Corruption { reason, .. }) => {
+                assert!(reason.contains("required WAL segment"), "{reason}")
+            }
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("lost start segment accepted after adoption"),
+        }
+        assert_eq!(tree(d.path()), before);
+    }
+}
+
+/// `min_next_seq` beyond the end of a log that still holds records: moving
+/// the start forward could skip a record that is still needed (the WAL
+/// cannot tell), and continuing behind a gap would make the next start
+/// fail. Refused, nothing changed.
+#[test]
+fn min_next_seq_beyond_a_log_with_records_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    write_n(big_cfg(d.path()), 5, SyncPolicy::Always);
+    let mut c = big_cfg(d.path());
+    c.min_next_seq = 20;
+    let before = tree(d.path());
+    match Wal::open(c) {
+        Err(WalError::Corruption { reason, .. }) => {
+            assert!(reason.contains("already in use"), "{reason}")
+        }
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("opened behind a gap"),
+    }
+    assert_eq!(tree(d.path()), before);
+    let (wal, _) = Wal::open(big_cfg(d.path())).unwrap();
+    assert_eq!(collect(&wal, 1).len(), 5);
+}
+
+/// A log with no record moves its start to `min_next_seq`, recording the
+/// new start before creating the segment. A crash in between leaves the
+/// start segment missing while the watermark says nothing was synced in
+/// it: recovery recreates it. Once a record in it was synced, losing it is
+/// corruption.
+#[test]
+fn missing_empty_start_segment_is_recreated_only_if_nothing_was_synced_in_it() {
+    let d = tempfile::tempdir().unwrap();
+    drop(Wal::open(cfg(d.path())).unwrap());
+    let mut c = cfg(d.path());
+    c.min_next_seq = 11;
+    {
+        let (wal, rep) = Wal::open(c.clone()).unwrap();
+        assert_eq!(rep.start_base, 11);
+        wal.close().unwrap();
+    }
+    assert_eq!(bases(d.path()), [11]);
+    fs::remove_file(d.path().join(segment_file_name(11))).unwrap();
+    let (wal, rep) = Wal::open(c.clone()).unwrap();
+    assert_eq!((rep.start_base, bases(d.path())), (11, vec![11]));
+    assert_eq!(rt().block_on(wal.append(1, payload(0))).unwrap(), 11);
+    wal.close().unwrap();
+    drop(wal);
+
+    fs::remove_file(d.path().join(segment_file_name(11))).unwrap();
+    assert!(matches!(Wal::open(c), Err(WalError::Corruption { .. })));
 }

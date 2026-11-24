@@ -102,9 +102,12 @@ pub fn fix_wal_segment(b: &mut [u8]) {
 /// Recompute the CRC of each non-empty watermark slot.
 pub fn fix_watermark(b: &mut [u8]) {
     for at in [0, SLOT_STRIDE as usize] {
-        if b.len() >= at + 44 && b[at..at + 44].iter().any(|&x| x != 0) {
-            let crc = crc32c::crc32c(&b[at..at + 40]);
-            b[at + 40..at + 44].copy_from_slice(&crc.to_le_bytes());
+        // Version 2 slots (magic `VRXSYNC2`) are 52 bytes with the CRC over
+        // 0..48 at 48; version 1 slots are 44 bytes with the CRC at 40.
+        let body = if b.len() >= at + 8 && &b[at..at + 8] == b"VRXSYNC2" { 48 } else { 40 };
+        if b.len() >= at + body + 4 && b[at..at + body + 4].iter().any(|&x| x != 0) {
+            let crc = crc32c::crc32c(&b[at..at + body]);
+            b[at + body..at + body + 4].copy_from_slice(&crc.to_le_bytes());
         }
     }
 }
@@ -173,8 +176,9 @@ pub fn wal_segment(data: &[u8]) {
 
 /// Independent oracle for the watermark rules documented in
 /// `vraxelith_wal::watermark`: wrong length or any damaged written slot is
-/// corruption, no written slot is `NeverWritten`, otherwise the valid slot
-/// with the highest counter wins.
+/// corruption, a version 1 slot newer than a version 2 slot is corruption,
+/// no written slot is `NeverWritten`, otherwise the valid slot with the
+/// highest counter wins.
 enum Expect {
     Corrupt,
     NeverWritten,
@@ -187,13 +191,23 @@ fn watermark_oracle(b: &[u8]) -> Expect {
     }
     let u = |s: &[u8], at: usize| u64::from_le_bytes(s[at..at + 8].try_into().expect("8 bytes"));
     let mut valid = Vec::new();
+    let mut versions = Vec::new();
     for at in [0, SLOT_STRIDE as usize] {
-        let s = &b[at..at + 44];
+        let s = &b[at..at + 52];
         if s.iter().all(|&x| x == 0) {
             continue;
         }
-        let crc = u32::from_le_bytes(s[40..44].try_into().expect("4 bytes"));
-        if &s[0..8] != b"VRXSYNC1" || crc32c::crc32c(&s[0..40]) != crc {
+        let (v2, body) = match &s[0..8] {
+            b"VRXSYNC2" => (true, 48),
+            b"VRXSYNC1" => (false, 40),
+            _ => return Expect::Corrupt,
+        };
+        let crc = u32::from_le_bytes(s[body..body + 4].try_into().expect("4 bytes"));
+        if crc32c::crc32c(&s[0..body]) != crc {
+            return Expect::Corrupt;
+        }
+        // A version 1 slot is 44 bytes; the rest of its area is empty.
+        if !v2 && s[44..52].iter().any(|&x| x != 0) {
             return Expect::Corrupt;
         }
         // The writer can never reach counter u64::MAX (one increment per
@@ -202,6 +216,12 @@ fn watermark_oracle(b: &[u8]) -> Expect {
             return Expect::Corrupt;
         }
         valid.push((u(s, 8), (u(s, 16), u(s, 24), u(s, 32))));
+        versions.push((u(s, 8), v2));
+    }
+    // This build writes only version 2: a version 1 slot newer than a
+    // version 2 slot did not come from the update protocol.
+    if versions.iter().any(|&(c1, v2)| !v2 && versions.iter().any(|&(c2, w2)| w2 && c2 < c1)) {
+        return Expect::Corrupt;
     }
     let Some(max) = valid.iter().map(|v| v.0).max() else {
         return Expect::NeverWritten;
