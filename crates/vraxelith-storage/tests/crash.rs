@@ -1301,3 +1301,96 @@ fn cancelled_compaction_publication_cannot_race_a_later_flush() {
     let _scenario = fail::FailScenario::setup();
     cancelled_compaction_then_flush("manifest-before-rename", false);
 }
+
+/// Wait for a spawned task, failing instead of hanging after `bound`.
+fn settle<T>(
+    rt: &tokio::runtime::Runtime,
+    what: &str,
+    h: tokio::task::JoinHandle<T>,
+    bound: std::time::Duration,
+) -> T {
+    rt.block_on(async { tokio::time::timeout(bound, h).await })
+        .unwrap_or_else(|_| panic!("{what} still waiting {bound:?} after the WAL failed"))
+        .unwrap()
+}
+
+/// A flush waits (`wait_committed`) for a WAL record whose write then fails;
+/// a graceful shutdown waits behind that flush (manifest lock). Both must
+/// finish with errors within a bounded time instead of waiting forever on a
+/// poisoned WAL.
+#[test]
+fn flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    const BOUND: Duration = Duration::from_secs(10);
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    let r = synth::logs_request(1, 1, 20, BASE, 1_000);
+    rt.block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+        .unwrap();
+
+    // Block the writer inside the next write.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let armed = AtomicBool::new(true);
+    fail::cfg_callback("wal-write", move || {
+        if armed.swap(false, SeqCst) {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(BOUND)
+                .expect("never released");
+        }
+    })
+    .unwrap();
+    // Signal once a commit waiter is about to sleep.
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let parked_armed = AtomicBool::new(true);
+    fail::cfg_callback("wal-wait-before-sleep", move || {
+        if parked_armed.swap(false, SeqCst) {
+            parked_tx.send(()).unwrap();
+        }
+    })
+    .unwrap();
+
+    let before = engine.stats().memtable_bytes;
+    let e = engine.clone();
+    let r = synth::logs_request(2, 1, 20, BASE, 1_000);
+    let ingest = rt.spawn(async move { e.ingest("t", OtlpRequest::Logs(r)).await });
+    entered_rx
+        .recv_timeout(BOUND)
+        .expect("writer never blocked");
+    // The record is inserted into the memtable before its commit is awaited.
+    let deadline = Instant::now() + BOUND;
+    while engine.stats().memtable_bytes == before {
+        assert!(
+            Instant::now() < deadline,
+            "record never reached the memtable"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let e = engine.clone();
+    let flush = rt.spawn(async move { e.flush(true).await });
+    parked_rx
+        .recv_timeout(BOUND)
+        .expect("flush never waited for the uncommitted record");
+    let e = engine.clone();
+    let shutdown = rt.spawn(async move { e.shutdown().await });
+
+    fail::cfg("wal-partial-write", "return").unwrap();
+    release_tx.send(()).unwrap();
+    let ingested = settle(&rt, "ingest", ingest, BOUND);
+    assert!(ingested.is_err(), "{ingested:?}");
+    let flushed = settle(&rt, "flush", flush, BOUND);
+    assert!(flushed.is_err(), "{flushed:?}");
+    let shut = settle(&rt, "shutdown", shutdown, BOUND);
+    assert!(shut.is_err(), "{shut:?}");
+    fail::remove("wal-partial-write");
+    fail::remove("wal-wait-before-sleep");
+    fail::remove("wal-write");
+}

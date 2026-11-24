@@ -229,3 +229,159 @@ fn reclaim_failure_stops_later_reclaims_and_rotation_in_the_same_batch() {
     }
     scenario.teardown();
 }
+
+/// A waker that records whether it was woken.
+struct Flag(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Flag {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Block the writer inside its next `do_write` (once); returns the channel
+/// that says it is blocked and the one that releases it.
+fn block_next_write() -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fail::cfg_callback("wal-write", move || {
+        if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("writer never released");
+        }
+    })
+    .unwrap();
+    (entered_rx, release_tx)
+}
+
+/// `wait_committed(6)` is parked (polled once, registered, `Pending`) while
+/// record 6 is being written; the write then fails and poisons the WAL. The
+/// waiter must be woken and get the poison error, with the WAL still open
+/// (so neither shutdown nor channel closure can wake it). Records already
+/// committed keep their sequence and successful waits.
+#[test]
+fn parked_commit_waiter_is_woken_by_a_write_failure() {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::task::{Context, Poll};
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (wal, _) = Wal::open(big_cfg(d.path())).unwrap();
+    rt.block_on(async {
+        for i in 0..5 {
+            wal.append(1, payload(i)).await.unwrap();
+        }
+    });
+    assert_eq!(wal.committed_seq(), 5);
+    let (entered, release) = block_next_write();
+    std::thread::scope(|s| {
+        let append = s.spawn(|| rt.block_on(wal.append(1, payload(5))));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("writer never blocked");
+        // Park the waiter for the uncommitted record.
+        let flag = Arc::new(Flag(false.into()));
+        let waker = std::task::Waker::from(flag.clone());
+        let mut wait = Box::pin(wal.wait_committed(6));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        // A committed record still waits successfully.
+        assert!(rt.block_on(wal.wait_committed(5)).is_ok());
+
+        fail::cfg("wal-partial-write", "return").unwrap();
+        release.send(()).unwrap();
+        let r = append.join().unwrap();
+        assert!(matches!(r, Err(WalError::Poisoned(_))), "{r:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !flag.0.load(SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            flag.0.load(SeqCst),
+            "the waiter parked on record 6 was never woken by the write failure"
+        );
+        match wait.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(Err(WalError::Poisoned(_))) => {}
+            other => panic!("expected the poison error, got {other:?}"),
+        }
+    });
+    fail::remove("wal-partial-write");
+    fail::remove("wal-write");
+    // Still open: committed sequence and successful waits are preserved.
+    assert!(wal.is_poisoned());
+    assert_eq!(wal.committed_seq(), 5);
+    assert!(rt.block_on(wal.wait_committed(5)).is_ok());
+    assert!(matches!(
+        rt.block_on(wal.wait_committed(6)),
+        Err(WalError::Poisoned(_))
+    ));
+    drop(wal);
+    scenario.teardown();
+}
+
+/// The failure lands after the waiter checked the state and before it goes
+/// to sleep (a `wal-wait-before-sleep` callback releases the blocked writer
+/// and waits until the WAL is poisoned). The waiter must still get the
+/// poison error promptly, with the WAL open.
+#[test]
+fn write_failure_between_check_and_sleep_still_wakes_the_waiter() {
+    use std::sync::Arc;
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (wal, _) = Wal::open(big_cfg(d.path())).unwrap();
+    let wal = Arc::new(wal);
+    rt.block_on(wal.append(1, payload(0))).unwrap();
+    let (entered, release) = block_next_write();
+    fail::cfg("wal-partial-write", "return").unwrap();
+    {
+        let wal = wal.clone();
+        let armed = std::sync::atomic::AtomicBool::new(true);
+        let release = std::sync::Mutex::new(release);
+        fail::cfg_callback("wal-wait-before-sleep", move || {
+            if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                release.lock().unwrap().send(()).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !wal.is_poisoned() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(wal.is_poisoned(), "the write did not fail");
+            }
+        })
+        .unwrap();
+    }
+    let w = wal.clone();
+    let append = std::thread::spawn(move || rt_append(&w));
+    entered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("writer never blocked");
+    let r = rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), wal.wait_committed(2)).await
+    });
+    assert!(
+        matches!(r, Ok(Err(WalError::Poisoned(_)))),
+        "waiter not woken by a failure between its check and its sleep: {r:?}"
+    );
+    assert!(matches!(append.join().unwrap(), Err(WalError::Poisoned(_))));
+    fail::remove("wal-wait-before-sleep");
+    fail::remove("wal-partial-write");
+    fail::remove("wal-write");
+    assert_eq!(wal.committed_seq(), 1);
+    drop(wal);
+    scenario.teardown();
+}
+
+fn rt_append(wal: &Wal) -> Result<u64, WalError> {
+    rt().block_on(wal.append(1, payload(1)))
+}

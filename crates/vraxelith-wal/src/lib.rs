@@ -215,6 +215,14 @@ impl Shared {
             *g = Some(reason);
         }
         self.poisoned.store(true, Ordering::SeqCst);
+        // Wake every `wait_committed` waiter: no further sequence will ever be
+        // committed, so a waiter parked on the committed watch would otherwise
+        // sleep until the WAL is dropped. `send_modify` notifies without
+        // changing the committed sequence. It runs after the flag is set: a
+        // waiter that checked the flag before it was set has already marked
+        // the current value seen, so its `changed()` returns at once and the
+        // next check sees the poison.
+        self.committed.send_modify(|_| {});
     }
 
     fn poison_error(&self) -> Option<WalError> {
@@ -844,6 +852,9 @@ impl Wal {
             if let Some(e) = self.shared.poison_error() {
                 return Err(e);
             }
+            // Tests: the waiter has checked the state and is about to sleep.
+            #[cfg(feature = "failpoints")]
+            fail::fail_point!("wal-wait-before-sleep");
             if rx.changed().await.is_err() {
                 return Err(WalError::Closed);
             }

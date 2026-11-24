@@ -23,7 +23,7 @@ Contents:
 | Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36, R-37 |
 | Mitigated | R-03, R-08, R-15, R-30, R-35 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
-| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34, R-38 |
+| Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34, R-38, R-39 |
 
 ## Risk register
 
@@ -70,6 +70,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
 | [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST` or a lost first unreclaimed WAL segment silently lost acknowledged rows | Open (missing `MANIFEST` and missing WAL prefix fixed; loss of the whole `wal/` directory not detected) |
 | [R-38](#r-38) | Cancelling a maintenance caller released the manifest lock while its worker still ran | A cancelled compaction's merge overwrote a segment a later flush had published (wrong file under a valid manifest entry) | **Resolved** |
+| [R-39](#r-39) | A WAL failure did not wake commit waiters | A flush waiting for a record whose write failed hung forever, holding the manifest lock, and graceful shutdown hung behind it | **Resolved** |
 | [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
 
 ## Details
@@ -898,3 +899,29 @@ Short form. Full description and mitigation for each risk are in
   and the exact acknowledged rows (multiset) before and after reopening.
   All three fail without the fix (removing only the maintenance wrapper
   fails the maintenance variant).
+
+### R-39
+
+- **Risk:** `Wal::wait_committed` slept on the committed-sequence watch,
+  but poisoning the WAL only set a flag. A waiter for a record that was
+  never committed was woken only by a later commit (none comes after a
+  poison) or by dropping the WAL.
+- **Found (2026-11-24, on `d2306f8`):** with the writer blocked inside a
+  write, `wait_committed(6)` was parked (polled once, `Pending`); the write
+  then failed. With the WAL still open, the waiter was never woken. A
+  failure landing between the waiter's poison check and its sleep (failpoint
+  `wal-wait-before-sleep`) left it waiting past the 5 s bound. In the
+  engine, a flush waiting for such a record held the manifest lock forever:
+  `flush` and a graceful `shutdown` behind it were each still waiting 10 s
+  after the failure.
+- **Resolution:** `Shared::poison` notifies the watch (`send_modify`, value
+  unchanged) after setting the flag. A waiter that checked the flag before
+  it was set has already marked the current value seen, so its sleep
+  returns at once and the next check sees the poison. The committed
+  sequence and waits for committed records are unchanged.
+- **Tests:** `vraxelith-wal/tests/failpoints.rs`
+  `parked_commit_waiter_is_woken_by_a_write_failure` (custom waker; WAL
+  kept open), `write_failure_between_check_and_sleep_still_wakes_the_waiter`;
+  `vraxelith-storage/tests/crash.rs`
+  `flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors`
+  (both finish with errors within 10 s). All three fail without the fix.

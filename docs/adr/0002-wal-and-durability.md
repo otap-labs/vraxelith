@@ -42,6 +42,10 @@ The policy is explicit in configuration.
   watermark - **poisons** the WAL and makes the engine read-only until restart.
   Reason: Linux may drop dirty pages after a failed `fsync`, so retrying could report
   false success.
+* Poisoning wakes every `wait_committed` waiter, which then returns the poison error;
+  waits for already committed records still succeed and the committed sequence is
+  unchanged. (Before RISKS R-39, a waiter for an uncommitted record slept until the WAL
+  was dropped.)
 * Recovery truncates an invalid suffix of the *last* segment only, and only **above**
   the synced watermark (torn writes of never-acknowledged records). See
   [Synced watermark](#synced-watermark).

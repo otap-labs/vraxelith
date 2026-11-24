@@ -704,6 +704,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F28 | Crash during WAL reclamation: after the new start is durable, before or part-way through unlinking | Segments below the recorded start remain | Startup removes them as leftovers; every needed record is at or after the start |
 | F29 | WAL reclamation cannot record the new start (write or `fdatasync` of `SYNCED` fails) | Nothing unlinked; slot possibly written | WAL poisoned -> engine read-only (1); restart recovers with either start |
 | F30 | Caller of flush, compaction (or the maintenance task), retention or backup cancelled while a blocking worker writes a segment or the manifest | Worker still running | The operation continues on its own task and keeps the manifest lock until it completes; later operations wait; no segment id is reused |
+| F31 | WAL write or sync fails while a flush waits for that record to commit (`wait_committed`) | WAL poisoned | The waiter is woken with the poison error; the flush fails (engine read-only) and releases the manifest lock, so a shutdown waiting behind it finishes with an error |
 
 (1) Restart recovers from disk.
 
@@ -747,6 +748,7 @@ Tests per scenario:
 | F28 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoints `wal-reclaim-before-unlink`, `wal-reclaim-after-unlink`) |
 | F29 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoint `wal-watermark-sync`); `vraxelith-wal` `stale_and_equal_reclaim_requests_are_no_ops`, `rotation_after_reclaim_keeps_the_recorded_start` |
 | F30 | `crash.rs` `cancelled_compaction_cannot_overwrite_a_later_flush`, `cancelled_maintenance_compaction_cannot_overwrite_a_later_flush` (paused before the merge output write), `cancelled_compaction_publication_cannot_race_a_later_flush` (paused before the manifest rename) |
+| F31 | `crash.rs` `flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors`; `vraxelith-wal` `parked_commit_waiter_is_woken_by_a_write_failure`, `write_failure_between_check_and_sleep_still_wakes_the_waiter` |
 
 ## 8. Concurrency model
 
