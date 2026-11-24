@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Model, config};
+use common::{Model, config, stream_rows};
 use vraxelith_model::{convert_logs, convert_spans, synth};
 use vraxelith_storage::{Engine, Error, Manifest, OtlpRequest, StreamKey};
 
@@ -887,4 +887,168 @@ fn fresh_directory_with_lock_file_and_empty_dirs_initializes() {
     assert!(d.path().join("MANIFEST").exists());
     rt.block_on(ingest_some(&engine, &mut model, 1, 2));
     model.check(&engine);
+}
+
+/// WAL segments in order: (base sequence, sequence numbers of its records).
+fn wal_layout(dir: &std::path::Path) -> Vec<(u64, Vec<u64>)> {
+    let wal = dir.join("wal");
+    vraxelith_wal::segment_bases(&wal)
+        .unwrap()
+        .into_iter()
+        .map(|base| {
+            let mut seqs = Vec::new();
+            let p = wal.join(vraxelith_wal::segment_file_name(base));
+            vraxelith_wal::scan_segment(&p, 64 << 20, |r| {
+                seqs.push(r.seq);
+                Ok(())
+            })
+            .unwrap();
+            (base, seqs)
+        })
+        .collect()
+}
+
+fn remove_wal_segment(dir: &std::path::Path, base: u64) {
+    std::fs::remove_file(dir.join("wal").join(vraxelith_wal::segment_file_name(base))).unwrap();
+}
+
+/// Open after a WAL segment was removed: must refuse with a WAL corruption
+/// error twice and change nothing. Today startup accepts the first
+/// surviving segment as the start of the log (RISKS R-37).
+fn assert_missing_wal_segment_refused(
+    rt: &tokio::runtime::Runtime,
+    dir: &std::path::Path,
+    cfg: &vraxelith_storage::EngineConfig,
+    model: &Model,
+) {
+    let before = tree(dir);
+    for attempt in 1..=2 {
+        match rt.block_on(Engine::open(cfg.clone())) {
+            Err(Error::Wal(vraxelith_wal::WalError::Corruption { .. })) => {}
+            Err(e) => panic!("attempt {attempt}: unexpected error {e}"),
+            Ok((engine, info)) => {
+                let want: usize = model.rows.values().map(Vec::len).sum();
+                let got: usize = model
+                    .rows
+                    .keys()
+                    .map(|k| stream_rows(&engine, k).len())
+                    .sum();
+                panic!(
+                    "attempt {attempt}: opened ({} WAL records replayed) with {got} of \
+                     {want} acknowledged rows",
+                    info.wal_records_replayed
+                )
+            }
+        }
+        assert_eq!(tree(dir), before, "attempt {attempt} changed files");
+    }
+}
+
+/// Independent review against b04c0e1: two acknowledged requests in
+/// separate WAL segments, neither flushed; only the first segment is
+/// removed (the later segment and SYNCED stay intact).
+#[test]
+#[ignore = "R-37: fails until the WAL records where it starts (design review)"]
+fn missing_first_wal_segment_with_unflushed_records_is_refused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut cfg = config(d.path());
+    cfg.wal_segment_bytes = 4096;
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    {
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        rt.block_on(async {
+            for i in 1..=2 {
+                let r = synth::logs_request(i, 1, 100, BASE, 60_000_000_000);
+                model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+                engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            }
+        });
+        model.check(&engine);
+        drop(engine); // close without flushing
+    }
+    let layout = wal_layout(d.path());
+    assert_eq!(layout[..2], [(1, vec![1]), (2, vec![2])], "{layout:?}");
+    assert!(!tree(d.path()).keys().any(|k| k.starts_with("segments/")));
+    remove_wal_segment(d.path(), 1);
+    assert_missing_wal_segment_refused(&rt, d.path(), &cfg, &model);
+}
+
+/// Two streams, so a later sequence is flushed while an earlier one from
+/// another stream is still needed:
+///
+/// - seq 1 (tenant a, large) in WAL segment 1, flushed; segment 1 reclaimed;
+/// - seq 2 (tenant b, small) in segment 2, never flushed (needed);
+/// - seq 3 (tenant a, large) in segment 3, flushed.
+///
+/// The manifest then has `max_seq = 3` while seq 2 is needed. Returns the
+/// config and the model of every acknowledged row.
+fn two_stream_reclaimed_prefix(
+    rt: &tokio::runtime::Runtime,
+    dir: &std::path::Path,
+) -> (vraxelith_storage::EngineConfig, Model) {
+    let logs = vraxelith_model::Signal::Logs;
+    let (ka, kb) = (StreamKey::new("a", logs), StreamKey::new("b", logs));
+    let big = |i| synth::logs_request(i, 1, 200, BASE, 60_000_000_000);
+    let small = synth::logs_request(2, 1, 60, BASE, 60_000_000_000);
+    let mut cfg = config(dir);
+    cfg.wal_segment_bytes = 4096;
+    // A large request alone freezes its memtable (due by size); the small
+    // one never does.
+    cfg.memtable_flush_bytes =
+        vraxelith_storage::segment::batch_bytes(&convert_logs(&big(1), 0).unwrap().batch);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    rt.block_on(async {
+        model.add(&ka, &convert_logs(&big(1), 0).unwrap().batch);
+        engine.ingest("a", OtlpRequest::Logs(big(1))).await.unwrap();
+        model.add(&kb, &convert_logs(&small, 0).unwrap().batch);
+        engine.ingest("b", OtlpRequest::Logs(small)).await.unwrap();
+        assert_eq!(engine.flush(false).await.unwrap(), 1); // a only
+        model.add(&ka, &convert_logs(&big(3), 0).unwrap().batch);
+        engine.ingest("a", OtlpRequest::Logs(big(3))).await.unwrap();
+        assert_eq!(engine.flush(false).await.unwrap(), 1); // a only
+    });
+    model.check(&engine);
+    drop(engine); // close without flushing b
+    let manifest = Manifest::load(dir).unwrap().unwrap();
+    assert_eq!(manifest.max_seq, 3);
+    assert_eq!(manifest.flushed_seq(&ka), 3);
+    assert_eq!(manifest.flushed_seq(&kb), 0);
+    // Segment 1 was legitimately reclaimed; segment 2 still holds seq 2.
+    let layout = wal_layout(dir);
+    assert_eq!(layout[..2], [(2, vec![2]), (3, vec![3])], "{layout:?}");
+    (cfg, model)
+}
+
+/// The engine reclaimed the WAL prefix (segment 1) itself: startup must
+/// succeed and return every row (seq 2 replayed from the WAL). A rule that
+/// required every stream's `flushed_seq` to reach the first surviving
+/// segment would refuse this directory (stream b has `flushed_seq = 0`).
+#[test]
+fn legitimately_reclaimed_wal_prefix_opens_with_every_row() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (cfg, model) = two_stream_reclaimed_prefix(&rt, d.path());
+    let (engine, info) = rt.block_on(Engine::open(cfg)).unwrap();
+    assert_eq!(info.wal_records_replayed, 1);
+    model.check(&engine);
+}
+
+/// Same directory, but the first segment still needed (segment 2, seq 2 of
+/// stream b) is removed too. `manifest.max_seq = 3` covers the new first
+/// surviving segment (base 3), so a rule based on `max_seq` alone would
+/// accept this directory and lose seq 2.
+#[test]
+#[ignore = "R-37: fails until the WAL records where it starts (design review)"]
+fn missing_needed_wal_segment_below_manifest_max_seq_is_refused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let (cfg, model) = two_stream_reclaimed_prefix(&rt, d.path());
+    remove_wal_segment(d.path(), 2);
+    assert_missing_wal_segment_refused(&rt, d.path(), &cfg, &model);
 }

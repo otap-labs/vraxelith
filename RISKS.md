@@ -805,5 +805,13 @@ Short form. Full description and mitigation for each risk are in
   files as orphans.
 - **Still open:** a missing first unreclaimed WAL segment (the oldest WAL
   segment still holding records above a stream's `flushed_seq`). This
-  change does not detect it. Missing or truncated segment files that the
+  change does not detect it. Reproduced from source (2026-11-24,
+  `tests/crash.rs`, `#[ignore]` until fixed):
+  `missing_first_wal_segment_with_unflushed_records_is_refused` opens with
+  100 of 200 rows, and `missing_needed_wal_segment_below_manifest_max_seq_is_refused`
+  opens with 400 of 460 rows. The second shows that `manifest.max_seq`
+  alone cannot tell a lost segment from a reclaimed one; the legitimate
+  counterpart `legitimately_reclaimed_wal_prefix_opens_with_every_row`
+  passes. Proposed fix, under design review:
+  `docs/design/wal-start-record.md`. Missing or truncated segment files that the
   manifest references are already refused (size check at startup).
