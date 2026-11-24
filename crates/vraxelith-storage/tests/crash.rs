@@ -727,3 +727,164 @@ fn verify_decodes_the_file_it_checked() {
     assert!(r.errors[0].contains(&checked.display().to_string()));
     scenario.teardown();
 }
+
+/// Every file under `dir` (relative path -> bytes).
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Sequence numbers of every record left in the WAL (read-only scan).
+fn wal_seqs(dir: &std::path::Path) -> Vec<u64> {
+    let wal = dir.join("wal");
+    let mut seqs = Vec::new();
+    for base in vraxelith_wal::segment_bases(&wal).unwrap() {
+        let p = wal.join(vraxelith_wal::segment_file_name(base));
+        vraxelith_wal::scan_segment(&p, 64 << 20, |r| {
+            seqs.push(r.seq);
+            Ok(())
+        })
+        .unwrap();
+    }
+    seqs
+}
+
+/// With MANIFEST removed, two opens must both refuse with a corruption error
+/// and change nothing on disk.
+fn assert_refused_twice(rt: &tokio::runtime::Runtime, dir: &std::path::Path) {
+    let before = tree(dir);
+    assert!(!before.contains_key("MANIFEST"));
+    for attempt in 1..=2 {
+        match rt.block_on(Engine::open(config(dir))) {
+            Err(Error::Corruption(msg)) => assert!(msg.contains("MANIFEST is missing"), "{msg}"),
+            Err(e) => panic!("attempt {attempt}: unexpected error {e}"),
+            Ok((_, info)) => panic!(
+                "attempt {attempt}: opened as a fresh database \
+                 ({} orphan files removed)",
+                info.orphan_files_removed
+            ),
+        }
+        assert_eq!(tree(dir), before, "attempt {attempt} changed files");
+        assert!(!dir.join("MANIFEST").exists());
+    }
+}
+
+/// Reviewer's case: an acknowledged row is flushed to Parquet and its WAL
+/// record reclaimed, so the segment is its only copy. Without MANIFEST,
+/// startup must refuse instead of initializing an empty database and
+/// deleting the segment as an orphan. Restoring MANIFEST recovers every row.
+#[test]
+fn missing_manifest_with_flushed_segments_is_refused_and_preserved() {
+    // Serialize with the failpoint tests in this file.
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let row_seq = {
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        let seq = rt.block_on(async {
+            let r = synth::logs_request(1, 1, 1, BASE, 1_000);
+            model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+            let seq = engine
+                .ingest("t", OtlpRequest::Logs(r))
+                .await
+                .unwrap()
+                .seq
+                .unwrap();
+            engine.flush(true).await.unwrap();
+            // Roll the WAL past the row's segment, then flush so the segment
+            // holding the row's record is reclaimed.
+            let mut i = 2;
+            while engine.stats().wal_segments < 2 {
+                let r = synth::logs_request(i, 1, 200, BASE, 60_000_000_000);
+                model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+                engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+                i += 1;
+            }
+            engine.flush(true).await.unwrap();
+            seq
+        });
+        model.check(&engine);
+        rt.block_on(engine.shutdown()).unwrap();
+        seq
+    };
+    let seqs = wal_seqs(d.path());
+    assert!(
+        !seqs.contains(&row_seq),
+        "the row's WAL record {row_seq} was not reclaimed"
+    );
+    assert!(tree(d.path()).keys().any(|k| k.ends_with(".parquet")));
+
+    let manifest = std::fs::read(d.path().join("MANIFEST")).unwrap();
+    std::fs::remove_file(d.path().join("MANIFEST")).unwrap();
+    assert_refused_twice(&rt, d.path());
+
+    std::fs::write(d.path().join("MANIFEST"), manifest).unwrap();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    model.check(&engine);
+}
+
+/// WAL records but no flushed segment, and a `MANIFEST.tmp` left by an
+/// interrupted publication: refused, with the temp file and WAL untouched.
+#[test]
+fn missing_manifest_with_wal_data_is_refused_and_keeps_manifest_tmp() {
+    // Serialize with the failpoint tests in this file.
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    {
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        rt.block_on(ingest_some(&engine, &mut model, 1, 4));
+        model.check(&engine);
+        // Crash: no shutdown, so nothing is flushed.
+        drop(engine);
+    }
+    assert!(!tree(d.path()).keys().any(|k| k.starts_with("segments/")));
+    assert!(!wal_seqs(d.path()).is_empty());
+    let manifest = std::fs::read(d.path().join("MANIFEST")).unwrap();
+    std::fs::remove_file(d.path().join("MANIFEST")).unwrap();
+    std::fs::write(d.path().join("MANIFEST.tmp"), b"partial").unwrap();
+    assert_refused_twice(&rt, d.path());
+    assert_eq!(
+        std::fs::read(d.path().join("MANIFEST.tmp")).unwrap(),
+        b"partial"
+    );
+
+    std::fs::write(d.path().join("MANIFEST"), manifest).unwrap();
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert_eq!(info.wal_records_replayed, 4);
+    model.check(&engine);
+}
+
+/// A directory left by an interrupted first open (lock file and empty
+/// directories only) is still initialized as a fresh database.
+#[test]
+fn fresh_directory_with_lock_file_and_empty_dirs_initializes() {
+    // Serialize with the failpoint tests in this file.
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("LOCK"), b"").unwrap();
+    std::fs::create_dir_all(d.path().join("segments/t/logs")).unwrap();
+    std::fs::create_dir_all(d.path().join("wal")).unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert_eq!((info.segments, info.wal_records_replayed), (0, 0));
+    assert!(d.path().join("MANIFEST").exists());
+    rt.block_on(ingest_some(&engine, &mut model, 1, 2));
+    model.check(&engine);
+}

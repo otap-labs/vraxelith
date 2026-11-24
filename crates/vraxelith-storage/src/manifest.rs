@@ -26,7 +26,7 @@ use vraxelith_model::{SCHEMA_VERSION, Signal};
 use crate::error::{Error, Result};
 
 pub const MANIFEST_FILE: &str = "MANIFEST";
-const MANIFEST_TMP: &str = "MANIFEST.tmp";
+pub(crate) const MANIFEST_TMP: &str = "MANIFEST.tmp";
 const ENVELOPE_MAGIC: &str = "VRAXELITH_MANIFEST";
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 

@@ -436,6 +436,9 @@ impl Engine {
         // anything on disk, so a refused start leaves the directory exactly
         // as the build that wrote it expects.
         let loaded = Manifest::load(&dir)?;
+        if loaded.is_none() {
+            refuse_missing_manifest(&dir)?;
+        }
         let checked = loaded.map(|m| check_schema_version(m, &dir)).transpose()?;
         check_wal_replayable(&dir.join(WAL_DIR), cfg.max_record_bytes)?;
         Manifest::remove_temp(&dir)?;
@@ -1643,6 +1646,57 @@ fn acquire_lock(dir: &Path) -> Result<fs::File> {
         ))),
         Err(fs::TryLockError::Error(e)) => Err(Error::io(&p, e)),
     }
+}
+
+/// Called when MANIFEST does not exist, before anything on disk is changed.
+/// Only a fresh directory may be initialized: one holding at most the lock
+/// file and empty directories (an interrupted first open). Any WAL file,
+/// segment file, or `MANIFEST.tmp` means a database existed; initializing
+/// it would publish an empty manifest, delete its segments as orphans, and
+/// lose acknowledged data whose WAL records were already reclaimed. Refuse
+/// with a corruption error and leave every file in place.
+fn refuse_missing_manifest(dir: &Path) -> Result<()> {
+    let tmp = dir.join(crate::manifest::MANIFEST_TMP);
+    let mut found = tmp.symlink_metadata().is_ok().then_some(tmp);
+    for sub in [WAL_DIR, SEGMENTS_DIR] {
+        if found.is_none() {
+            found = first_file(&dir.join(sub))?;
+        }
+    }
+    match found {
+        None => Ok(()),
+        Some(p) => Err(Error::Corruption(format!(
+            "{} is missing but the data directory holds an existing database \
+             (found {}); refusing to initialize it as empty, which would delete \
+             its segments. Restore MANIFEST (for example from a backup); no \
+             files were changed",
+            dir.join(crate::manifest::MANIFEST_FILE).display(),
+            p.display()
+        ))),
+    }
+}
+
+/// The first non-directory entry under `root` (recursively), if any. A
+/// missing `root` has none.
+fn first_file(root: &Path) -> Result<Option<PathBuf>> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = match fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && d == root => return Ok(None),
+            Err(e) => return Err(Error::io(&d, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io(&d, e))?;
+            let p = entry.path();
+            if entry.file_type().map_err(|e| Error::io(&p, e))?.is_dir() {
+                stack.push(p);
+            } else {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn remove_orphans(root: &Path, live: &HashSet<PathBuf>) -> Result<u64> {

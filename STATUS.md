@@ -28,7 +28,7 @@ review):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace --all-features` | 126 tests pass |
+| `cargo test --workspace --all-features` | 129 tests pass |
 | `cargo clippy --workspace --all-targets` | Clean |
 | Benchmarks | Three in-process runs recorded in `BENCHMARKS.md` / `bench-results/` |
 
@@ -167,7 +167,10 @@ In `PLAN.md` order:
    (`bench-results/2026-11-24-flush-priority-50k/`).
    Step 13 started: the memtable hard limit is now enforced under
    concurrent ingestion (final check under the ingest-order lock, before
-   WAL submission); memtable bytes only (R-28).
+   WAL submission); memtable bytes only (R-28). Recovery fix: a missing
+   `MANIFEST` in an existing database is now refused instead of
+   initialized as empty (R-37; a missing first unreclaimed WAL segment
+   remains open).
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

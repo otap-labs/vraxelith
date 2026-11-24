@@ -20,7 +20,7 @@ Contents:
 
 | Status | Risks |
 |---|---|
-| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36 |
+| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36, R-37 |
 | Mitigated | R-03, R-08, R-15, R-30, R-35 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
 | Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34 |
@@ -68,6 +68,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
 | [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
+| [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST` made startup initialize an empty database and delete the surviving segments; a missing WAL segment is still not detected in every case | Open (missing `MANIFEST` fixed; missing first unreclaimed WAL segment open) |
 | [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
 
 ## Details
@@ -773,3 +774,36 @@ Short form. Full description and mitigation for each risk are in
   queries (the check is per segment instance, not per read); `verify` and
   compaction check afresh and report it (test
   `corrupt_segment_is_detected_by_verify`). Report the inputs upstream.
+
+### R-37
+
+- **Risk:** startup reads a missing metadata file as "nothing there"
+  instead of as damage.
+- **Missing `MANIFEST` (fixed, 2026-11-24).** Reported by an independent
+  review against `b04c0e1`: after a row was acknowledged, flushed to
+  Parquet and its WAL record reclaimed, deleting `MANIFEST` made
+  `Engine::open` treat the directory as fresh. It wrote an empty manifest
+  and deleted the surviving Parquet file as an orphan; startup succeeded
+  and the row was gone. Now, when `MANIFEST` is missing, `Engine::open`
+  checks under the data-directory lock, before removing `MANIFEST.tmp`,
+  writing a manifest, opening or truncating the WAL, or removing orphans:
+  any file under `wal/` or `segments/`, or a `MANIFEST.tmp`, means an
+  existing database, and startup fails with `Corruption` leaving every
+  file unchanged. Restoring `MANIFEST` (for example from a backup)
+  recovers. A fresh directory (at most the lock file and empty directories
+  from an interrupted first open) still initializes. A first open that
+  crashed while writing its first `MANIFEST.tmp` is also refused; deleting
+  that temporary file allows a fresh start.
+- **Tests (`crates/vraxelith-storage/tests/crash.rs`):**
+  `missing_manifest_with_flushed_segments_is_refused_and_preserved` (the
+  review's case; checks the row's WAL record is gone, then two refused
+  opens with a byte-identical tree and no `MANIFEST`; restoring it
+  recovers every row), `missing_manifest_with_wal_data_is_refused_and_keeps_manifest_tmp`,
+  `fresh_directory_with_lock_file_and_empty_dirs_initializes`. With the
+  new check disabled (the startup path before the fix), the first two
+  opened as fresh databases; the first removed 14 segment and filter
+  files as orphans.
+- **Still open:** a missing first unreclaimed WAL segment (the oldest WAL
+  segment still holding records above a stream's `flushed_seq`). This
+  change does not detect it. Missing or truncated segment files that the
+  manifest references are already refused (size check at startup).

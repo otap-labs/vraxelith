@@ -497,6 +497,8 @@ open(data_dir):
   flock(LOCK) or fail                       # one process per directory
   # read-only preflight: nothing on disk changes before these checks pass
   manifest = load(MANIFEST) (verify CRC32C), if present
+  no MANIFEST: any file under wal/ or segments/, or MANIFEST.tmp
+      -> fail: Corruption (existing database; nothing changed)
   check table_schema_version == SCHEMA_VERSION     # no write here
       (no segments: upgrade needed, persisted after WAL decoding;
        otherwise fail: IncompatibleSchema)
@@ -504,7 +506,7 @@ open(data_dir):
       older converter version -> fail: IncompatibleSchema
   # recovery: mutations start here
   delete MANIFEST.tmp
-  no MANIFEST loaded: create empty
+  no MANIFEST loaded (fresh directory): create empty
   delete files under segments/ not referenced by manifest   # orphans, *.tmp
   check every referenced segment exists with recorded size
   wal.open(min_next_seq = manifest.max_seq + 1):
@@ -554,7 +556,12 @@ flowchart TD
 
 `Engine::open` runs the compatibility checks before recovery changes anything on disk:
 
-1. load `MANIFEST`;
+1. load `MANIFEST`; if it is missing, the directory must be fresh: at most the lock
+   file and empty directories (an interrupted first open). Any file under `wal/` or
+   `segments/`, or a `MANIFEST.tmp`, means a database existed, and startup refuses
+   with a corruption error. Initializing it would publish an empty manifest and delete
+   its segments as orphans, losing acknowledged rows whose WAL records were already
+   reclaimed;
 2. check the table schema version (`check_schema_version` no longer writes; it returns
    whether an in-place upgrade is needed);
 3. `check_wal_replayable`: a read-only scan of every WAL segment
@@ -565,8 +572,8 @@ Only then does recovery mutate anything: `MANIFEST.tmp` removal, orphan removal,
 `Wal::open` (truncation, new segment, watermark), replay, and (if needed) persisting the
 schema upgrade.
 
-Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks)
-leaves every file name and byte of the data directory unchanged (the lock file aside,
+Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks,
+or `Corruption` for a missing `MANIFEST` in an existing database) leaves every file name and byte of the data directory unchanged (the lock file aside,
 which already existed). The previous build can therefore still open it.
 
 Why: previously `Engine::open` called the mutating `Wal::open` (new segment
@@ -679,6 +686,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F23 | ENOSPC/EIO at the directory fsync after the manifest rename | New `MANIFEST` visible to any process; whether the rename survives a power loss is unknown (the directory fsync failed, and after a failed fsync a retry cannot prove durability) | Flush fails fatally -> read-only (1). Process restart: new manifest; replay skips its records. Power loss (2): either the previous or the new manifest; with the previous one, new segments and `MANIFEST.tmp` are deleted and records replayed from WAL |
 | F24 | Corrupt compaction input (checksum mismatch, even if it still decodes) | Input file differs from the manifest CRC | Compaction fails with a corruption error before writing; nothing published; engine stays writable; `verify` reports the file |
 | F25 | Logs compaction input with a valid CRC but rows out of sort order | Input file matches the manifest; merge output partially written to `*.parquet.tmp` | Compaction fails with a corruption error naming the input; nothing published; inputs stay live and readable; engine stays writable; the temporary file is deleted as an orphan at the next start |
+| F26 | `MANIFEST` missing (deleted or lost) in an existing database | Segment files, WAL, possibly `MANIFEST.tmp`; no `MANIFEST` | Startup refuses with a corruption error before any change; every file kept, so restoring `MANIFEST` (for example from a backup) recovers. A fresh directory (lock file and empty directories only) still initializes |
 
 (1) Restart recovers from disk.
 
@@ -717,6 +725,7 @@ Tests per scenario:
 | F23 | `crash.rs` `io_errors_after_manifest_rename_recover_from_either_manifest` (failpoint `manifest-after-rename`; process restart plus two constructed power-loss fixtures) |
 | F24 | `engine.rs` `compaction_refuses_an_input_that_does_not_match_its_checksum` |
 | F25 | `engine.rs` `compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary`; unit `stream_merge::tests::input_out_of_sort_order_is_corruption` (within a batch and at a boundary) |
+| F26 | `crash.rs` `missing_manifest_with_flushed_segments_is_refused_and_preserved` (WAL record already reclaimed), `missing_manifest_with_wal_data_is_refused_and_keeps_manifest_tmp`, `fresh_directory_with_lock_file_and_empty_dirs_initializes` |
 
 ## 8. Concurrency model
 
