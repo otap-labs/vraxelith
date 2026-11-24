@@ -700,6 +700,18 @@ Short form. Full description and mitigation for each risk are in
     0.43 s is added to an already-due flush in about two thirds of trims.
   - **Decision:** promote, Linux/glibc only, with a due flush run before
     the trim, in a separate change. Peak memory is still not bounded.
+- **Promoted (2026-11-23, `d35e69e`).** After a round that merged, the
+  engine flushes any memtable that became due, then calls
+  `malloc_trim(0)`.
+  - **Switch and metrics.** On by default on Linux/glibc, with
+    `storage.compaction_malloc_trim` to disable it. Metrics:
+    `malloc_trims` and `malloc_trim_micros`.
+  - **Ordering A/B** (`bench-results/2026-11-23-trim-order-50k/`).
+    Flushing first cut the trims that delayed a memtable due during the
+    round from 22-24 to 2-7 per run. Those remaining had become due during
+    the pre-trim flush, with waits of at most 4.3 s against up to 22 s.
+    Memory, CPU and latency were the same.
+  - **Still open:** peak live memory in a round and process-wide budgeting.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

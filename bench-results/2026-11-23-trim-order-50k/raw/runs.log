@@ -1,0 +1,18 @@
+2026-11-23T19:34:00-08:00 start flushfirst-1 arm=flushfirst load=1.95 6.63 6.00 mem_available_gib=28.3
+2026-11-23T19:44:02-08:00 server flushfirst-1 exit=0
+2026-11-23T19:44:02-08:00 end flushfirst-1 exit=0 load=1.05 2.78 4.37 mem_available_gib=28.3
+2026-11-23T19:45:02-08:00 start trimfirst-2 arm=trimfirst load=1.27 2.53 4.19 mem_available_gib=28.3
+2026-11-23T19:55:05-08:00 server trimfirst-2 exit=0
+2026-11-23T19:55:05-08:00 end trimfirst-2 exit=0 load=1.31 2.48 3.48 mem_available_gib=28.3
+2026-11-23T19:56:05-08:00 start flushfirst-2 arm=flushfirst load=1.57 2.33 3.37 mem_available_gib=28.3
+2026-11-23T20:06:08-08:00 server flushfirst-2 exit=0
+2026-11-23T20:06:08-08:00 end flushfirst-2 exit=0 load=1.43 2.20 2.92 mem_available_gib=28.3
+2026-11-23T20:07:08-08:00 start trimfirst-3 arm=trimfirst load=1.73 2.14 2.85 mem_available_gib=28.3
+2026-11-23T20:17:11-08:00 server trimfirst-3 exit=0
+2026-11-23T20:17:11-08:00 end trimfirst-3 exit=0 load=1.05 2.19 2.61 mem_available_gib=28.2
+2026-11-23T20:18:11-08:00 start flushfirst-3 arm=flushfirst load=0.72 1.89 2.48 mem_available_gib=28.3
+2026-11-23T20:28:14-08:00 server flushfirst-3 exit=0
+2026-11-23T20:28:14-08:00 end flushfirst-3 exit=0 load=0.59 2.19 2.54 mem_available_gib=28.3
+2026-11-23T20:29:21-08:00 start trimfirst-1 arm=trimfirst load=0.23 1.78 2.37 mem_available_gib=28.3
+2026-11-23T20:39:24-08:00 server trimfirst-1 exit=0
+2026-11-23T20:39:24-08:00 end trimfirst-1 exit=0 load=0.51 1.84 2.24 mem_available_gib=28.3

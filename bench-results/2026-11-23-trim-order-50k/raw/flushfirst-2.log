@@ -1,0 +1,3 @@
+headroom before start: {"mem_available_gib":28.333961486816406}
+load: offered 50000/s acked 49993/s retries 0 not_sent 0 req p99 27.8 ms trace p99 70.4 ms window p99 31.4 ms server CPU 22.6 s/M acked, generator 4.4 s/M; server RSS 89 -> 4207 MB (max 4207); idle end 357 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-23-trim-order-50k/raw/flushfirst-2.json

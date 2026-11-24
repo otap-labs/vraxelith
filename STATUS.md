@@ -155,8 +155,11 @@ In `PLAN.md` order:
    (`bench-results/2026-11-23-logs-stream-merge/`). Trim after compaction
    on top of it: RSS 4-5 GB instead of 14-15 GB at the end of load, and
    0.4 instead of 4.8 GB after idle, for about 2% CPU
-   (`bench-results/2026-11-23-trim-streaming-50k/`). Decision: promote it,
-   Linux/glibc only, with a due flush run first; not done yet.
+   (`bench-results/2026-11-23-trim-streaming-50k/`). Promoted in
+   `d35e69e`: on by default on Linux/glibc (`storage.compaction_malloc_trim`
+   to disable), running a due flush first. Ordering A/B
+   (`bench-results/2026-11-23-trim-order-50k/`): far fewer flushes wait
+   behind the trim, at the same memory and CPU.
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

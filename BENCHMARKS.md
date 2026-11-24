@@ -501,6 +501,20 @@ was toggled. Three alternating pairs, no guard stops:
 Neither arm had retries or query mismatches. Decision: promote (see
 README).
 
+### Trim ordering after promotion, 50k (2026-11-23)
+
+`d35e69e` trims after compaction by default (Linux/glibc), running a due
+flush first. Trimming was on in both arms; only the order was toggled.
+Three alternating pairs, no guard stops:
+[`bench-results/2026-11-23-trim-order-50k/`](bench-results/2026-11-23-trim-order-50k/README.md).
+
+| Order | Trims with a pre-due memtable waiting | Their longest wait | Most a trim added | Flush wait p99 / max | RSS peak / end of idle | CPU s per M acked |
+|---|---|---|---|---|---|---|
+| trim first | 22-24 per run | 20-22.5 s | 0.47 s | 19.8 / 22.5 s | 5.3-5.7 / 0.37-0.47 GB | 23.5-24.2 |
+| due flush first (production) | 2-7 per run (due during the pre-trim flush) | 2.7-4.3 s | 0.59 s | 17.0 / 24.6 s | 4.4-5.4 / 0.35-0.37 GB | 22.6-24.8 |
+
+The maximum flush waits in both arms come from compaction rounds (R-36).
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
