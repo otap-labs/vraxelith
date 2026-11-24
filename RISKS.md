@@ -478,6 +478,29 @@ Short form. Full description and mitigation for each risk are in
     - Merges still peaked at 11-15.6 GB.
   - Peak memory is still the compaction working set.
   - Not enabled by default.
+- **Trim after compaction with streaming logs compaction (2026-11-23,
+  `bench-results/2026-11-23-trim-streaming-50k/`).** Three 50k pairs, with
+  the production scheduler in both arms:
+  - **Without trim:** RSS grows 10-13 MB/s through steady load to
+    14.8-15.6 GB, and stays at 4.7-5.3 GB after idle.
+  - **With trim:** peak 4.9-5.3 GB; the floor after each trim is about
+    1 GB; 0.4-0.5 GB after idle.
+  - **Cost:** about 2% CPU and a few milliseconds of query p99. Up to
+    0.43 s is added to an already-due flush in about two thirds of trims.
+  - **Decision:** promote, Linux/glibc only, with a due flush run before
+    the trim, in a separate change. Peak memory is still not bounded.
+- **Promoted (2026-11-23, `d35e69e`).** After a round that merged, the
+  engine flushes any memtable that became due, then calls
+  `malloc_trim(0)`.
+  - **Switch and metrics.** On by default on Linux/glibc, with
+    `storage.compaction_malloc_trim` to disable it. Metrics:
+    `malloc_trims` and `malloc_trim_micros`.
+  - **Ordering A/B** (`bench-results/2026-11-23-trim-order-50k/`).
+    Flushing first cut the trims that delayed a memtable due during the
+    round from 22-24 to 2-7 per run. Those remaining had become due during
+    the pre-trim flush, with waits of at most 4.3 s against up to 22 s.
+    Memory, CPU and latency were the same.
+  - **Still open:** peak live memory in a round and process-wide budgeting.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -689,29 +712,18 @@ Short form. Full description and mitigation for each risk are in
   - **50k smoke with production defaults:** the old server hit the 16 GiB
     RSS guard at 333 s. The new one completed 480 s, but its RSS still grew
     to 15.1 GB (allocator retention).
-- **Trim after compaction with streaming logs compaction (2026-11-23,
-  `bench-results/2026-11-23-trim-streaming-50k/`).** Three 50k pairs, with
-  the production scheduler in both arms:
-  - **Without trim:** RSS grows 10-13 MB/s through steady load to
-    14.8-15.6 GB, and stays at 4.7-5.3 GB after idle.
-  - **With trim:** peak 4.9-5.3 GB; the floor after each trim is about
-    1 GB; 0.4-0.5 GB after idle.
-  - **Cost:** about 2% CPU and a few milliseconds of query p99. Up to
-    0.43 s is added to an already-due flush in about two thirds of trims.
-  - **Decision:** promote, Linux/glibc only, with a due flush run before
-    the trim, in a separate change. Peak memory is still not bounded.
-- **Promoted (2026-11-23, `d35e69e`).** After a round that merged, the
-  engine flushes any memtable that became due, then calls
-  `malloc_trim(0)`.
-  - **Switch and metrics.** On by default on Linux/glibc, with
-    `storage.compaction_malloc_trim` to disable it. Metrics:
-    `malloc_trims` and `malloc_trim_micros`.
-  - **Ordering A/B** (`bench-results/2026-11-23-trim-order-50k/`).
-    Flushing first cut the trims that delayed a memtable due during the
-    round from 22-24 to 2-7 per run. Those remaining had become due during
-    the pre-trim flush, with waits of at most 4.3 s against up to 22 s.
-    Memory, CPU and latency were the same.
-  - **Still open:** peak live memory in a round and process-wide budgeting.
+- **Flush priority between merges promoted (2026-11-24, `f657e85`,
+  `bench-results/2026-11-24-flush-priority-50k/`).** Background compaction
+  rounds stop before another merge once a flush is due, and the loop
+  flushes at once. Explicit `compact()` is unchanged. At 50k, three pairs
+  against `2bfa499`:
+  - **Additional merges:** time a due flush spent behind them fell from
+    45-75 s per run (up to 15 s for one flush) to about 1 s.
+  - **Overall flush wait:** the longest fell from 17-19.5 s to 10-16 s.
+  - **Peak memtable:** 344-458 MB against 524-547 MB.
+  - **Compaction** still finished early in the drain.
+  - **Still open:** the time a flush waits inside a single running merge,
+    up to 13.7 s here.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

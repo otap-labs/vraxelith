@@ -159,7 +159,12 @@ In `PLAN.md` order:
    `d35e69e`: on by default on Linux/glibc (`storage.compaction_malloc_trim`
    to disable), running a due flush first. Ordering A/B
    (`bench-results/2026-11-23-trim-order-50k/`): far fewer flushes wait
-   behind the trim, at the same memory and CPU.
+   behind the trim, at the same memory and CPU. Flush priority between
+   merges promoted (`f657e85`). Due flushes no longer wait for additional
+   merges (45-75 s per run before, about 1 s after), and the longest flush
+   wait fell from 17-19.5 to 10-16 s. A flush still waits for the merge
+   already running (R-36)
+   (`bench-results/2026-11-24-flush-priority-50k/`).
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.

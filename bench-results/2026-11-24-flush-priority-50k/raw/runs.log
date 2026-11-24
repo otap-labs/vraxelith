@@ -1,0 +1,18 @@
+2026-11-23T22:25:31-08:00 start base-1 arm=base load=1.98 7.20 5.59 mem_available_gib=28.3
+2026-11-23T22:35:34-08:00 server base-1 exit=0
+2026-11-23T22:35:34-08:00 end base-1 exit=0 load=1.63 2.73 3.90 mem_available_gib=27.8
+2026-11-23T22:36:34-08:00 start new-1 arm=new load=1.36 2.45 3.73 mem_available_gib=28.3
+2026-11-23T22:46:37-08:00 server new-1 exit=0
+2026-11-23T22:46:37-08:00 end new-1 exit=0 load=1.47 2.29 3.18 mem_available_gib=28.3
+2026-11-23T22:47:37-08:00 start base-2 arm=base load=1.39 2.09 3.05 mem_available_gib=28.3
+2026-11-23T22:57:39-08:00 server base-2 exit=0
+2026-11-23T22:57:39-08:00 end base-2 exit=0 load=1.36 1.91 2.58 mem_available_gib=28.3
+2026-11-23T22:58:39-08:00 start new-2 arm=new load=1.54 1.83 2.50 mem_available_gib=28.3
+2026-11-23T23:08:42-08:00 server new-2 exit=0
+2026-11-23T23:08:42-08:00 end new-2 exit=0 load=1.12 1.87 2.28 mem_available_gib=28.3
+2026-11-23T23:09:42-08:00 start base-3 arm=base load=1.62 1.85 2.24 mem_available_gib=28.3
+2026-11-23T23:19:44-08:00 server base-3 exit=0
+2026-11-23T23:19:44-08:00 end base-3 exit=0 load=1.19 2.06 2.24 mem_available_gib=28.2
+2026-11-23T23:20:44-08:00 start new-3 arm=new load=0.72 1.77 2.13 mem_available_gib=28.3
+2026-11-23T23:30:46-08:00 server new-3 exit=0
+2026-11-23T23:30:46-08:00 end new-3 exit=0 load=0.99 2.34 2.45 mem_available_gib=28.3

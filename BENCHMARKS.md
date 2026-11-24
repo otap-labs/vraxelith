@@ -515,6 +515,21 @@ Three alternating pairs, no guard stops:
 
 The maximum flush waits in both arms come from compaction rounds (R-36).
 
+### Flush priority between merges, 50k (2026-11-24)
+
+`f657e85`: background compaction rounds yield to a due flush between
+merges. Compared with `2bfa499`, both with production streaming logs
+compaction and trim. Three alternating pairs, no guard stops:
+[`bench-results/2026-11-24-flush-priority-50k/`](bench-results/2026-11-24-flush-priority-50k/README.md).
+
+| Scheduler | Time behind additional merges | Longest flush wait | Longest wait behind the in-progress merge | Peak memtable | Longest ack gap | Live segments after drain |
+|---|---|---|---|---|---|---|
+| previous (`2bfa499`) | 45-75 s per run (max 15.2 s) | 17.1-19.5 s | 13.0-14.3 s | 524-547 MB | 104-151 ms | 24 |
+| yield to due flush | about 1 s (max 0.7 s) | 10.1-16.2 s | 8.5-13.7 s | 344-458 MB | below 100 to 514 ms (unexplained) | 27-31 (nothing eligible) |
+
+Neither arm had retries or query mismatches, and compaction finished by
+489 s in both.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
