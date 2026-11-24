@@ -429,6 +429,15 @@ its manifest CRC32C. How the rows are merged depends on the signal:
 Both paths then publish a manifest that adds the output and removes the inputs in
 one rename.
 
+**Flush priority between merges.** Background maintenance (`run_maintenance`) runs
+compaction rounds that stop before starting another merge once at least one merge has
+published and a flush is due (`flush_due`: a frozen memtable, or an active one past
+`memtable_flush_bytes` or `memtable_max_age`). The loop then starts its next pass at
+once: it flushes first, then resumes compaction. Every round that finds an eligible
+group completes at least one merge, so compaction keeps making progress however often
+flushes become due. A flush can still wait for the merge already running (RISKS R-36).
+An explicit `Engine::compact()` runs the whole round, as before.
+
 After a compaction round that completed at least one merge, with the manifest lock
 released, the engine returns free allocator memory to the OS
 (`CompactionOptions::malloc_trim`, on by default; Linux with glibc only):

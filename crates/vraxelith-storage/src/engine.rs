@@ -906,19 +906,33 @@ impl Engine {
 
     /// Run one round of size-tiered compaction. Returns the number of merges.
     pub async fn compact(&self) -> Result<usize> {
+        Ok(self.compact_round(false).await?.merges)
+    }
+
+    /// Merge eligible groups, holding the manifest lock, until none is left.
+    /// With `yield_to_flush` (background maintenance), stop before starting
+    /// another merge once at least one merge has published and a flush is due
+    /// (`flush_due`): the caller flushes, then calls again. Every call that
+    /// finds an eligible group completes at least one merge, so compaction
+    /// keeps making progress however often flushes become due.
+    async fn compact_round(&self, yield_to_flush: bool) -> Result<CompactionRound> {
+        let mut round = CompactionRound::default();
         if !self.cfg.compaction.enabled {
-            return Ok(0);
+            return Ok(round);
         }
         let mut manifest = self.manifest.lock().await;
-        let mut merges = 0;
         loop {
             let Some((key, inputs)) = self.pick_compaction() else {
                 break;
             };
+            if yield_to_flush && round.merges > 0 && self.flush_due() {
+                round.yielded = true;
+                break;
+            }
             self.merge(&mut manifest, &key, inputs).await?;
-            merges += 1;
+            round.merges += 1;
         }
-        Ok(merges)
+        Ok(round)
     }
 
     fn pick_compaction(&self) -> Option<(StreamKey, Vec<Arc<SegmentHandle>>)> {
@@ -1234,16 +1248,23 @@ impl Engine {
     /// [`Engine::shutdown`] is called.
     pub async fn run_maintenance(self: Arc<Self>, tick: Duration) {
         let mut last_retention = Instant::now() - Duration::from_secs(3600);
+        let mut again = false;
         loop {
-            tokio::select! {
-                _ = self.flush_needed.notified() => {}
-                _ = tokio::time::sleep(tick) => {}
+            // After a round yielded to a due flush, start the next pass at
+            // once: it flushes first, then resumes compaction.
+            if !std::mem::take(&mut again) {
+                tokio::select! {
+                    _ = self.flush_needed.notified() => {}
+                    _ = tokio::time::sleep(tick) => {}
+                }
             }
             if self.closing.load(Ordering::SeqCst) || self.fatal.lock().is_some() {
                 break;
             }
-            if !self.maintenance_pass().await {
-                continue;
+            match self.maintenance_pass().await {
+                MaintenancePass::FlushFailed => continue,
+                MaintenancePass::YieldedToFlush => again = true,
+                MaintenancePass::Done => {}
             }
             if last_retention.elapsed() >= Duration::from_secs(60) {
                 last_retention = Instant::now();
@@ -1255,20 +1276,27 @@ impl Engine {
     }
 
     /// One flush and compaction pass of the maintenance loop (retention runs
-    /// on its own schedule). Returns false if the flush failed, in which
-    /// case compaction is skipped.
+    /// on its own schedule). If the flush fails, compaction is skipped. The
+    /// compaction round yields to a due flush between merges; then the
+    /// caller should run the next pass right away.
     #[doc(hidden)]
-    pub async fn maintenance_pass(&self) -> bool {
+    pub async fn maintenance_pass(&self) -> MaintenancePass {
         if let Err(e) = self.flush(false).await {
             tracing::error!(error = %e, "flush failed");
-            return false;
+            return MaintenancePass::FlushFailed;
         }
-        match self.compact().await {
-            Ok(merges) if merges > 0 => self.after_compaction().await,
-            Ok(_) => {}
+        match self.compact_round(true).await {
+            Ok(round) => {
+                if round.merges > 0 {
+                    self.after_compaction().await;
+                }
+                if round.yielded {
+                    return MaintenancePass::YieldedToFlush;
+                }
+            }
             Err(e) => tracing::error!(error = %e, "compaction failed"),
         }
-        true
+        MaintenancePass::Done
     }
 
     /// After a compaction round that completed at least one merge, with the
@@ -1332,6 +1360,27 @@ impl Engine {
         tokio::task::block_in_place(|| wal.close())?;
         flush_result
     }
+}
+
+/// What one background compaction round did.
+#[derive(Debug, Default, Clone, Copy)]
+struct CompactionRound {
+    merges: usize,
+    /// Stopped before another merge because a flush was due.
+    yielded: bool,
+}
+
+/// Outcome of [`Engine::maintenance_pass`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenancePass {
+    /// The flush failed; compaction was skipped.
+    FlushFailed,
+    /// Flushed and compacted everything eligible.
+    Done,
+    /// Compaction stopped between merges for a due flush; run the next pass
+    /// now.
+    YieldedToFlush,
 }
 
 /// A step of a compaction merge, reported to the observer of
