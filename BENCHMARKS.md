@@ -486,6 +486,21 @@ in-memory merge:
   - The new server completed 480 s, but its RSS still grew, to 15.1 GB
     (R-28).
 
+### Trim after compaction with streaming logs compaction, 50k (2026-11-23)
+
+Production streaming logs compaction and the production scheduler in both
+arms; only the diagnostic `malloc_trim(0)` after merging compaction rounds
+was toggled. Three alternating pairs, no guard stops:
+[`bench-results/2026-11-23-trim-streaming-50k/`](bench-results/2026-11-23-trim-streaming-50k/README.md).
+
+| Arm | Peak RSS | End of load | Slope 240-480 s | End of idle | CPU s per M acked | Ingest / trace p99 | Most added to a due flush |
+|---|---|---|---|---|---|---|---|
+| off | 14.8-15.6 GB | 13.8-14.7 GB | 10-13 MB/s | 4.7-5.3 GB | 22.4-22.6 | 41-51 / 62-71 ms | - |
+| trim | 4.9-5.3 GB | 3.9-4.9 GB | 1.7-2.4 MB/s (floor after trims 0.5-1.3) | 0.40-0.50 GB | 22.5-23.6 | 42 / 68-74 ms | 0.41-0.43 s |
+
+Neither arm had retries or query mismatches. Decision: promote (see
+README).
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

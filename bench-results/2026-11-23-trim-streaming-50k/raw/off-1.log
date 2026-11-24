@@ -1,0 +1,3 @@
+headroom before start: {"mem_available_gib":28.441905975341797}
+load: offered 50000/s acked 49995/s retries 0 not_sent 0 req p99 41.4 ms trace p99 61.6 ms window p99 27.3 ms server CPU 22.4 s/M acked, generator 4.7 s/M; server RSS 96 -> 13817 MB (max 13817); idle end 5270 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-23-trim-streaming-50k/raw/off-1.json

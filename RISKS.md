@@ -689,6 +689,17 @@ Short form. Full description and mitigation for each risk are in
   - **50k smoke with production defaults:** the old server hit the 16 GiB
     RSS guard at 333 s. The new one completed 480 s, but its RSS still grew
     to 15.1 GB (allocator retention).
+- **Trim after compaction with streaming logs compaction (2026-11-23,
+  `bench-results/2026-11-23-trim-streaming-50k/`).** Three 50k pairs, with
+  the production scheduler in both arms:
+  - **Without trim:** RSS grows 10-13 MB/s through steady load to
+    14.8-15.6 GB, and stays at 4.7-5.3 GB after idle.
+  - **With trim:** peak 4.9-5.3 GB; the floor after each trim is about
+    1 GB; 0.4-0.5 GB after idle.
+  - **Cost:** about 2% CPU and a few milliseconds of query p99. Up to
+    0.43 s is added to an already-due flush in about two thirds of trims.
+  - **Decision:** promote, Linux/glibc only, with a due flush run before
+    the trim, in a separate change. Peak memory is still not bounded.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

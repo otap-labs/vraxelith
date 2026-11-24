@@ -152,7 +152,11 @@ In `PLAN.md` order:
    streams by default (`7e0ef45`). On a wide fixture it used 1.18 vs 4.6 GB
    of heap. In a 50k smoke with production defaults, the old server hit the
    RSS guard at 333 s and the new one completed, but RSS still grows
-   (`bench-results/2026-11-23-logs-stream-merge/`).
+   (`bench-results/2026-11-23-logs-stream-merge/`). Trim after compaction
+   on top of it: RSS 4-5 GB instead of 14-15 GB at the end of load, and
+   0.4 instead of 4.8 GB after idle, for about 2% CPU
+   (`bench-results/2026-11-23-trim-streaming-50k/`). Decision: promote it,
+   Linux/glibc only, with a due flush run first; not done yet.
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
    cold cache, cardinality churn, realistic data.
