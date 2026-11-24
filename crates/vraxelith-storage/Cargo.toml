@@ -28,6 +28,10 @@ fail = { version = "0.5", optional = true }
 [features]
 failpoints = ["dep:fail", "fail/failpoints", "vraxelith-wal/failpoints"]
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# malloc_trim(3) after compaction (`CompactionOptions::malloc_trim`).
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 proptest.workspace = true

@@ -31,6 +31,11 @@ pub struct CompactionOptions {
     pub min_segments: usize,
     /// Upper bound on the summed file size of one merge's inputs.
     pub max_input_bytes: u64,
+    /// After a compaction round that merged, run one due-flush pass, then
+    /// return free allocator memory to the OS with `malloc_trim(0)`. glibc
+    /// otherwise keeps memory freed by merges resident (RISKS R-28). Only
+    /// on Linux with glibc; a no-op elsewhere.
+    pub malloc_trim: bool,
 }
 
 impl Default for CompactionOptions {
@@ -39,6 +44,7 @@ impl Default for CompactionOptions {
             enabled: true,
             min_segments: 4,
             max_input_bytes: 512 << 20,
+            malloc_trim: true,
         }
     }
 }
@@ -343,6 +349,8 @@ struct Counters {
     compaction_bytes_out: AtomicU64,
     retention_segments_deleted: AtomicU64,
     retention_bytes_deleted: AtomicU64,
+    malloc_trims: AtomicU64,
+    malloc_trim_micros: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -360,6 +368,9 @@ pub struct EngineStats {
     pub compaction_bytes_out: u64,
     pub retention_segments_deleted: u64,
     pub retention_bytes_deleted: u64,
+    /// `malloc_trim(0)` calls after compaction, and their total duration.
+    pub malloc_trims: u64,
+    pub malloc_trim_micros: u64,
     pub memtable_bytes: u64,
     pub segments: u64,
     pub segment_bytes: u64,
@@ -565,6 +576,28 @@ impl Engine {
         &self.cfg
     }
 
+    /// Whether an active memtable is due for flush: older than
+    /// `memtable_max_age` or at least `memtable_flush_bytes`.
+    fn active_due(&self, m: &Memtable) -> bool {
+        m.created
+            .is_some_and(|c| c.elapsed() >= self.cfg.memtable_max_age)
+            || m.bytes >= self.cfg.memtable_flush_bytes
+    }
+
+    /// Whether a non-forced flush pass would write anything: some stream has
+    /// a frozen memtable, or an active one that is due.
+    fn flush_due(&self) -> bool {
+        let st = self.state.read();
+        st.mem
+            .values()
+            .any(|sm| !sm.frozen.is_empty() || self.active_due(&sm.active))
+    }
+
+    /// Fatal error or shutdown observed: optional background work stops.
+    fn stopping(&self) -> bool {
+        self.closing.load(Ordering::SeqCst) || self.fatal.lock().is_some()
+    }
+
     fn check_writable(&self) -> Result<()> {
         if let Some(m) = self.fatal.lock().clone() {
             return Err(Error::Fatal(m));
@@ -730,13 +763,7 @@ impl Engine {
             let mut st = self.state.write();
             let mut work = Vec::new();
             for (k, sm) in st.mem.iter_mut() {
-                let due = force
-                    || sm
-                        .active
-                        .created
-                        .is_some_and(|c| c.elapsed() >= self.cfg.memtable_max_age)
-                    || sm.active.bytes >= self.cfg.memtable_flush_bytes;
-                if due {
+                if force || self.active_due(&sm.active) {
                     sm.freeze();
                 }
                 work.extend(sm.frozen.iter().map(|m| (k.clone(), m.clone())));
@@ -1190,6 +1217,8 @@ impl Engine {
             compaction_bytes_out: c.compaction_bytes_out.load(Ordering::Relaxed),
             retention_segments_deleted: c.retention_segments_deleted.load(Ordering::Relaxed),
             retention_bytes_deleted: c.retention_bytes_deleted.load(Ordering::Relaxed),
+            malloc_trims: c.malloc_trims.load(Ordering::Relaxed),
+            malloc_trim_micros: c.malloc_trim_micros.load(Ordering::Relaxed),
             memtable_bytes: st.mem_bytes as u64,
             segments: n,
             segment_bytes: bytes,
@@ -1213,12 +1242,8 @@ impl Engine {
             if self.closing.load(Ordering::SeqCst) || self.fatal.lock().is_some() {
                 break;
             }
-            if let Err(e) = self.flush(false).await {
-                tracing::error!(error = %e, "flush failed");
+            if !self.maintenance_pass().await {
                 continue;
-            }
-            if let Err(e) = self.compact().await {
-                tracing::error!(error = %e, "compaction failed");
             }
             if last_retention.elapsed() >= Duration::from_secs(60) {
                 last_retention = Instant::now();
@@ -1227,6 +1252,69 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// One flush and compaction pass of the maintenance loop (retention runs
+    /// on its own schedule). Returns false if the flush failed, in which
+    /// case compaction is skipped.
+    #[doc(hidden)]
+    pub async fn maintenance_pass(&self) -> bool {
+        if let Err(e) = self.flush(false).await {
+            tracing::error!(error = %e, "flush failed");
+            return false;
+        }
+        match self.compact().await {
+            Ok(merges) if merges > 0 => self.after_compaction().await,
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "compaction failed"),
+        }
+        true
+    }
+
+    /// After a compaction round that completed at least one merge, with the
+    /// manifest lock released, if `CompactionOptions::malloc_trim` is set
+    /// and supported (Linux with glibc):
+    ///
+    /// 1. if a memtable became due during the round (same criteria as the
+    ///    maintenance flush), run one flush pass first, so the trim does not
+    ///    delay it. A failed flush keeps its memtables for the next pass,
+    ///    as usual;
+    /// 2. unless the engine is shutting down or read-only, return free
+    ///    allocator memory to the OS with `malloc_trim(0)` on a blocking
+    ///    thread, holding no engine lock.
+    ///
+    /// Otherwise does nothing: the next maintenance pass flushes, as before.
+    #[doc(hidden)]
+    pub async fn after_compaction(&self) {
+        if !(self.cfg.compaction.malloc_trim && alloc::TRIM_SUPPORTED) || self.stopping() {
+            return;
+        }
+        if self.flush_due() {
+            #[cfg(feature = "failpoints")]
+            fail::fail_point!("maintenance-pre-trim-flush");
+            if let Err(e) = self.flush(false).await {
+                tracing::error!(error = %e, "flush before malloc_trim failed");
+            }
+            if self.stopping() {
+                return;
+            }
+        }
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("maintenance-before-malloc-trim");
+        let t = Instant::now();
+        let released = match tokio::task::spawn_blocking(alloc::malloc_trim).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "malloc_trim task failed");
+                return;
+            }
+        };
+        let micros = t.elapsed().as_micros() as u64;
+        self.counters.malloc_trims.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .malloc_trim_micros
+            .fetch_add(micros, Ordering::Relaxed);
+        tracing::debug!(micros, released, "malloc_trim after compaction");
     }
 
     /// Stop accepting writes, flush buffered data, and close the WAL.
@@ -1507,4 +1595,26 @@ fn remove_orphans(root: &Path, live: &HashSet<PathBuf>) -> Result<u64> {
         }
     }
     Ok(removed)
+}
+
+/// Returning free allocator memory to the OS after compaction.
+mod alloc {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub const TRIM_SUPPORTED: bool = true;
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub const TRIM_SUPPORTED: bool = false;
+
+    /// `malloc_trim(0)`: release free memory at the top of the heap and free
+    /// pages inside every glibc arena. Returns whether any was released.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn malloc_trim() -> bool {
+        // SAFETY: malloc_trim takes only a padding size and touches no
+        // memory owned by the caller.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub fn malloc_trim() -> bool {
+        false
+    }
 }

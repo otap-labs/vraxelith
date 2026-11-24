@@ -4148,6 +4148,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "fail",
+ "libc",
  "opentelemetry-proto",
  "parking_lot",
  "parquet",

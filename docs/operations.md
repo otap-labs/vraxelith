@@ -121,11 +121,17 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.memtable_hard_limit_bytes` | 1 GiB | Above this, ingestion returns retryable `UNAVAILABLE`/503 |
 | `storage.partition_duration` | `1h` | Time partition size for segments |
 | `storage.compaction*` | - | Size-tiered compaction within partitions |
+| `storage.compaction_malloc_trim` | `true` | After a compaction round that merged, flush anything that became due, then return free allocator memory to the OS (`malloc_trim`). Linux with glibc only; ignored elsewhere. See (2) |
 
 1. `always`: fsync before acknowledging. `interval`: acknowledge after
    write, fsync every `wal_sync_interval`. With `interval`, queries can also
    see records that are written but not yet fsynced; an OS crash or power
    loss can remove them (RISKS R-32).
+2. glibc keeps memory freed by compaction merges resident. Without the
+   trim, server RSS grew 10-13 MB/s at 50,000 records/s and stayed near
+   5 GB after load; with it, about 1 GB between rounds and 0.4-0.5 GB idle,
+   for about 2% CPU (`bench-results/2026-11-23-trim-streaming-50k/`). It
+   does not cap memory inside a compaction round (RISKS R-28).
 
 ### `query`, `retention`, `logging`
 
@@ -221,7 +227,9 @@ curl -s -H "authorization: Bearer $VRAXELITH_QUERY_KEY" http://localhost:4318/ap
 `GET /metrics` (admin key) exposes Prometheus text:
 
 * engine gauges (`vraxelith_engine_*`): ingested/rejected rows, memtable
-  bytes, segments, WAL segments, compactions, `vraxelith_engine_fatal`;
+  bytes, segments, WAL segments, compactions, `malloc_trims` and
+  `malloc_trim_micros` (count and total duration of the trims after
+  compaction), `vraxelith_engine_fatal`;
 * ingest request counters by transport/signal/outcome;
 * latency summaries;
 * auth failures.

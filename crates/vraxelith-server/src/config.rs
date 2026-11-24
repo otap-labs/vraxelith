@@ -134,6 +134,9 @@ pub struct StorageSection {
     pub compaction: bool,
     pub compaction_min_segments: usize,
     pub compaction_max_input_bytes: u64,
+    /// Return free allocator memory to the OS after compaction rounds that
+    /// merged (Linux with glibc; ignored elsewhere).
+    pub compaction_malloc_trim: bool,
     pub maintenance_interval: String,
 }
 
@@ -152,6 +155,7 @@ impl Default for StorageSection {
             compaction: true,
             compaction_min_segments: e.compaction.min_segments,
             compaction_max_input_bytes: e.compaction.max_input_bytes,
+            compaction_malloc_trim: e.compaction.malloc_trim,
             maintenance_interval: "1s".into(),
         }
     }
@@ -329,6 +333,7 @@ impl Config {
         e.compaction.enabled = s.compaction;
         e.compaction.min_segments = s.compaction_min_segments;
         e.compaction.max_input_bytes = s.compaction_max_input_bytes;
+        e.compaction.malloc_trim = s.compaction_malloc_trim;
         let mut retention = HashMap::new();
         for (sig, v) in [
             (Signal::Logs, &self.retention.logs),

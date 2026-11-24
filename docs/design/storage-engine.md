@@ -429,6 +429,18 @@ its manifest CRC32C. How the rows are merged depends on the signal:
 Both paths then publish a manifest that adds the output and removes the inputs in
 one rename.
 
+After a compaction round that completed at least one merge, with the manifest lock
+released, the engine returns free allocator memory to the OS
+(`CompactionOptions::malloc_trim`, on by default; Linux with glibc only):
+
+1. if a memtable became due during the round (same criteria as the maintenance flush),
+   it runs one flush pass first, so the trim does not delay it;
+2. unless the engine is shutting down or read-only, it calls `malloc_trim(0)` on a
+   blocking thread, holding no engine lock.
+
+glibc otherwise keeps memory freed by merges resident (RISKS R-28). `malloc_trims` and
+`malloc_trim_micros` in `EngineStats` count the calls and their duration.
+
 This is size-tiered compaction within a time partition, so each row is rewritten about
 `log_min_segments(segments per partition)` times.
 
