@@ -846,7 +846,12 @@ Short form. Full description and mitigation for each risk are in
   and equal requests, rotation after reclaim, v1 adoption, refused jump,
   recreated empty start segment. Mutation-checked: removing the refusal,
   unlinking before recording the start, or skipping the engine preflight
-  each fails a test.
+  each fails a test. Follow-up (`vraxelith-wal/tests/failpoints.rs`,
+  `reclaim_failure_stops_later_reclaims_and_rotation_in_the_same_batch`):
+  after a reclaim failure poisoned the WAL, a second reclaim queued in the
+  same writer batch still wrote `SYNCED` and unlinked four segments, and
+  the end-of-batch rotation still created a segment. Both now stop once
+  the WAL is poisoned; every pending caller gets a result.
 - **Upgrade and downgrade:** a version 1 `SYNCED` slot does not record the
   start, so the first start of this build adopts the first surviving WAL
   segment and records it. **A WAL prefix lost before that first start

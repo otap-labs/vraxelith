@@ -1072,6 +1072,11 @@ impl Writer {
 
     /// Handle [`Cmd::Reclaim`]: record the new start durably, then unlink.
     fn reclaim(&mut self, checkpoint: u64) -> Result<usize> {
+        // An earlier failure in this batch (or before) poisoned the WAL:
+        // no further watermark write or unlink.
+        if let Some(e) = self.shared.poison_error() {
+            return Err(e);
+        }
         let (victims, new_start) = {
             let segs = self.shared.segments.lock();
             let mut k = 0;
@@ -1206,7 +1211,10 @@ impl Writer {
                 }
             }
         }
-        if self.file_len >= self.segment_bytes
+        // A failure earlier in this batch (a reclaim) poisoned the WAL: no
+        // rotation (no new segment, no watermark write).
+        if self.shared.poison_error().is_none()
+            && self.file_len >= self.segment_bytes
             && let Err(e) = self.rotate()
         {
             self.shared.poison(format!("segment rotation failed: {e}"));

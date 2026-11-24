@@ -183,7 +183,10 @@ tell the two apart. Design and alternatives: `docs/design/wal-start-record.md`.
   3. unlink the victims, then `fsync` the WAL directory.
 
   If step 2 fails, nothing is unlinked; any failure poisons the WAL, and the engine
-  becomes read-only (uncertain durability).
+  becomes read-only (uncertain durability). Once poisoned, the writer does nothing more
+  with the rest of its batch: later reclaims get the poison error (no slot write, no
+  unlink) and the end-of-batch rotation is skipped; appends committed earlier in the
+  batch keep their success.
 * **Recovery** (`vraxelith_wal::validate`, read-only, shared by `Wal::open` and the
   engine's startup preflight): segments below the recorded start are leftovers of an
   interrupted reclamation (removed after all checks pass); the first remaining segment
