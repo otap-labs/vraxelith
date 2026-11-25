@@ -1,7 +1,7 @@
 //! Isolated compaction merge probe (PLAN step 12).
 //!
 //! Replays one compaction merge on captured input segments, with no
-//! ingestion, queries or maintenance running. Two arms (`--arm`):
+//! ingestion, queries or maintenance running. Three arms (`--arm`):
 //!
 //! - `production` (default): the engine's own merge function
 //!   (`vraxelith_storage::merge_segment_files`, which `Engine::merge` runs
@@ -9,7 +9,12 @@
 //!   (`vraxelith_storage::stream_merge`); spans and metrics use the
 //!   in-memory merge;
 //! - `in-memory`: `vraxelith_storage::merge_segment_files_in_memory`, the
-//!   merge logs used before streaming (baseline).
+//!   merge logs used before streaming (baseline);
+//! - `stream-diag`: DIAGNOSTIC, for spans and metrics only: calls
+//!   `vraxelith_storage::stream_merge::merge_streaming` directly for the
+//!   captured signal (the k-way merge production uses for logs, keyed by
+//!   `Signal::sort_columns`). Production does not run this for spans or
+//!   metrics; this arm measures what it would change.
 //!
 //! In the in-memory merge, the phase callbacks (`MergePhase`) delimit the
 //! measured phases:
@@ -116,8 +121,9 @@ struct Args {
     /// that the new output must equal byte for byte.
     #[arg(long)]
     reference: Option<PathBuf>,
-    /// Merge implementation: production (`merge_segment_files`) or
-    /// in-memory (`merge_segment_files_in_memory`).
+    /// Merge implementation: production (`merge_segment_files`),
+    /// in-memory (`merge_segment_files_in_memory`) or stream-diag
+    /// (`stream_merge::merge_streaming` called directly; diagnostic).
     #[arg(long, default_value = "production")]
     arm: String,
 }
@@ -508,6 +514,41 @@ fn compare_with_reference(
     Ok((ha.len() as u64, ka == kb, moved))
 }
 
+/// `--arm stream-diag`: the streaming k-way merge for any signal, with the
+/// same arguments and phase report as `merge_segment_files` gives for logs.
+#[allow(clippy::too_many_arguments)]
+fn stream_diag(
+    dir: &std::path::Path,
+    rel_dir: &str,
+    id: u64,
+    signal: Signal,
+    partition_start: i64,
+    inputs: &[(PathBuf, u32)],
+    opts: &segment::SegmentOptions,
+    level: u32,
+    min_seq: u64,
+    max_seq: u64,
+    observe: &mut dyn FnMut(MergePhase<'_>),
+) -> vraxelith_storage::Result<vraxelith_storage::SegmentMeta> {
+    let mut stats = stream_merge::StreamStats::default();
+    let meta = stream_merge::merge_streaming(
+        dir,
+        rel_dir,
+        id,
+        signal,
+        partition_start,
+        inputs,
+        opts,
+        level,
+        min_seq,
+        max_seq,
+        stream_merge::BATCH_ROWS,
+        &mut stats,
+    )?;
+    observe(MergePhase::Streamed(&stats));
+    Ok(meta)
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(
@@ -595,6 +636,7 @@ fn main() -> anyhow::Result<()> {
     let merge = match args.arm.as_str() {
         "production" => merge_segment_files,
         "in-memory" => merge_segment_files_in_memory,
+        "stream-diag" => stream_diag,
         a => anyhow::bail!("unknown --arm {a}"),
     };
     let meta = merge(
@@ -695,10 +737,10 @@ fn main() -> anyhow::Result<()> {
         output_rows,
         output_file_bytes: written_bytes,
         decoded_batches: n_batches,
-        merge_function: if args.arm == "in-memory" {
-            "vraxelith_storage::merge_segment_files_in_memory"
-        } else {
-            "vraxelith_storage::merge_segment_files"
+        merge_function: match args.arm.as_str() {
+            "in-memory" => "vraxelith_storage::merge_segment_files_in_memory",
+            "stream-diag" => "vraxelith_storage::stream_merge::merge_streaming (diagnostic)",
+            _ => "vraxelith_storage::merge_segment_files",
         },
         arm: args.arm.clone(),
         stream_stats,

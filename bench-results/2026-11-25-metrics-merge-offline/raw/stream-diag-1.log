@@ -1,0 +1,6 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.41238784790039}
+stream_merge: 17.54 s, arrow out 0 MB, live heap 0 -> 0 MB (peak 359 MB), RSS 361 MB
+stream stats: StreamStats { crc_read_s: 0.018184573, decode_s: 4.745048639999999, key_convert_s: 0.2141888359999999, order_check_s: 0.04304200700000004, select_s: 0.5966209689999893, interleave_s: 3.379597752999999, parquet_write_s: 8.501152357, parquet_close_s: 0.033319017, filter_hash_s: 0.0, filter_build_write_s: 3e-7, input_batches: 165, output_batches: 163, rows: 10662505, input_file_bytes_held: 9366628, max_held_input_arrow_bytes: 239883712, max_output_batch_arrow_bytes: 32114816, max_writer_in_progress_bytes: 51403, max_pending_hashes: 0, distinct_trace_ids: 0 }
+merge 17.54 s, peak live heap 359 MB
+checks: length+crc true rows 10662505 (equal true) sorted true full rows equal inputs true ties 25565 groups (10662505 rows, 2508 differing) filter has all None (0 ids, 0 distinct) identical to reference Some(false) keys equal Some(true) moved Some(837744)
+total 17.54 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-metrics-merge-offline/raw/stream-diag-1.json

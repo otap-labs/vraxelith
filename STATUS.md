@@ -203,6 +203,12 @@ In `PLAN.md` order:
        Memtables reach the 1 GiB limit at 75k, with rejections and
        Collector retries, and came within 115 MB of it at 50k.
      - Level-3 span and metric merges add 8-11 GB of RSS (R-28).
+       Offline, one captured level-3 metrics merge (9.4 MB) peaked at
+       10.3 GB of live heap and took 43 s on the production in-memory
+       path. The existing streaming merge, called as a diagnostic, used
+       359 MB and took 17.4 s, with equivalent output
+       (`bench-results/2026-11-25-metrics-merge-offline/`). Production
+       still merges metrics in memory.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

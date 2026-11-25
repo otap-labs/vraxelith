@@ -1,0 +1,125 @@
+{
+  "args": {
+    "capture": "/home/labhas/personal/vraxelith/.tmp/mmerge/capture",
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-25-metrics-merge-offline/raw/stream-diag-1.json",
+    "scratch": "/home/labhas/personal/vraxelith/.tmp/mmerge/scratch/stream-diag-1",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/mmerge/reference.parquet",
+    "arm": "stream-diag"
+  },
+  "git_commit": "9752aa9",
+  "allocator": "glibc defaults",
+  "stream": "bench/metrics",
+  "signal": "metrics",
+  "output_level": 3,
+  "inputs": [
+    {
+      "file": "0000000000000204.parquet",
+      "id": 204,
+      "level": 2,
+      "rows": 2187125,
+      "file_bytes": 1971502,
+      "crc32c": 830845965
+    },
+    {
+      "file": "0000000000000404.parquet",
+      "id": 404,
+      "level": 2,
+      "rows": 2188140,
+      "file_bytes": 1975214,
+      "crc32c": 1849389992
+    },
+    {
+      "file": "0000000000000691.parquet",
+      "id": 691,
+      "level": 2,
+      "rows": 3280695,
+      "file_bytes": 2819340,
+      "crc32c": 2816363639
+    },
+    {
+      "file": "0000000000000956.parquet",
+      "id": 956,
+      "level": 2,
+      "rows": 3006545,
+      "file_bytes": 2600572,
+      "crc32c": 1128077991
+    }
+  ],
+  "input_rows": 10662505,
+  "input_file_bytes": 9366628,
+  "output_rows": 10662505,
+  "output_file_bytes": 8302331,
+  "decoded_batches": 165,
+  "merge_function": "vraxelith_storage::stream_merge::merge_streaming (diagnostic)",
+  "arm": "stream-diag",
+  "stream_stats": {
+    "crc_read_s": 0.018184573,
+    "decode_s": 4.745048639999999,
+    "key_convert_s": 0.2141888359999999,
+    "order_check_s": 0.04304200700000004,
+    "select_s": 0.5966209689999893,
+    "interleave_s": 3.379597752999999,
+    "parquet_write_s": 8.501152357,
+    "parquet_close_s": 0.033319017,
+    "filter_hash_s": 0.0,
+    "filter_build_write_s": 3e-7,
+    "input_batches": 165,
+    "output_batches": 163,
+    "rows": 10662505,
+    "input_file_bytes_held": 9366628,
+    "max_held_input_arrow_bytes": 239883712,
+    "max_output_batch_arrow_bytes": 32114816,
+    "max_writer_in_progress_bytes": 51403,
+    "max_pending_hashes": 0,
+    "distinct_trace_ids": 0
+  },
+  "phases": [
+    {
+      "name": "stream_merge",
+      "seconds": 17.539894634,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 0.002802,
+      "live_heap_mb_end": 0.015848,
+      "live_heap_mb_peak": 359.396051,
+      "rss_mb_end": 360.5859375
+    }
+  ],
+  "checks": {
+    "output_path": "/home/labhas/personal/vraxelith/.tmp/mmerge/scratch/stream-diag-1/merged/0000000000000001.parquet",
+    "output_crc32c": 2229723420,
+    "length_and_crc_match": true,
+    "decoded_rows": 10662505,
+    "rows_equal_input": true,
+    "sorted_by": [
+      "metric_name",
+      "series_id",
+      "timestamp"
+    ],
+    "sort_order_holds": true,
+    "trace_ids_checked": 0,
+    "distinct_trace_ids": 0,
+    "trace_filter_has_all_ids": null,
+    "trace_filter_bytes": null,
+    "full_rows_equal_inputs": true,
+    "duplicate_rows": 10634380,
+    "tie_groups": 25565,
+    "rows_in_tie_groups": 10662505,
+    "tie_groups_with_differing_rows": 2508,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/mmerge/reference.parquet",
+    "reference_crc32c": 1602505462,
+    "identical_to_reference": false,
+    "reference_rows": 10662505,
+    "sort_keys_equal_to_reference_row_by_row": true,
+    "rows_at_different_positions_than_reference": 837744
+  },
+  "total_seconds": 17.540610941,
+  "peak_live_heap_mb": 359.396051,
+  "peak_rss_mb": 394.9765625,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 29.41238784790039
+  },
+  "safety_stop": null
+}

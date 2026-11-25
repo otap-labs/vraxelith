@@ -1,0 +1,9 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.473678588867188}
+decode: 10.62 s, arrow out 5190 MB, live heap 0 -> 5192 MB (peak 5217 MB), RSS 4803 MB
+concat: 8.25 s, arrow out 5126 MB, live heap 5192 -> 5126 MB (peak 10318 MB), RSS 8418 MB
+sort: 15.12 s, arrow out 5104 MB, live heap 5126 -> 10230 MB (peak 10272 MB), RSS 12221 MB
+write: 9.20 s, arrow out 0 MB, live heap 10230 -> 10230 MB (peak 10294 MB), RSS 12221 MB
+filter: 0.00 s, arrow out 0 MB, live heap 10230 -> 10230 MB (peak 10230 MB), RSS 12221 MB
+merge 43.86 s, peak live heap 10318 MB
+checks: length+crc true rows 10662505 (equal true) sorted true full rows equal inputs true ties 25565 groups (10662505 rows, 2508 differing) filter has all None (0 ids, 0 distinct) identical to reference None keys equal None moved None
+total 43.86 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-metrics-merge-offline/raw/production-1.json

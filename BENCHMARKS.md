@@ -635,6 +635,24 @@ merge throughput.
 - **Live segments are a poor proxy.** Total live segments rose to 166,
   while eligible work kept returning to zero.
 
+### Level-3 metrics merge, offline: in-memory vs streaming (2026-11-25)
+
+Setup:
+- one captured level-3 metrics merge, comparable to the backlog run's
+  guard-tripping event: 4 inputs, 9.4 MB of Parquet, 10.66 M rows (99.7%
+  exact duplicates);
+- three alternating fresh-process pairs in `merge_probe`;
+- diagnostic only, production unchanged:
+  [`bench-results/2026-11-25-metrics-merge-offline/`](bench-results/2026-11-25-metrics-merge-offline/README.md).
+
+| Merge | Time | Peak live heap | Peak RSS | Output |
+|---|---|---|---|---|
+| production (in-memory: decode, concat, sort) | 43.0-43.9 s | 10.3 GB | 11.9-12.2 GB | reference |
+| existing streaming merge, called for metrics | 17.4-17.5 s | 359 MB | 395 MB | same rows, values and duplicates; same sort key at every position; differs only in order within equal keys |
+
+The in-memory peak is the decoded inputs (5.2 GB) plus the concatenation
+(5.1 GB), then the concatenation plus the sorted copy (5.1 GB).
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

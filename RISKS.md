@@ -521,6 +521,17 @@ Short form. Full description and mitigation for each risk are in
     merge.
   - Such merges also hold the manifest lock for 25-55 s, delaying flushes
     until memtables reach `memtable_hard_limit_bytes`.
+- **Offline level-3 metrics merge (2026-11-25,
+  `bench-results/2026-11-25-metrics-merge-offline/`).** A captured merge
+  comparable to the one that crossed the guard: 9.4 MB of Parquet,
+  10.66 M rows, 99.7% exact duplicates.
+  - The production in-memory path peaked at 10.3 GB of live heap and 12.2
+    GB of RSS in 43 s: decoded inputs plus the concatenation, then the
+    concatenation plus the sorted copy.
+  - The existing streaming merge, called directly as a diagnostic, used
+    359 MB in 17.4 s, with equivalent output (same rows and values, same
+    sort keys at every position).
+  - Production still uses the in-memory path for metrics and spans.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
