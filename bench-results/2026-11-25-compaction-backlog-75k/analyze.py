@@ -114,9 +114,12 @@ def run(name):
     drained_after = (after[0] - t1) if at_end and after else (0.0 if not at_end else None)
     # criteria
     early = lambda k: max(W[1][k] or 0, W[2][k] or 0)
+    # A run cut short (safety stop) lacks w5-w6: C2 and C3 cannot be
+    # evaluated, and C1 covers only the windows it has.
+    complete = len(W) >= 6
     c1 = all(w["min_p"] == 0 for w in W[1:])
-    c2 = not all((W[i]["mean_b"] > 1.5 * early("mean_b") and W[i]["mean_b"] > 16 * MIB) for i in (4, 5))
-    c3 = not all(((W[i]["d99"] or 0) > 1.5 * early("d99") and (W[i]["d99"] or 0) > 2) for i in (4, 5))
+    c2 = (not all((W[i]["mean_b"] > 1.5 * early("mean_b") and W[i]["mean_b"] > 16 * MIB) for i in (4, 5))) if complete else None
+    c3 = (not all(((W[i]["d99"] or 0) > 1.5 * early("d99") and (W[i]["d99"] or 0) > 2) for i in (4, 5))) if complete else None
     load_tl = [s for s in tl if t0 <= s["t_s"] <= t1]
     mem_max = max(s["engine"]["memtable_bytes"] for s in load_tl)
     rej = max((s.get("server_metrics") or {}).get("vraxelith_engine_backpressure_rejections", 0) for s in tl)
@@ -135,7 +138,8 @@ def run(name):
           and not d["safety_stop"] and not gen_limited)
     large = sum(w["large"] for w in W)
     c6 = large >= 5
-    answer = ("inconclusive (C6)" if not c6 else
+    answer = (f"incomplete: stopped at {t1 - t0:.0f} s of {d['args']['load_seconds']} s ({d['safety_stop']})" if not complete else
+              "inconclusive (C6)" if not c6 else
               "does not keep growing" if c1 and c2 else "keeps growing")
     all_fl = [e for e in flushes if t0 <= e["t"] <= t1]
     vis = [p["visible_after_ack_ms"] for p in probes if p["visible_after_ack_ms"] is not None]
@@ -143,15 +147,52 @@ def run(name):
     for e in merges:
         if t0 <= e["t"] <= t1:
             by_level.setdefault(e["level"], []).append(e)
+    # Diagnostic (not a criterion): do long due-to-flush-start delays overlap
+    # a merge in progress? (Compaction holds the manifest lock for a whole
+    # merge; a flush needs that lock.)
+    starts = [e for e in ev if e["kind"] == "merge_start"]
+    spans = list(zip(starts, merges))
+    long = [e for e in all_fl if e["delay_s"] > 10]
+    inside = total = 0.0
+    n_ov = 0
+    ov_levels = {}
+    for e in long:
+        due, st = e["due_t"] - d["t0_monotonic_s"], e["t"]
+        ov = [(a, b) for a, b in spans if a["t"] < st and b["t"] > due]
+        inside += sum(min(b["t"], st) - max(a["t"], due) for a, b in ov)
+        total += st - due
+        if ov:
+            n_ov += 1
+            lv = max(b["level"] for _, b in ov)
+            ov_levels[lv] = ov_levels.get(lv, 0) + 1
+    longest_merges = sorted((b for _, b in spans if t0 <= b["t"] <= t1), key=lambda b: -b["duration_s"])[:3]
+    # Diagnostic: the largest 20 s RSS rises and the merges in progress then
+    # (a merge still running when the server stopped has no merge_end).
+    rss = [(s["t_s"], s["server"]["rss_mb"]) for s in load_tl if s.get("server")]
+    open_merges = []
+    for a in starts:
+        b = next((m for m in merges if m["t"] >= a["t"] and m["stream"] == a["stream"] and m["level"] == a["level"]), None)
+        open_merges.append((a, b))
+    rises = sorted(((rss[i + 20][1] - rss[i][1], rss[i][0]) for i in range(len(rss) - 20)), reverse=True)
+    spikes = []
+    for r, t in rises:
+        if all(abs(t - x[1]) > 60 for x in spikes):
+            act = [f"L{a['level']} {a['stream'].split('/')[-1]}" for a, b in open_merges
+                   if a["t"] < t + 20 and (b is None or b["t"] > t) and a["level"] >= 2]
+            spikes.append((r, t, act))
+        if len(spikes) == 3:
+            break
+    overlap = dict(n_long=len(long), n_ov=n_ov, share=inside / total if total else None, levels=ov_levels,
+                   longest=longest_merges, spikes=spikes)
     return dict(
         name=name, rate=d["args"]["rate"], W=W, c=dict(C1=c1, C2=c2, C3=c3, C4=c4, C5=c5, C6=c6), answer=answer,
         longest=longest, at_end=at_end, drained_after=drained_after, mem_max=mem_max, rej=rej,
         col_retries=col_retries, gen_retries=lp["retries"], recon=recon, reconciled=reconciled,
-        mism=len(lp["query_mismatches"]), safety=d["safety_stop"], gen_limited=gen_limited, large=large,
+        mism=len(lp["query_mismatches"]), has_counts=bool(counts), safety=d["safety_stop"], gen_limited=gen_limited, large=large,
         d50=pct([e["delay_s"] for e in all_fl], 0.5), d99=pct([e["delay_s"] for e in all_fl], 0.99),
         dmax=max((e["delay_s"] for e in all_fl), default=None),
         reasons={r: sum(1 for e in all_fl if e["reason"] == r) for r in ("size", "age", "size_late")},
-        by_level=by_level, rss=lp["server_rss_mb_max"], col_rss=lp.get("collector_rss_mb_max"),
+        by_level=by_level, overlap=overlap, rss=lp["server_rss_mb_max"], col_rss=lp.get("collector_rss_mb_max"),
         vis50=pct(vis, 0.5), vis99=pct(vis, 0.99), end_s=end, t1=t1,
         idle_end_picks=step_stats(wpicks, end - 1e-6, end)[1] if end > t1 else None,
     )
@@ -168,11 +209,16 @@ def main():
          "## Answer per run", "",
          "| Run | Offered rec/s | C1 drain | C2 W growth | C3 flush delay growth | C4 headroom | C5 delivery | C6 large merges | Answer |",
          "|---|---|---|---|---|---|---|---|---|"]
-    ok = lambda b: "pass" if b else "FAIL"
+    def ng(b):
+        return "n/a (run cut short)" if b is None else "not growing" if b else "GROWING"
+
+    def ok(b):
+        return "n/a" if b is None else "pass" if b else "FAIL"
+
     for s in S:
         c = s["c"]
-        L.append(f"| {s['name']} | {s['rate']:,} | {ok(c['C1'])} | {'not growing' if c['C2'] else 'GROWING'} | "
-                 f"{'not growing' if c['C3'] else 'GROWING'} | {ok(c['C4'])} | {ok(c['C5'])} | {s['large']} ({ok(c['C6'])}) | {s['answer']} |")
+        L.append(f"| {s['name']} | {s['rate']:,} | {ok(c['C1'])} | {ng(c['C2'])} | "
+                 f"{ng(c['C3'])} | {ok(c['C4'])} | {ok(c['C5'])} | {s['large']} ({ok(c['C6'])}) | {s['answer']} |")
     for s in S:
         L += ["", f"## {s['name']}: per 5-minute load window", "",
               "| Window | W mean / max MB | W max picks / segments | W drains to 0 picks (min picks) | Flushes timed | Due -> flush start p50 / p99 / max s | Memtable max MB (headroom MB) | Merges (large) / input MB | Total live segments max |",
@@ -189,13 +235,24 @@ def main():
                   f"L{lv}: {len(v)}, input p50 {pct([e['bytes_in'] for e in v], 0.5) / 1e6:.1f} MB, max {max(e['bytes_in'] for e in v) / 1e6:.1f} MB, "
                   f"duration p50 {pct([e['duration_s'] for e in v], 0.5):.2f} s, max {max(e['duration_s'] for e in v):.2f} s"
                   for lv, v in sorted(s["by_level"].items())) + "."]
+        o = s["overlap"]
+        L += [f"- Diagnostic (not a criterion): {o['n_long']} flushes waited more than 10 s after becoming due; "
+              f"{o['n_ov']} of them overlapped a merge in progress (deepest overlapping merge by output level: "
+              f"{dict(sorted(o['levels'].items()))}), and {f(o['share'] * 100 if o['share'] is not None else None, '{:.0f}')}% "
+              "of their waiting time fell inside merges. Longest merges during load: " + "; ".join(
+                  f"L{b['level']} {b['stream'].split('/')[-1]} {b['bytes_in'] / 1e6:.1f} MB in {b['duration_s']:.1f} s"
+                  for b in o["longest"]) + ".",
+              "- Diagnostic (not a criterion): largest 20 s server RSS rises during load: " + "; ".join(
+                  f"+{r / 1024:.1f} GB at {t:.0f} s (level >= 2 merges in progress: {', '.join(act) or 'none'})"
+                  for r, t, act in o["spikes"]) + "."]
     L += ["", "## Delivery and resources", "",
           "| Run | Logs acked / stored | Spans acked / stored | Metric points acked / stored | Generator / Collector retries | Rejections | Memtable max MB (min headroom) | Query mismatches | Safety stop | Generator-limited | Ack -> queryable p50 / p99 ms | Peak RSS MB server / Collector |",
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for s in S:
         r = s["recon"]
-        L.append(f"| {s['name']} | {r['logs'][0]:,} / {r['logs'][1]:,} | {r['spans'][0]:,} / {r['spans'][1]:,} | "
-                 f"{r['metrics'][0]:,} / {r['metrics'][1]:,} | {s['gen_retries']} / {s['col_retries']} | {s['rej']:.0f} | "
+        st = (lambda k: f"{r[k][1]:,}") if s["has_counts"] else (lambda k: "not counted (server stopped)")
+        L.append(f"| {s['name']} | {r['logs'][0]:,} / {st('logs')} | {r['spans'][0]:,} / {st('spans')} | "
+                 f"{r['metrics'][0]:,} / {st('metrics')} | {s['gen_retries']} / {s['col_retries']} | {s['rej']:.0f} | "
                  f"{s['mem_max'] / 1e6:.0f} ({(HARD - s['mem_max']) / 1e6:.0f}) | {s['mism']} | {s['safety'] or 'none'} | "
                  f"{'yes' if s['gen_limited'] else 'no'} | {f(s['vis50'], '{:.0f}')} / {f(s['vis99'], '{:.0f}')} | "
                  f"{s['rss']:,.0f} / {f(s['col_rss'], '{:,.0f}')} |")

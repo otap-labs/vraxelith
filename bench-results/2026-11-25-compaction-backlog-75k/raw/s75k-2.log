@@ -1,0 +1,5 @@
+headroom before start: {"mem_available_gib":29.29500961303711}
+fixtures queryable 72 ms after acknowledgement
+SAFETY STOP at 926.5 s: server RSS 16.3 GiB above the 16 GiB ceiling; terminating the server
+load: offered 75000/s acked 74996/s retries 0 not_sent 0 req p99 4.4 ms trace p99 67.4 ms window p99 35.9 ms server CPU 22.0 s/M acked, generator 3.9 s/M; server RSS 137 -> 16661 MB (max 16661); idle end 0 MB; mismatches 2
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-compaction-backlog-75k/raw/s75k-2.json

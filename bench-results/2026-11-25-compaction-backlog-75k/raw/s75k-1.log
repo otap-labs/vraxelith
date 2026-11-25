@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.437454223632812}
+fixtures queryable 71 ms after acknowledgement
+load: offered 75000/s acked 75000/s retries 0 not_sent 0 req p99 4.2 ms trace p99 62.8 ms window p99 57.8 ms server CPU 22.4 s/M acked, generator 3.9 s/M; server RSS 118 -> 4508 MB (max 11143); idle end 435 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-compaction-backlog-75k/raw/s75k-1.json

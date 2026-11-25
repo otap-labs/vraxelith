@@ -1,0 +1,9 @@
+2026-11-25T08:15:15-08:00 start c50k-1 rate=50000 arm=grpc load=1.68 4.44 4.95 mem_available_gib=29.5 disk_gib=62 server=8f5238777569ef22 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-25T08:50:19-08:00 collector c50k-1 exit=0 server exit=0
+2026-11-25T08:50:19-08:00 end c50k-1 exit=0 load=0.65 1.74 2.81 mem_available_gib=29.4
+2026-11-25T08:50:20-08:00 start s75k-1 rate=75000 arm=grpc load=0.65 1.74 2.81 mem_available_gib=29.4 disk_gib=62 server=8f5238777569ef22 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-25T09:25:24-08:00 collector s75k-1 exit=0 server exit=0
+2026-11-25T09:25:24-08:00 end s75k-1 exit=0 load=0.38 1.61 2.46 mem_available_gib=29.3
+2026-11-25T09:25:24-08:00 start s75k-2 rate=75000 arm=grpc load=0.38 1.61 2.46 mem_available_gib=29.3 disk_gib=62 server=8f5238777569ef22 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-25T09:41:50-08:00 collector s75k-2 exit=137 server exit=137
+2026-11-25T09:41:50-08:00 end s75k-2 exit=0 load=1.92 2.81 2.78 mem_available_gib=29.5

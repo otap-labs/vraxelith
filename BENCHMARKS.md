@@ -604,6 +604,37 @@ miss on the live-segment trend), 100k passed 0/2. This does not establish
   a whole merge, and flushes wait on that lock (17-21 s stalls at 100k).
 - **Correctness:** 0 query mismatches and 0 generator retries in every run.
 
+### Compaction backlog at 75k, 30-minute runs (2026-11-25)
+
+Setup:
+- the same pinned gRPC workload, on a diagnostic build of `fd9eadf` that
+  records flush, merge and eligible-work events (production code
+  unchanged);
+- one 50k control and two 75k runs of 1800 s each;
+- criteria committed before the runs:
+  [`bench-results/2026-11-25-compaction-backlog-75k/`](bench-results/2026-11-25-compaction-backlog-75k/README.md).
+
+**Work eligible for compaction under the picker's rules did not keep
+growing in the one complete 75k run. The second 75k run hit the 16 GiB
+RSS guard at 926 s, so the pre-registered two-run answer is not
+established.** The limits found are flush latency and merge memory, not
+merge throughput.
+
+| Run | Eligible work drains to zero (per 5-min window) | Due -> flush start p99 / max | Memtable peak (1 GiB limit) / rejections | Peak RSS server / Collector | Delivery |
+|---|---|---|---|---|---|
+| 50k | 19-35 times | 33 / 41 s | 959 MB / 0 | 13.4 GB / 230 MB | all reconciled, 0 retries |
+| 75k-1 | 2-34 times | 34 / 46 s | at limit / 164 | 11.1 GB / 1.1 GB | all reconciled, 40 Collector retries |
+| 75k-2 | 25-35 times (3 windows) | 41 / 48 s | at limit / 151 | 16.3 GB: guard stop at 926 s | not reconciled (stopped) |
+
+- **Flushes wait behind merges.** 81-87% of the waiting time of flushes
+  delayed more than 10 s fell inside a merge in progress. Those were
+  mostly level-3 and level-4 merges taking 25-55 s, and the merge holds
+  the manifest lock throughout.
+- **Merge memory.** Level-3 span and metric merges (not streamed; only
+  logs are) coincided with RSS rises of 8-11 GB in 20 s (R-28).
+- **Live segments are a poor proxy.** Total live segments rose to 166,
+  while eligible work kept returning to zero.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

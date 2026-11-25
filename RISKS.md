@@ -512,6 +512,15 @@ Short form. Full description and mitigation for each risk are in
   (`tests/admission.rs`). This bounds only buffered memtable bytes: not
   temporary decode/conversion allocations, query memory, or live merge
   memory.
+- **Merge memory under sustained Collector load (2026-11-25,
+  `bench-results/2026-11-25-compaction-backlog-75k/`).** In 30-minute runs
+  through the Collector, level-3 span and metric merges (which do not use
+  the streaming merge) coincided with RSS rises of 8-11 GB in 20 s.
+  - Peak server RSS: 13.4 GB at 50k, 11.1 GB in one 75k run.
+  - The other 75k run crossed the 16 GiB guard during a level-3 metrics
+    merge.
+  - Such merges also hold the manifest lock for 25-55 s, delaying flushes
+    until memtables reach `memtable_hard_limit_bytes`.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator

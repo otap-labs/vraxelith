@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.516033172607422}
+fixtures queryable 74 ms after acknowledgement
+load: offered 50000/s acked 49999/s retries 0 not_sent 0 req p99 4.3 ms trace p99 56.9 ms window p99 32.1 ms server CPU 27.0 s/M acked, generator 4.4 s/M; server RSS 109 -> 2026 MB (max 13375); idle end 458 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-compaction-backlog-75k/raw/c50k-1.json

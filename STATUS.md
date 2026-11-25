@@ -194,6 +194,17 @@ In `PLAN.md` order:
      Compaction falls behind first: merges do not scale with rate, and a
      merge holds the manifest lock that flushes need
      (`bench-results/2026-11-24-collector-rate-ramp/`).
+   - **Compaction backlog at 75k (30-minute runs):**
+     - Work eligible for compaction did not keep growing in the one
+       complete 75k run. The second hit the 16 GiB RSS guard during a
+       level-3 metrics merge, so the pre-registered answer is not
+       established.
+     - Flushes wait behind 25-55 s merges that hold the manifest lock.
+       Memtables reach the 1 GiB limit at 75k, with rejections and
+       Collector retries, and came within 115 MB of it at 50k.
+     - Level-3 span and metric merges add 8-11 GB of RSS (R-28).
+
+     (`bench-results/2026-11-25-compaction-backlog-75k/`)
 
    Remaining step 12 methodology: the rate ramp over OTLP/HTTP, longer
    runs to establish compaction equilibrium, cold cache, cardinality churn,
