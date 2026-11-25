@@ -201,38 +201,75 @@ impl Manifest {
         if env.magic != ENVELOPE_MAGIC {
             return Err(Error::Corruption("manifest magic mismatch".into()));
         }
-        if env.format_version > MANIFEST_FORMAT_VERSION {
-            return Err(Error::Corruption(format!(
-                "manifest format {} is newer than supported {}",
-                env.format_version, MANIFEST_FORMAT_VERSION
-            )));
+        let version = env.format_version;
+        match version {
+            1 | 2 => {}
+            v if v > MANIFEST_FORMAT_VERSION => {
+                return Err(Error::Corruption(format!(
+                    "manifest format {v} is newer than supported {MANIFEST_FORMAT_VERSION}"
+                )));
+            }
+            v => {
+                return Err(Error::Corruption(format!(
+                    "unsupported manifest format {v}"
+                )));
+            }
         }
         if crc32c::crc32c(env.body.as_bytes()) != env.crc32c {
             return Err(Error::Corruption("manifest checksum mismatch".into()));
         }
         let body: serde_json::Value = serde_json::from_str(&env.body)
             .map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
-        let v1 = env.format_version < 2;
-        // Format 2 must state `wal_required` explicitly: a missing value would
-        // otherwise read as "no WAL needed" and hide a lost WAL.
-        if !v1 && !body.get("wal_required").is_some_and(|v| v.is_boolean()) {
-            return Err(Error::Corruption(
-                "manifest format 2 requires a boolean wal_required".into(),
-            ));
+        // The envelope's version is outside the checksum; the checksummed body
+        // states its own. They must agree before any legacy default applies:
+        // otherwise a format 2 manifest relabelled as format 1 would drop
+        // `wal_required` and hide a lost WAL.
+        let body_version = body.get("format_version").and_then(|v| v.as_u64());
+        if body_version != Some(u64::from(version)) {
+            return Err(Error::Corruption(format!(
+                "manifest envelope says format {version}, but its checksummed body says {}",
+                body_version.map_or("none".to_string(), |v| v.to_string())
+            )));
+        }
+        let wal_required = body.get("wal_required");
+        match version {
+            // Written before the flag existed: read as false and adopted on
+            // the next open. No writer of format 1 stored the field.
+            1 if wal_required.is_some() => {
+                return Err(Error::Corruption(
+                    "manifest format 1 must not contain wal_required".into(),
+                ));
+            }
+            // Format 2 must state it explicitly: a missing value would read
+            // as "no WAL needed" and hide a lost WAL.
+            2 if !wal_required.is_some_and(|v| v.is_boolean()) => {
+                return Err(Error::Corruption(
+                    "manifest format 2 requires a boolean wal_required".into(),
+                ));
+            }
+            _ => {}
         }
         let mut m: Manifest = serde_json::from_value(body)
             .map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
-        if v1 {
-            // Written before the flag existed: adopted on the next open.
-            m.wal_required = false;
-        }
         m.format_version = MANIFEST_FORMAT_VERSION;
         Ok(Some(m))
     }
 
     /// Atomically replace the manifest in `dir`.
     pub fn store(&self, dir: &Path) -> Result<()> {
-        let body = serde_json::to_string(self)
+        // The body states the same format version as the envelope (`load`
+        // checks they agree).
+        let fixed;
+        let this = if self.format_version == MANIFEST_FORMAT_VERSION {
+            self
+        } else {
+            fixed = Manifest {
+                format_version: MANIFEST_FORMAT_VERSION,
+                ..self.clone()
+            };
+            &fixed
+        };
+        let body = serde_json::to_string(this)
             .map_err(|e| Error::Corruption(format!("serialize manifest: {e}")))?;
         let env = Envelope {
             magic: ENVELOPE_MAGIC.into(),
@@ -390,13 +427,40 @@ mod tests {
                 "{bad}"
             );
         }
-        // Format 1 (no field) reads as not required, and any value it carries
-        // is ignored; it is stored back as format 2.
-        for v1 in [missing, body] {
-            write_envelope(d.path(), 1, &v1);
-            let l = Manifest::load(d.path()).unwrap().unwrap();
-            assert!(!l.wal_required);
-            assert_eq!(l.format_version, MANIFEST_FORMAT_VERSION);
+        // A genuine format 1 body (format_version 1, no field) reads as not
+        // required and is stored back as format 2.
+        let mut v1 = missing.clone();
+        v1["format_version"] = 1.into();
+        write_envelope(d.path(), 1, &v1);
+        let l = Manifest::load(d.path()).unwrap().unwrap();
+        assert!(!l.wal_required);
+        assert_eq!(l.format_version, MANIFEST_FORMAT_VERSION);
+        l.store(d.path()).unwrap();
+        assert_eq!(Manifest::load(d.path()).unwrap().unwrap(), l);
+
+        // The envelope version is outside the checksum and must agree with
+        // the body's: a format 2 body under a format 1 envelope (it would
+        // drop wal_required), and the reverse, are refused, as are a format 1
+        // body carrying the flag, a body without a version, and unsupported
+        // envelope versions.
+        let mut v1_with_flag = v1.clone();
+        v1_with_flag["wal_required"] = true.into();
+        let mut no_version = body.clone();
+        no_version.as_object_mut().unwrap().remove("format_version");
+        for (env_version, b) in [
+            (1, body.clone()),
+            (1, missing),
+            (2, v1.clone()),
+            (1, v1_with_flag),
+            (2, no_version),
+            (0, v1.clone()),
+            (3, body.clone()),
+        ] {
+            write_envelope(d.path(), env_version, &b);
+            assert!(
+                matches!(Manifest::load(d.path()), Err(Error::Corruption(_))),
+                "envelope {env_version}: {b}"
+            );
         }
     }
 }

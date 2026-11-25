@@ -317,7 +317,7 @@ Reader rule, applied when the server opens `data_dir`:
 
 Both checks run in a read-only startup preflight, before recovery changes
 anything on disk. A refused start (`IncompatibleSchema`) leaves every file
-name and byte of the data directory unchanged (the lock file aside), so the
+name and byte of the data directory unchanged (except `LOCK`, which is created if missing), so the
 previous build can still open it.
 
 * **A version-1 data directory with segments cannot be opened by this
@@ -334,7 +334,7 @@ previous build can still open it.
 | WAL segment header | `format_version` (writes 2, reads 1..=2) | Yes (newer/unknown rejected; tested for WAL) |
 | WAL payload | `converter_version` | Yes (older -> `IncompatibleSchema`; newer/unknown -> corruption) |
 | WAL synced watermark (`wal/SYNCED`) | Magic per slot: writes `VRXSYNC2` (with the start of the log), reads `VRXSYNC1` and `VRXSYNC2` | Yes (any damaged slot -> refused; see [Recovery](#recovery-and-troubleshooting)) |
-| Manifest envelope | `format_version` (writes 2, reads 1..=2; format 2 requires `wal_required`) | Yes (newer rejected) |
+| Manifest envelope | `format_version` (writes 2, reads 1..=2; must equal the checksummed body's `format_version`; format 2 requires `wal_required`) | Yes (newer, unsupported or disagreeing rejected) |
 | Table schema (manifest) | `table_schema_version` (absent => 1) | Yes (reader rule above) |
 | Segment entries (manifest) | `schema_version` (absent => 1) | Recorded |
 | Trace filter | Magic `VRXTFLT1` | Yes (mismatch rejected) |
@@ -461,5 +461,5 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
    the WAL and shut it down cleanly (`SIGTERM`; this flushes the WAL), then
    start this build. Or start from an empty data directory. The refused
    start is detected by a read-only preflight and leaves the data directory
-   untouched (every file name and byte, lock file aside), so the old build can
+   untouched (every file name and byte, except `LOCK`, created if missing), so the old build can
    still open it.

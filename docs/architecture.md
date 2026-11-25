@@ -414,7 +414,7 @@ R-01).
 
 The schema and converter checks (the first three steps after the lock) are read-only.
 A refused start (`IncompatibleSchema`) therefore leaves every file name and byte of the
-data directory unchanged (the lock file aside), so the previous build can still open it.
+data directory unchanged (except `LOCK`, which is created if missing), so the previous build can still open it.
 
 ---
 

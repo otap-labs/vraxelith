@@ -52,7 +52,13 @@ is now 2:
   or non-boolean value is a corruption error;
 - **format 1** (written by `ceb07b3` and older builds) is still read, with
   `wal_required = false`, and is adopted on the first open;
-- this build writes only format 2.
+- this build writes only format 2;
+- the envelope's `format_version` lies outside the checksum. It must equal
+  the checksummed body's `format_version` before any legacy default
+  applies, and only formats 1 and 2 are accepted. Otherwise a format 2
+  manifest relabelled as format 1 would drop the flag: found on `d73e118`,
+  where startup recreated the WAL and opened with 0 of 40 acknowledged
+  rows. A format 1 body may not contain `wal_required`.
 
 Meaning: this data directory has a WAL, and `wal/SYNCED` with a written slot
 was durable when the flag was published. Startup must therefore find the

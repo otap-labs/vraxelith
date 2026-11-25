@@ -83,7 +83,7 @@ stateDiagram-v2
   shutdown flushes).
 * The check runs in a read-only startup preflight (`check_wal_replayable`), before
   recovery mutates anything. A refused start therefore leaves every file name and byte
-  of the data directory unchanged (lock file aside), so the previous build can still
+  of the data directory unchanged (except `LOCK`, which is created if missing), so the previous build can still
   open it (RISKS R-03).
 
 ## Synced watermark

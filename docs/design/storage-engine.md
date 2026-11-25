@@ -496,7 +496,8 @@ stateDiagram-v2
 open(data_dir):
   flock(LOCK) or fail                       # one process per directory
   # read-only preflight: nothing on disk changes before these checks pass
-  manifest = load(MANIFEST) (verify CRC32C), if present
+  manifest = load(MANIFEST) (verify CRC32C; envelope format 1 or 2 must equal the
+      checksummed body's format_version), if present
   no MANIFEST: any file under wal/ or segments/, or MANIFEST.tmp
       -> fail: Corruption (existing database; nothing changed)
   check table_schema_version == SCHEMA_VERSION     # no write here
@@ -591,8 +592,12 @@ schema upgrade.
 
 Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks,
 `Corruption` for a missing `MANIFEST` in an existing database, or a WAL `Corruption` from
-`validate`) leaves every file name and byte of the data directory unchanged (the lock file aside,
-which already existed). The previous build can therefore still open it.
+`validate`, or `wal_required` with the WAL gone, or a manifest whose envelope and body
+versions disagree) preserves the database contents: every file name and byte of the
+manifest, segments and WAL is unchanged, no directory is created, and no replacement WAL
+is created. The only possible change is `LOCK`: `acquire_lock` takes the lock before the
+preflight and creates the file if it is missing. The previous build can therefore still
+open it.
 
 Why: previously `Engine::open` called the mutating `Wal::open` (new segment
 `00000000000000000002.wal` in format v2, watermark update) before the converter check.

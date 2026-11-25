@@ -466,7 +466,7 @@ impl Engine {
                 "{} is missing, or its {} file is missing or was never written, but \
                  MANIFEST records that this data directory uses a WAL: acknowledged \
                  records that were not flushed would be lost; refusing to start an empty \
-                 WAL (no file was changed)",
+                 WAL (database files were left unchanged and no WAL was created)",
                 dir.join(WAL_DIR).display(),
                 vraxelith_wal::WATERMARK_FILE
             )));
@@ -1777,8 +1777,8 @@ fn refuse_missing_manifest(dir: &Path) -> Result<()> {
         Some(p) => Err(Error::Corruption(format!(
             "{} is missing but the data directory holds an existing database \
              (found {}); refusing to initialize it as empty, which would delete \
-             its segments. Restore MANIFEST (for example from a backup); no \
-             files were changed",
+             its segments. Restore MANIFEST (for example from a backup); the \
+             database files were left unchanged",
             dir.join(crate::manifest::MANIFEST_FILE).display(),
             p.display()
         ))),

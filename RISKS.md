@@ -188,7 +188,7 @@ Short form. Full description and mitigation for each risk are in
   - only then does recovery mutate anything (`MANIFEST.tmp` removal, orphan
     removal, `Wal::open`, replay, schema upgrade);
   - a refused start leaves the data directory byte-identical (every file
-    name and byte, lock file aside), so the previous build can still open
+    name and byte, except `LOCK`, created if missing), so the previous build can still open
     it.
 - **Tests:** `converter_versions_on_replay` (unit),
   `wal_written_by_an_older_converter_is_refused_not_reinterpreted` (builds
@@ -891,6 +891,22 @@ Short form. Full description and mitigation for each risk are in
   Mutation-checked. Old builds (`ceb07b3`, `aa1cc07`, `4f3fb7b`) refuse
   format 2, also without `wal/`, unchanged and without creating a WAL
   (`docs/compatibility.md`).
+- **Envelope version (fixed, 2026-11-24, on `d73e118`).** The envelope's
+  `format_version` is outside the CRC. Changing only it from 2 to 1 made
+  `load` apply the format 1 default (`wal_required = false`): with `wal/`
+  removed, startup recreated the WAL and opened with 0 of 40 acknowledged
+  rows. `load` now accepts only formats 1 and 2, requires the checksummed
+  body's `format_version` to equal the envelope's before normalizing or
+  applying legacy defaults, and refuses a format 1 body that carries
+  `wal_required`. Test: `crash.rs`
+  `envelope_version_disagreeing_with_the_body_is_refused` (two refused
+  opens, surviving tree unchanged, no WAL created); the `manifest.rs` unit
+  test now refuses a format 2 body under a format 1 envelope (and the
+  reverse). Either check alone refuses the reproduction; disabling the
+  agreement check fails the unit test.
+- **Refusal wording:** a refused start preserves the database contents
+  (manifest, segments, WAL) and creates no replacement WAL; `LOCK` may be
+  created if it was missing (`acquire_lock` runs before the preflight).
 - **Residual:**
   - a `wal/` lost before the first start of a build with this change
     (adoption) cannot be detected;

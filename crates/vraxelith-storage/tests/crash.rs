@@ -1738,3 +1738,61 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+/// The envelope's `format_version` is outside the CRC. A format 2 live
+/// database (acknowledged, unflushed rows) whose envelope alone is changed
+/// from 2 to 1 (body and CRC untouched) must not be read as format 1, which
+/// would drop `wal_required`: with `wal/` removed, two opens refuse, the
+/// surviving tree is unchanged and no WAL is created.
+#[test]
+fn envelope_version_disagreeing_with_the_body_is_refused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let cfg = config(d.path());
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    {
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let r = synth::logs_request(1, 1, 40, BASE, 1_000);
+        rt.block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+            .unwrap();
+        assert_eq!(engine.stats().segments, 0);
+        drop(engine); // acknowledged, not flushed
+    }
+    let p = d.path().join("MANIFEST");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let mut env: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(env["format_version"], 2);
+    let body: serde_json::Value = serde_json::from_str(env["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (body["format_version"].clone(), body["wal_required"].clone()),
+        (2.into(), true.into())
+    );
+    env["format_version"] = 1.into();
+    std::fs::write(&p, serde_json::to_string(&env).unwrap()).unwrap();
+    std::fs::remove_dir_all(d.path().join("wal")).unwrap();
+    let (before, paths) = (tree(d.path()), listing(d.path()));
+    for attempt in 1..=2 {
+        match rt.block_on(Engine::open(cfg.clone())) {
+            Err(Error::Corruption(msg)) => assert!(msg.contains("format"), "{msg}"),
+            Err(e) => panic!("attempt {attempt}: unexpected error {e}"),
+            Ok((engine, info)) => panic!(
+                "attempt {attempt}: opened as format 1 (wal_required published: {}) with {} \
+                 of 40 acknowledged rows; WAL recreated: {}",
+                info.wal_required_published,
+                stream_rows(&engine, &key).len(),
+                d.path().join("wal").exists()
+            ),
+        }
+        assert_eq!(tree(d.path()), before, "attempt {attempt} changed files");
+        assert_eq!(
+            listing(d.path()),
+            paths,
+            "attempt {attempt} changed the tree"
+        );
+        assert!(
+            !d.path().join("wal").exists(),
+            "attempt {attempt} created a WAL"
+        );
+    }
+}
