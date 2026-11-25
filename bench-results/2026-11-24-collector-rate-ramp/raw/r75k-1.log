@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":27.14368438720703}
+fixtures queryable 72 ms after acknowledgement
+load: offered 75000/s acked 74988/s retries 0 not_sent 0 req p99 4.0 ms trace p99 56.4 ms window p99 37.9 ms server CPU 18.6 s/M acked, generator 3.9 s/M; server RSS 142 -> 1121 MB (max 4932); idle end 392 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-24-collector-rate-ramp/raw/r75k-1.json

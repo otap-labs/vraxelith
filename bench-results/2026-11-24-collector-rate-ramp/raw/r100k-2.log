@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":27.15765380859375}
+fixtures queryable 73 ms after acknowledgement
+load: offered 100000/s acked 99996/s retries 0 not_sent 0 req p99 3.9 ms trace p99 61.3 ms window p99 46.6 ms server CPU 16.9 s/M acked, generator 3.6 s/M; server RSS 139 -> 1318 MB (max 6842); idle end 419 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-24-collector-rate-ramp/raw/r100k-2.json

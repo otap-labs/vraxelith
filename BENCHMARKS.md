@@ -575,6 +575,34 @@ Setup:
 - **Export round trip:** about half of it is server ingest; the rest is
   transport and decoding.
 
+### OpenTelemetry Collector to server: rate ramp, OTLP/gRPC (2026-11-24)
+
+Setup:
+- same pinned binaries, Collector configuration, durable settings,
+  workload and guards as the transport comparison;
+- only the offered rate changes;
+- 480 s load plus 120 s drain, fresh data directory per run;
+- pre-registered criteria for whether a rate holds during load:
+  [`bench-results/2026-11-24-collector-rate-ramp/`](bench-results/2026-11-24-collector-rate-ramp/README.md).
+
+**Highest tested rate that held: 75k records/s. 100k failed in both runs.
+Server compaction fell behind first.**
+
+| Rate | Runs: verdict | Live segments, max in last load quarter | Peak memtables (hard limit 1.07 GB) | Rejections / retries | Ack -> queryable p50 / p99 | Peak RSS server / Collector |
+|---|---|---|---|---|---|---|
+| 50k | 1: pass (control) | 42 | 0.44 GB | 0 / 0 | 226 / 321 ms | 3.9 GB / 168 MB |
+| 75k | 2: pass; pass except segment trend 1.78 vs control 1.76 per min | 46-48 | 0.60-0.69 GB | 0 / 0 | 243-247 / 330-436 ms | 4.2-4.9 GB / 201 MB |
+| 100k | 2: fail; fail | 76-97 | 0.91-1.06 GB | 1 / 1 (r100k-1) | 158-225 / 305-313 ms | 6.8-7.9 GB / 221 MB |
+
+- **Delivery:** every run delivered and reconciled every record per signal.
+  Backlog at the end of the load was under 1 s of offered records, and the
+  Collector queue held at most 13 of 1000 batches. At 100k, the shortfall
+  is background maintenance, not delivery.
+- **Bottleneck:** flushes scale with rate (19 / 29 / 38 per minute), but
+  merges stay at 12-17 per minute. Compaction holds the manifest lock for
+  a whole merge, and flushes wait on that lock (17-21 s stalls at 100k).
+- **Correctness:** 0 query mismatches and 0 generator retries in every run.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

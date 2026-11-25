@@ -1,0 +1,15 @@
+2026-11-24T23:30:20-08:00 start r50k-1 rate=50000 arm=grpc load=0.87 3.85 3.31 mem_available_gib=27.1 disk_gib=63 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-24T23:40:28-08:00 collector r50k-1 exit=0 server exit=0
+2026-11-24T23:40:28-08:00 end r50k-1 exit=0 load=1.41 2.29 2.88 mem_available_gib=27.1
+2026-11-24T23:41:32-08:00 start r75k-1 rate=75000 arm=grpc load=0.74 1.94 2.72 mem_available_gib=27.2 disk_gib=63 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-24T23:51:36-08:00 collector r75k-1 exit=0 server exit=0
+2026-11-24T23:51:36-08:00 end r75k-1 exit=0 load=0.79 2.18 2.66 mem_available_gib=27.1
+2026-11-24T23:51:57-08:00 start r100k-1 rate=100000 arm=grpc load=0.74 2.05 2.61 mem_available_gib=27.1 disk_gib=63 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-25T00:02:06-08:00 collector r100k-1 exit=0 server exit=0
+2026-11-25T00:02:06-08:00 end r100k-1 exit=0 load=0.50 2.36 2.79 mem_available_gib=27.1
+2026-11-25T00:03:30-08:00 start r100k-2 rate=100000 arm=grpc load=1.07 2.00 2.62 mem_available_gib=27.2 disk_gib=63 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-25T00:13:39-08:00 collector r100k-2 exit=0 server exit=0
+2026-11-25T00:13:39-08:00 end r100k-2 exit=0 load=1.04 2.23 2.57 mem_available_gib=27.2
+2026-11-25T00:13:39-08:00 start r75k-2 rate=75000 arm=grpc load=1.04 2.23 2.57 mem_available_gib=27.2 disk_gib=63 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-25T00:23:43-08:00 collector r75k-2 exit=0 server exit=0
+2026-11-25T00:23:43-08:00 end r75k-2 exit=0 load=0.70 2.02 2.49 mem_available_gib=27.2
