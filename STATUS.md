@@ -167,9 +167,9 @@ In `PLAN.md` order:
    (`bench-results/2026-11-24-flush-priority-50k/`).
    Step 13 started: the memtable hard limit is now enforced under
    concurrent ingestion (final check under the ingest-order lock, before
-   WAL submission); memtable bytes only (R-28). Its 50k cost check is
-   partial, 1 of 6 runs, no comparison yet
-   (`bench-results/2026-11-24-admission-50k/`). Recovery fixes (R-37): a
+   WAL submission); memtable bytes only (R-28). At 50k it has no
+   measurable cost: ingest-order hold time 40.90 vs 40.69 us mean, within
+   run-to-run spread (`bench-results/2026-11-24-admission-50k/`). Recovery fixes (R-37): a
    missing `MANIFEST` in an existing database, and a lost WAL segment at or
    after the start of the log (now recorded in `wal/SYNCED`, version 2
    slots), are refused with every file kept instead of silently losing

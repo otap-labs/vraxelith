@@ -86,6 +86,7 @@ def run_stats(name):
     lo, hi = lp["start_s"], lp["end_s"]
     hists = {t: {} for t in TIMERS}
     counts = {t: 0 for t in TIMERS}
+    sums = {t: 0 for t in TIMERS}
     maxes = {t: 0 for t in TIMERS}
     windows = []
     for e in ev:
@@ -98,6 +99,7 @@ def run_stats(name):
         for t in TIMERS:
             w = e["timers"][t]
             counts[t] += w["count"]
+            sums[t] += w["sum_ns"]
             maxes[t] = max(maxes[t], w["max_ns"])
             for i, n in w["buckets"].items():
                 hists[t][int(i)] = hists[t].get(int(i), 0) + n
@@ -129,7 +131,8 @@ def run_stats(name):
     return dict(
         d=d, lp=lp,
         q={t: {"p50": quantile(hists[t], 0.50) / 1e6, "p99": quantile(hists[t], 0.99) / 1e6,
-               "p999": quantile(hists[t], 0.999) / 1e6, "max": maxes[t] / 1e6, "n": counts[t]}
+               "p999": quantile(hists[t], 0.999) / 1e6, "max": maxes[t] / 1e6, "n": counts[t],
+               "mean_us": sums[t] / counts[t] / 1e3 if counts[t] else 0.0}
            for t in TIMERS},
         slow_n={t: sum(1 for s in slow if s[2] == t and lo <= s[1] <= hi) for t in TIMERS},
         gap_max=max((g[2] for g in gaps), default=0),
@@ -185,6 +188,26 @@ def main():
             f"{r(lambda s: s['lp']['retries'], '{:,.0f}')} | {r(lambda s: s['mem'], '{:,.0f}')} | "
             f"{r(lambda s: s['lp']['server_cpu_seconds_per_million_acked'])} |"
         )
+    L += ["", "## Exact means (sum / count of every timed request, load phase)", "",
+          "Means are exact (not bucketed). Quantiles above are bucket upper bounds; adjacent buckets "
+          "differ by about 12-25% (4 per power of two).", "",
+          "| Run | Order wait mean us | Order hold mean us | Order hold p50 us | Commit wait mean ms |",
+          "|---|---|---|---|---|"]
+    for n in names:
+        q = S[n]["q"]
+        L.append(f"| {n} | {q['order_wait']['mean_us']:.2f} | {q['order_hold']['mean_us']:.2f} | "
+                 f"{q['order_hold']['p50'] * 1e3:.1f} | {q['commit_wait']['mean_us'] / 1e3:.2f} |")
+    L += ["", "| Arm | Runs | Order wait mean us | Order hold mean us | Commit wait mean ms |", "|---|---|---|---|---|"]
+    for arm in ("base", "new"):
+        rs = [S[n] for n in names if n.startswith(arm + "-")]
+        if not rs:
+            continue
+        def rng(f, fm):
+            v = [f(s) for s in rs]
+            return fm.format(min(v)) + "-" + fm.format(max(v)) + " (mean " + fm.format(sum(v) / len(v)) + ")"
+        L.append(f"| {arm} | {len(rs)} | {rng(lambda s: s['q']['order_wait']['mean_us'], '{:.2f}')} | "
+                 f"{rng(lambda s: s['q']['order_hold']['mean_us'], '{:.2f}')} | "
+                 f"{rng(lambda s: s['q']['commit_wait']['mean_us'] / 1e3, '{:.2f}')} |")
     L += ["", "## Slow timer samples (>= 50 ms) in the load phase", "",
           "| Run | " + " | ".join(TIMERS) + " |", "|---|---|---|---|"]
     for n in names:

@@ -530,6 +530,28 @@ compaction and trim. Three alternating pairs, no guard stops:
 Neither arm had retries or query mismatches, and compaction finished by
 489 s in both.
 
+### Final memtable admission check, 50k (2026-11-24)
+
+`b04c0e1` moves the final memtable capacity check into the ingest-order
+critical section (correctness: `tests/admission.rs`). Compared with
+`aa02cc9`, same production configuration, three alternating pairs in one
+session, no guard stops:
+[`bench-results/2026-11-24-admission-50k/`](bench-results/2026-11-24-admission-50k/README.md).
+**No measurable cost.**
+
+| Build | Order hold mean (exact) | Order hold p50 / p99 | Order wait mean | Commit wait mean | Ingest p99 | Longest ack gap | Accepted |
+|---|---|---|---|---|---|---|---|
+| `aa02cc9` | 40.56-41.56 us | 49.2 us / 0.115 ms | 1.39-1.53 us | 4.27-4.97 ms | 25.6-27.5 ms | below 100-813 ms | 49,992-49,997 rec/s |
+| `b04c0e1` | 39.61-41.63 us | 49.2 us / 0.115-0.131 ms | 1.37-1.41 us | 4.16-5.20 ms | 27.1-30.5 ms | 101-824 ms | 49,991-49,997 rec/s |
+
+- **Lock section:** the hold-time means differ by -0.2 us, within the
+  run-to-run spread. The p99 moves by at most one histogram bucket.
+- **Ingest p99:** the overlapping difference comes with an unchanged lock
+  section. It follows WAL commit-wait variation.
+- **Acknowledgement gaps:** the two 0.8 s gaps (one per arm) are
+  `fdatasync` stalls.
+- **Correctness:** 0 retries and 0 query mismatches in every run.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

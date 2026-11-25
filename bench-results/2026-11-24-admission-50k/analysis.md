@@ -7,19 +7,51 @@ Timer quantiles are histogram bucket upper bounds (about 19% resolution).
 
 | Run | Accepted / offered rec/s | Retries | Ingest p99 ms | Longest ack gap ms | Ack gaps >= 250 ms | Order wait p99 / max ms | Order hold p99 / max ms | Commit wait p99 / max ms | Requests timed | Server CPU s per M acked | Peak memtable MB | Peak RSS MB | Min disk free GiB | Query mismatches | Safety stop |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| base-1 | 50,000 / 50,000 | 0 | 41.0 | 155 | 0 | 0.025 / 1.2 | 0.131 / 11.7 | 29.4 / 148.4 | 48,028 | 25.0 | 457 | 4,382 | 12 | [] | none |
+| base-1 | 49,992 / 50,000 | 0 | 26.6 | 108 | 0 | 0.029 / 0.478 | 0.115 / 3.4 | 14.7 / 129.9 | 48,024 | 23.6 | 435 | 4,098 | 65 | [] | none |
+| base-2 | 49,997 / 50,000 | 0 | 27.5 | 813 | 1 | 0.033 / 1.6 | 0.115 / 2.2 | 14.7 / 827.3 | 48,024 | 22.7 | 434 | 4,097 | 65 | [] | none |
+| base-3 | 49,996 / 50,000 | 0 | 25.6 | 0 | 0 | 0.029 / 1.3 | 0.115 / 3.3 | 14.7 / 96.3 | 48,024 | 23.0 | 412 | 4,775 | 65 | [] | none |
+| hist-base-1 | 50,000 / 50,000 | 0 | 41.0 | 155 | 0 | 0.025 / 1.2 | 0.131 / 11.7 | 29.4 / 148.4 | 48,028 | 25.0 | 457 | 4,382 | 12 | [] | none |
+| new-1 | 49,995 / 50,000 | 0 | 30.5 | 101 | 0 | 0.033 / 1.0 | 0.115 / 4.7 | 16.8 / 99.4 | 48,024 | 22.6 | 412 | 4,483 | 66 | [] | none |
+| new-2 | 49,991 / 50,000 | 0 | 27.1 | 105 | 0 | 0.025 / 1.2 | 0.131 / 1.7 | 14.7 / 98.3 | 48,024 | 24.1 | 503 | 4,822 | 65 | [] | none |
+| new-3 | 49,997 / 50,000 | 0 | 29.6 | 824 | 1 | 0.025 / 1.2 | 0.131 / 1.4 | 16.8 / 840.5 | 48,024 | 22.9 | 390 | 4,250 | 65 | [] | none |
 
 ## Per arm (min-max over runs)
 
 | Arm | Runs | Order wait p99 ms | Order hold p99 ms | Order hold p50 ms | Commit wait p99 ms | Ingest p99 ms | Longest ack gap ms | Accepted rec/s | Retries | Peak memtable MB | Server CPU s per M acked |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| base | 1 | 0.025-0.025 | 0.131-0.131 | 0.0492-0.0492 | 29.4-29.4 | 41.0-41.0 | 155-155 | 50,000-50,000 | 0-0 | 457-457 | 25.0-25.0 |
+| base | 3 | 0.029-0.033 | 0.115-0.115 | 0.0492-0.0492 | 14.7-14.7 | 25.6-27.5 | 0-813 | 49,992-49,997 | 0-0 | 412-435 | 22.7-23.6 |
+| new | 3 | 0.025-0.033 | 0.115-0.131 | 0.0492-0.0492 | 14.7-16.8 | 27.1-30.5 | 101-824 | 49,991-49,997 | 0-0 | 390-503 | 22.6-24.1 |
+
+## Exact means (sum / count of every timed request, load phase)
+
+Means are exact (not bucketed). Quantiles above are bucket upper bounds; adjacent buckets differ by about 12-25% (4 per power of two).
+
+| Run | Order wait mean us | Order hold mean us | Order hold p50 us | Commit wait mean ms |
+|---|---|---|---|---|
+| base-1 | 1.53 | 41.56 | 49.2 | 4.33 |
+| base-2 | 1.39 | 40.59 | 49.2 | 4.97 |
+| base-3 | 1.47 | 40.56 | 49.2 | 4.27 |
+| hist-base-1 | 1.75 | 43.27 | 49.2 | 4.51 |
+| new-1 | 1.37 | 39.61 | 49.2 | 4.16 |
+| new-2 | 1.41 | 41.63 | 49.2 | 4.24 |
+| new-3 | 1.41 | 40.83 | 49.2 | 5.20 |
+
+| Arm | Runs | Order wait mean us | Order hold mean us | Commit wait mean ms |
+|---|---|---|---|---|
+| base | 3 | 1.39-1.53 (mean 1.47) | 40.56-41.56 (mean 40.90) | 4.27-4.97 (mean 4.52) |
+| new | 3 | 1.37-1.41 (mean 1.40) | 39.61-41.63 (mean 40.69) | 4.16-5.20 (mean 4.53) |
 
 ## Slow timer samples (>= 50 ms) in the load phase
 
 | Run | order_wait | order_hold | commit_wait |
 |---|---|---|---|
-| base-1 | 0 | 0 | 37 |
+| base-1 | 0 | 0 | 75 |
+| base-2 | 0 | 0 | 175 |
+| base-3 | 0 | 0 | 31 |
+| hist-base-1 | 0 | 0 | 37 |
+| new-1 | 0 | 0 | 101 |
+| new-2 | 0 | 0 | 72 |
+| new-3 | 0 | 0 | 217 |
 
 ## Ack gaps >= 250 ms
 
@@ -27,3 +59,5 @@ Window max: largest sample of each timer in the per-second windows the gap overl
 
 | Run | Gap start-end s | Gap ms | Window max wait / hold / commit ms | Slow samples overlapping | Busy |
 |---|---|---|---|---|---|
+| base-2 | 341.00-341.82 | 813 | 0.043 / 0.367 / 827.3 | commit_wait 810.9 @341.0; commit_wait 827.3 @341.01; commit_wait 797.6 @341.04; commit_wait 787.6 @341.05; commit_wait 767.7 @341.07; commit_wait 764.0 @341.07; commit_wait 796.5 @341.04; commit_wait 731.6 @341.1; commit_wait 747.6 @341.09; commit_wait 747.3 @341.09; commit_wait 707.9 @341.13; commit_wait 665.4 @341.17; commit_wait 728.2 @341.11; commit_wait 568.1 @341.27; commit_wait 607.7 @341.23; commit_wait 546.4 @341.29; commit_wait 468.6 @341.37; commit_wait 565.2 @341.27; commit_wait 508.0 @341.33; commit_wait 448.1 @341.39; commit_wait 408.9 @341.43; commit_wait 399.9 @341.44; commit_wait 468.3 @341.37; commit_wait 401.6 @341.43; commit_wait 389.8 @341.45; commit_wait 349.6 @341.49; commit_wait 349.4 @341.49; commit_wait 435.6 @341.4; commit_wait 303.9 @341.53; commit_wait 450.3 @341.39; commit_wait 548.0 @341.29; commit_wait 336.7 @341.5; commit_wait 301.5 @341.54; commit_wait 602.4 @341.24; commit_wait 290.3 @341.55; commit_wait 503.4 @341.33; commit_wait 271.9 @341.57; commit_wait 270.7 @341.57; commit_wait 251.6 @341.59; commit_wait 502.9 @341.34; commit_wait 602.4 @341.24; commit_wait 372.9 @341.47; commit_wait 251.7 @341.59; commit_wait 232.9 @341.61; commit_wait 212.6 @341.63; commit_wait 240.1 @341.6; commit_wait 432.9 @341.41; commit_wait 206.9 @341.63; commit_wait 333.6 @341.51; commit_wait 194.0 @341.65; commit_wait 175.1 @341.67; commit_wait 142.4 @341.7; commit_wait 114.2 @341.73; commit_wait 105.0 @341.74; commit_wait 154.1 @341.69; commit_wait 134.4 @341.71; commit_wait 74.7 @341.77; commit_wait 109.7 @341.73; commit_wait 814.5 @341.03; commit_wait 94.6 @341.75; commit_wait 594.4 @341.25; commit_wait 76.4 @341.76; commit_wait 494.9 @341.35; commit_wait 55.2 @341.79; commit_wait 374.4 @341.47; commit_wait 55.0 @341.79; commit_wait 176.2 @341.67; commit_wait 656.4 @341.19; commit_wait 705.9 @341.14; commit_wait 207.0 @341.64; commit_wait 656.4 @341.19; commit_wait 707.3 @341.14; commit_wait 697.0 @341.15; commit_wait 677.5 @341.17; commit_wait 537.0 @341.31; commit_wait 538.9 @341.31; commit_wait 157.5 @341.69; commit_wait 317.7 @341.53; commit_wait 641.6 @341.2; commit_wait 638.3 @341.21 | none |
+| new-3 | 322.84-323.66 | 824 | 0.088 / 0.152 / 840.5 | commit_wait 828.0 @322.83; commit_wait 840.5 @322.85; commit_wait 837.5 @322.85; commit_wait 780.0 @322.91; commit_wait 738.0 @322.95; commit_wait 720.9 @322.97; commit_wait 671.9 @323.01; commit_wait 621.5 @323.06; commit_wait 540.3 @323.15; commit_wait 581.2 @323.11; commit_wait 505.2 @323.18; commit_wait 501.8 @323.18; commit_wait 521.1 @323.17; commit_wait 440.2 @323.25; commit_wait 421.9 @323.27; commit_wait 541.5 @323.14; commit_wait 402.0 @323.28; commit_wait 375.6 @323.31; commit_wait 461.7 @323.23; commit_wait 382.4 @323.3; commit_wait 341.9 @323.35; commit_wait 302.6 @323.39; commit_wait 302.6 @323.39; commit_wait 342.8 @323.34; commit_wait 277.1 @323.41; commit_wait 263.2 @323.42; commit_wait 253.6 @323.43; commit_wait 244.4 @323.44; commit_wait 223.5 @323.47; commit_wait 204.0 @323.48; commit_wait 773.9 @322.92; commit_wait 204.2 @323.48; commit_wait 576.9 @323.11; commit_wait 186.2 @323.5; commit_wait 180.8 @323.51; commit_wait 167.5 @323.52; commit_wait 291.2 @323.41; commit_wait 512.1 @323.18; commit_wait 162.9 @323.53; commit_wait 773.9 @322.92; commit_wait 834.5 @322.86; commit_wait 156.2 @323.54; commit_wait 134.4 @323.57; commit_wait 154.5 @323.54; commit_wait 124.8 @323.58; commit_wait 621.4 @323.08; commit_wait 116.3 @323.59; commit_wait 116.8 @323.59; commit_wait 337.0 @323.36; commit_wait 97.2 @323.6; commit_wait 468.0 @323.23; commit_wait 93.5 @323.61; commit_wait 78.7 @323.63; commit_wait 722.9 @322.98; commit_wait 679.4 @323.03; commit_wait 227.1 @323.48; commit_wait 69.5 @323.64; commit_wait 62.5 @323.64; commit_wait 720.4 @322.98; commit_wait 500.2 @323.21; commit_wait 671.0 @323.03; commit_wait 60.7 @323.64; commit_wait 720.9 @322.99; commit_wait 581.7 @323.12; commit_wait 572.3 @323.13; commit_wait 261.7 @323.45; commit_wait 822.4 @322.88; commit_wait 494.6 @323.21; commit_wait 701.8 @323.01; commit_wait 462.1 @323.25; commit_wait 826.1 @322.88; commit_wait 663.0 @323.04; commit_wait 661.3 @323.05; commit_wait 823.2 @322.89; commit_wait 429.7 @323.28; commit_wait 424.0 @323.28; commit_wait 763.5 @322.95; commit_wait 384.2 @323.32; commit_wait 774.5 @322.93; commit_wait 332.4 @323.38; commit_wait 625.5 @323.08; commit_wait 376.3 @323.33; commit_wait 625.7 @323.09 | merge bench/logs |
