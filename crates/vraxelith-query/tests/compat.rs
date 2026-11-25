@@ -8,6 +8,9 @@
 //!   on that directory.
 //! * `v1-4f3fb7b`: table schema version 1, before milestone 3B. The current
 //!   build must refuse it and leave it byte-identical.
+//! * `v2-ceb07b3`: the last manifest format 1 (no `wal_required`; RISKS
+//!   R-37). The current build adopts it (format 2, `wal_required = true`)
+//!   and reads the same rows; once upgraded, a lost `wal/` is refused.
 
 use std::path::{Path, PathBuf};
 
@@ -167,4 +170,43 @@ fn current_build_refuses_a_schema_v1_database_written_by_4f3fb7b() {
         Ok(_) => panic!("a schema version 1 database must be refused"),
     }
     assert!(tree(&dir) == before, "refused open changed the directory");
+}
+
+#[test]
+fn current_build_adopts_a_manifest_format_1_database_written_by_ceb07b3() {
+    let expected = std::fs::read_to_string(fixtures().join("v2-ceb07b3.rows.txt")).unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("db");
+    copy_dir(&fixtures().join("v2-ceb07b3"), &dir);
+    let envelope = |dir: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("MANIFEST")).unwrap()).unwrap()
+    };
+    assert_eq!(envelope(&dir)["format_version"], 1);
+    let rt = rt();
+    rt.block_on(async {
+        let (engine, info) = Engine::open(EngineConfig::new(&dir)).await.unwrap();
+        assert!(info.wal_required_published);
+        assert!(
+            info.wal_records_replayed > 0,
+            "fixture has WAL-only records"
+        );
+        assert_eq!(dump(&engine).await, expected);
+    });
+    let env = envelope(&dir);
+    assert_eq!(env["format_version"], 2);
+    let body: serde_json::Value = serde_json::from_str(env["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["wal_required"], true);
+    // Upgraded with rows only in the WAL: losing wal/ is refused, nothing
+    // changes, and no replacement WAL is created.
+    std::fs::remove_dir_all(dir.join("wal")).unwrap();
+    let before = tree(&dir);
+    for _ in 0..2 {
+        match rt.block_on(Engine::open(EngineConfig::new(&dir))) {
+            Err(Error::Corruption(msg)) => assert!(msg.contains("uses a WAL"), "{msg}"),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("opened an upgraded database without its WAL"),
+        }
+        assert_eq!(tree(&dir), before);
+        assert!(!dir.join("wal").exists());
+    }
 }

@@ -173,8 +173,10 @@ In `PLAN.md` order:
    missing `MANIFEST` in an existing database, and a lost WAL segment at or
    after the start of the log (now recorded in `wal/SYNCED`, version 2
    slots), are refused with every file kept instead of silently losing
-   acknowledged rows. Still open: loss of the whole `wal/` directory; a WAL
-   prefix lost before the first start after upgrading is not detected.
+   acknowledged rows. A lost `wal/` directory is now refused too (manifest
+   format 2 records `wal_required`; backups restore without a WAL). Not
+   detected: losses before the first start after upgrading, a foreign
+   `wal/` (R-37 mitigated).
    Performance work is paused.
    Remaining step 12
    methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),

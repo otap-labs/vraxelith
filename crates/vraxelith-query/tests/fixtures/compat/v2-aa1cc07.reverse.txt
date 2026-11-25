@@ -1,1 +1,1 @@
-Error: WAL corruption in <copy>/wal/SYNCED at offset 0: a written slot of the synced watermark is damaged; recovery cannot prove which acknowledged WAL records exist
+Error: data corruption: manifest format 2 is newer than supported 1

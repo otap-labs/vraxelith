@@ -1398,10 +1398,10 @@ fn flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors() {
 /// RISKS R-37, remaining case: the whole `wal/` directory is lost. A write is
 /// acknowledged under `sync = always` and not flushed (no segment holds it),
 /// the engine is closed without flushing, and `wal/` is removed. Startup
-/// must refuse with a corruption error and change nothing. Today it opens
-/// an empty WAL and the acknowledged rows are silently gone.
+/// must refuse with a corruption error and change nothing. Before the
+/// manifest recorded `wal_required`, it opened an empty WAL and the
+/// acknowledged rows were silently gone.
 #[test]
-#[ignore = "R-37: fails until the manifest records that a WAL is required (design review)"]
 fn lost_wal_directory_with_acknowledged_unflushed_rows_is_refused() {
     let _scenario = fail::FailScenario::setup();
     let d = tempfile::tempdir().unwrap();
@@ -1427,61 +1427,303 @@ fn lost_wal_directory_with_acknowledged_unflushed_rows_is_refused() {
     assert!(!tree(d.path()).keys().any(|k| k.starts_with("segments/")));
     assert!(wal_seqs(d.path()).contains(&1));
     std::fs::remove_dir_all(d.path().join("wal")).unwrap();
-    let before = tree(d.path());
+    // No segment exists: remove the empty segments/ as well, so the refused
+    // opens must not create directories either.
+    std::fs::remove_dir(d.path().join("segments")).unwrap();
+    assert_lost_wal_refused_twice(&rt, d.path(), &cfg, |engine| {
+        stream_rows(engine, &key).len()
+    });
+}
+
+/// Two opens of a directory whose manifest requires a WAL that is gone:
+/// both refuse with a corruption error, and no file or directory changes
+/// (no replacement `wal/`). `rows` reports what an unexpected open found.
+fn assert_lost_wal_refused_twice(
+    rt: &tokio::runtime::Runtime,
+    dir: &std::path::Path,
+    cfg: &vraxelith_storage::EngineConfig,
+    rows: impl Fn(&Engine) -> usize,
+) {
+    assert!(Manifest::load(dir).unwrap().unwrap().wal_required);
+    let (before, paths) = (tree(dir), listing(dir));
     for attempt in 1..=2 {
         match rt.block_on(Engine::open(cfg.clone())) {
-            Err(Error::Corruption(_))
-            | Err(Error::Wal(vraxelith_wal::WalError::Corruption { .. })) => {}
+            Err(Error::Corruption(msg)) => assert!(msg.contains("uses a WAL"), "{msg}"),
             Err(e) => panic!("attempt {attempt}: unexpected error {e}"),
-            Ok((engine, info)) => {
-                let got = stream_rows(&engine, &key).len();
-                panic!(
-                    "attempt {attempt}: opened ({} WAL records replayed) with {got} of 50 \
-                     acknowledged rows",
-                    info.wal_records_replayed
-                )
-            }
+            Ok((engine, info)) => panic!(
+                "attempt {attempt}: opened ({} WAL records replayed) with {} rows",
+                info.wal_records_replayed,
+                rows(&engine)
+            ),
         }
-        assert_eq!(tree(d.path()), before, "attempt {attempt} changed files");
-        assert!(!d.path().join("wal").exists());
+        assert_eq!(tree(dir), before, "attempt {attempt} changed files");
+        assert_eq!(listing(dir), paths, "attempt {attempt} changed the tree");
+        assert!(!dir.join("wal").exists());
     }
 }
 
+/// Every path under `dir`, directories included.
+fn listing(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            out.insert(p.strip_prefix(dir).unwrap().to_string_lossy().to_string());
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// Control: a backup made by `Engine::backup` legitimately has no `wal/`
-/// (everything acknowledged was flushed into it). Restoring it (opening a
-/// copy as a data directory) must succeed with every acknowledged row, and
-/// a restored database then accepts new writes that survive a restart.
+/// (everything acknowledged was flushed into it). Its manifest copy says
+/// `wal_required = false`, the source keeps `true`, and `backup()` returns
+/// exactly what it wrote. Restoring it (opening a copy as a data directory)
+/// succeeds with every row and sets the flag before serving. After one new
+/// acknowledged, unflushed write, losing the restored WAL is refused.
 #[test]
 fn restored_backup_without_wal_opens_with_every_row() {
     let _scenario = fail::FailScenario::setup();
     let d = tempfile::tempdir().unwrap();
+    let (src, backup, restored) = (
+        d.path().join("src"),
+        d.path().join("backup"),
+        d.path().join("restored"),
+    );
     let rt = rt();
     let mut model = Model::default();
-    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    let (engine, _) = rt.block_on(Engine::open(config(&src))).unwrap();
     rt.block_on(async {
         ingest_some(&engine, &mut model, 1, 4).await;
         engine.flush(true).await.unwrap();
         // More rows only in the WAL and memtables when the backup starts.
         ingest_some(&engine, &mut model, 2, 3).await;
     });
-    let backup = d.path().join("backup");
-    rt.block_on(engine.backup(&backup)).unwrap();
-    assert!(backup.join("MANIFEST").exists());
+    let returned = rt.block_on(engine.backup(&backup)).unwrap();
     assert!(!backup.join("wal").exists(), "a backup has no WAL");
+    let written = Manifest::load(&backup).unwrap().unwrap();
+    assert_eq!(
+        returned, written,
+        "backup() must return the manifest it wrote"
+    );
+    assert!(!written.wal_required);
+    assert!(
+        Manifest::load(&src).unwrap().unwrap().wal_required,
+        "source unchanged"
+    );
     drop(engine);
+    assert!(Manifest::load(&src).unwrap().unwrap().wal_required);
 
-    let restored = d.path().join("restored");
     copy_tree(&backup, &restored);
     let (engine, info) = rt.block_on(Engine::open(config(&restored))).unwrap();
     assert_eq!(info.wal_records_replayed, 0);
+    assert!(info.wal_required_published);
+    assert!(Manifest::load(&restored).unwrap().unwrap().wal_required);
     model.check(&engine);
     assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
-    // The restored database accepts a new write, and it survives a restart.
-    rt.block_on(ingest_some(&engine, &mut model, 3, 1));
+    // A new acknowledged write, not flushed; it survives a restart.
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let r = synth::logs_request(77, 1, 10, BASE, 1_000);
+    model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+    rt.block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+        .unwrap();
     drop(engine);
     let (engine, info) = rt.block_on(Engine::open(config(&restored))).unwrap();
     assert_eq!(info.wal_records_replayed, 1);
+    assert!(!info.wal_required_published);
     model.check(&engine);
+    drop(engine); // still unflushed
+    std::fs::remove_dir_all(restored.join("wal")).unwrap();
+    assert_lost_wal_refused_twice(&rt, &restored, &config(&restored), |e| {
+        stream_rows(e, &key).len()
+    });
+}
+
+/// After a clean shutdown every row is in segments, but the manifest cannot
+/// know the WAL held nothing: removing `wal/` is refused too (documented
+/// conservative case).
+#[test]
+fn lost_wal_directory_after_clean_shutdown_is_refused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(ingest_some(&engine, &mut model, 1, 3));
+    rt.block_on(engine.shutdown()).unwrap();
+    drop(engine);
+    std::fs::remove_dir_all(d.path().join("wal")).unwrap();
+    assert_lost_wal_refused_twice(&rt, d.path(), &config(d.path()), |_| 0);
+}
+
+/// `SYNCED` missing, or all zero, with the rest of `wal/` intact: refused
+/// as well when the manifest requires a WAL.
+#[test]
+fn missing_or_zeroed_synced_with_a_required_wal_is_refused() {
+    let _scenario = fail::FailScenario::setup();
+    for zero in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut model = Model::default();
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        rt.block_on(ingest_some(&engine, &mut model, 1, 3));
+        rt.block_on(engine.shutdown()).unwrap();
+        drop(engine);
+        // A second clean cycle reclaims the segment holding the records, so
+        // the WAL is one empty segment: without the flag, a missing SYNCED
+        // would then read as a fresh WAL (the existing rule refuses only
+        // when a segment holds data).
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        rt.block_on(engine.shutdown()).unwrap();
+        drop(engine);
+        let wal_dir = d.path().join("wal");
+        let segs = vraxelith_wal::segment_bases(&wal_dir).unwrap();
+        assert_eq!(segs.len(), 1);
+        let seg = wal_dir.join(vraxelith_wal::segment_file_name(segs[0]));
+        assert_eq!(std::fs::metadata(&seg).unwrap().len(), 32, "empty segment");
+        let synced = d.path().join("wal").join(vraxelith_wal::WATERMARK_FILE);
+        if zero {
+            let len = std::fs::metadata(&synced).unwrap().len() as usize;
+            std::fs::write(&synced, vec![0u8; len]).unwrap();
+        } else {
+            std::fs::remove_file(&synced).unwrap();
+        }
+        let before = tree(d.path());
+        for attempt in 1..=2 {
+            match rt.block_on(Engine::open(config(d.path()))) {
+                Err(Error::Corruption(msg)) => assert!(msg.contains("uses a WAL"), "{msg}"),
+                Err(e) => panic!("zero={zero} attempt {attempt}: unexpected error {e}"),
+                Ok(_) => panic!("zero={zero} attempt {attempt}: opened without SYNCED"),
+            }
+            assert_eq!(tree(d.path()), before, "zero={zero} attempt {attempt}");
+        }
+    }
+}
+
+/// Publishing `wal_required = true` on the first open of a directory without
+/// it (here a restored backup) fails before or after the manifest rename:
+/// the open fails. The next open succeeds, with the WAL created by the
+/// failed open, every row, and the flag set.
+#[test]
+fn interrupted_wal_required_publication_fails_the_open_and_recovers() {
+    let _scenario = fail::FailScenario::setup();
+    for fp in ["manifest-before-rename", "manifest-after-rename"] {
+        let d = tempfile::tempdir().unwrap();
+        let (src, restored) = (d.path().join("src"), d.path().join("restored"));
+        let rt = rt();
+        let mut model = Model::default();
+        let (engine, _) = rt.block_on(Engine::open(config(&src))).unwrap();
+        rt.block_on(ingest_some(&engine, &mut model, 1, 3));
+        rt.block_on(engine.backup(&restored)).unwrap();
+        drop(engine);
+        assert!(!Manifest::load(&restored).unwrap().unwrap().wal_required);
+
+        fail::cfg(fp, "return").unwrap();
+        let r = rt.block_on(Engine::open(config(&restored)));
+        fail::remove(fp);
+        assert!(r.is_err(), "{fp}: the open must fail");
+        drop(r);
+        // The WAL was made durable before the publication was attempted.
+        assert!(
+            restored
+                .join("wal")
+                .join(vraxelith_wal::WATERMARK_FILE)
+                .exists()
+        );
+        let published = Manifest::load(&restored).unwrap().unwrap().wal_required;
+        assert_eq!(published, fp == "manifest-after-rename", "{fp}");
+
+        let (engine, info) = rt.block_on(Engine::open(config(&restored))).unwrap();
+        assert_eq!(info.wal_required_published, !published, "{fp}");
+        assert!(Manifest::load(&restored).unwrap().unwrap().wal_required);
+        model.check(&engine);
+    }
+}
+
+/// Normal reopens and ingests publish nothing for the flag: the manifest
+/// version stays the same until a flush.
+#[test]
+fn wal_required_is_published_once() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert!(info.wal_required_published);
+    let v = Manifest::load(d.path()).unwrap().unwrap().version;
+    rt.block_on(ingest_some(&engine, &mut model, 1, 3));
+    assert_eq!(Manifest::load(d.path()).unwrap().unwrap().version, v);
+    drop(engine);
+    for _ in 0..2 {
+        let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        assert!(!info.wal_required_published);
+        assert_eq!(info.manifest_version, v);
+        assert_eq!(Manifest::load(d.path()).unwrap().unwrap().version, v);
+        model.check(&engine);
+    }
+}
+
+/// Rewrite `MANIFEST` as a format 1 envelope (as builds before the flag
+/// wrote it): body without `wal_required`.
+fn make_manifest_v1(dir: &std::path::Path) {
+    let p = dir.join("MANIFEST");
+    let mut env: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(env["body"].as_str().unwrap()).unwrap();
+    body.as_object_mut().unwrap().remove("wal_required");
+    body["format_version"] = 1.into();
+    let body = serde_json::to_string(&body).unwrap();
+    env["format_version"] = 1.into();
+    env["crc32c"] = crc32c::crc32c(body.as_bytes()).into();
+    env["body"] = body.into();
+    std::fs::write(&p, serde_json::to_string(&env).unwrap()).unwrap();
+}
+
+/// A format 1 manifest (no flag) is adopted: the first open publishes
+/// format 2 with `wal_required = true`, and from then on a lost `wal/` is
+/// refused. A `wal/` lost *before* that first open cannot be detected (the
+/// documented adoption limit): it opens without the unflushed rows.
+#[test]
+fn version_1_manifest_is_adopted_on_first_open() {
+    let _scenario = fail::FailScenario::setup();
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let setup = |dir: &std::path::Path, rt: &tokio::runtime::Runtime, model: &mut Model| {
+        let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+        let r = synth::logs_request(1, 1, 30, BASE, 1_000);
+        model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+        rt.block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+            .unwrap();
+        drop(engine); // unflushed
+        make_manifest_v1(dir);
+    };
+    let rt = rt();
+    // Adopted, then protected.
+    let d = tempfile::tempdir().unwrap();
+    let mut model = Model::default();
+    setup(d.path(), &rt, &mut model);
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert!(info.wal_required_published);
+    model.check(&engine);
+    drop(engine);
+    let env: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.path().join("MANIFEST")).unwrap()).unwrap();
+    assert_eq!(env["format_version"], 2);
+    assert!(Manifest::load(d.path()).unwrap().unwrap().wal_required);
+    std::fs::remove_dir_all(d.path().join("wal")).unwrap();
+    assert_lost_wal_refused_twice(&rt, d.path(), &config(d.path()), |e| {
+        stream_rows(e, &key).len()
+    });
+    // Lost before adoption: undetectable.
+    let d = tempfile::tempdir().unwrap();
+    let mut model = Model::default();
+    setup(d.path(), &rt, &mut model);
+    std::fs::remove_dir_all(d.path().join("wal")).unwrap();
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert!(info.wal_required_published);
+    assert_eq!(stream_rows(&engine, &key).len(), 0);
 }
 
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {

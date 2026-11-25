@@ -284,6 +284,18 @@ version 2 `SYNCED` slots, which record the start of the log.
   start ("a written slot of the synced watermark is damaged"). Roll back by
   restoring the backup from step 2 (`docs/compatibility.md`).
 
+**WAL-required record (manifest format 2, RISKS R-37):** the manifest
+records that the data directory uses a WAL, so a lost `wal/` is refused
+instead of starting an empty WAL.
+
+* Upgrade: the first start of the new build reads the format 1 manifest,
+  creates or recovers the WAL, and publishes format 2 with
+  `wal_required = true` before serving. A `wal/` lost **before** that first
+  start cannot be detected.
+* Downgrade: builds before this change refuse format 2 ("manifest format 2
+  is newer than supported 1") without changing anything, also when `wal/`
+  is gone. Roll back by restoring the backup from step 2.
+
 ### Table schema version
 
 This build uses table schema version **2** (`SCHEMA_VERSION`). Version 2
@@ -322,7 +334,7 @@ previous build can still open it.
 | WAL segment header | `format_version` (writes 2, reads 1..=2) | Yes (newer/unknown rejected; tested for WAL) |
 | WAL payload | `converter_version` | Yes (older -> `IncompatibleSchema`; newer/unknown -> corruption) |
 | WAL synced watermark (`wal/SYNCED`) | Magic per slot: writes `VRXSYNC2` (with the start of the log), reads `VRXSYNC1` and `VRXSYNC2` | Yes (any damaged slot -> refused; see [Recovery](#recovery-and-troubleshooting)) |
-| Manifest envelope | `format_version` | Yes (newer rejected) |
+| Manifest envelope | `format_version` (writes 2, reads 1..=2; format 2 requires `wal_required`) | Yes (newer rejected) |
 | Table schema (manifest) | `table_schema_version` (absent => 1) | Yes (reader rule above) |
 | Segment entries (manifest) | `schema_version` (absent => 1) | Recorded |
 | Trace filter | Magic `VRXTFLT1` | Yes (mismatch rejected) |
@@ -376,6 +388,12 @@ sequenceDiagram
    place).
 3. Start the server.
 
+A backup has no `wal/`, and its `MANIFEST` says so (`wal_required =
+false`). The first start creates the WAL and records `wal_required = true`
+before serving, so from the first new write on, a lost `wal/` is refused.
+Never delete `wal/` from a live data directory: it is refused even after a
+clean shutdown, because the manifest cannot know the WAL was empty.
+
 ### Hard links and disk space
 
 Hard links share storage with live files. Segments are immutable, so this is
@@ -404,6 +422,7 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | Startup error `WAL corruption ... in <file>` (not the last file) | Media corruption in a sealed WAL segment | See (1) |
 | Startup error `WAL corruption in <last .wal file> ...: ... inside the synced region ...: acknowledged records are damaged` (or `... are missing`) | Acknowledged records in the last WAL file are damaged or truncated | See (4) |
 | Startup error `WAL corruption in .../wal/SYNCED ...: synced watermark refers to WAL segment N which does not exist` | The newest WAL file was deleted or lost | See (4) |
+| Startup error `data corruption: .../wal is missing, or its SYNCED file is missing or was never written, but MANIFEST records that this data directory uses a WAL ...` | `wal/` (or `wal/SYNCED`) deleted or lost; files left unchanged, no WAL created | See (4) |
 | Startup error `WAL corruption in .../wal/<N>.wal ...: required WAL segment <N>.wal is missing: the log starts at sequence N ...` | A WAL file that still held unreclaimed records was deleted or lost (files left unchanged) | See (4) |
 | Startup error `WAL corruption in .../wal ...: the log ends at sequence X and still holds unreclaimed records ..., but sequence numbers through Y are already in use` | Segments hold rows the WAL no longer reaches (possible with `wal_sync = "interval"`/`"never"` after an OS crash, R-32) | See (4) |
 | Startup error `WAL corruption in .../wal/SYNCED ...: a version 1 slot of the synced watermark is newer than a version 2 slot` | `SYNCED` replaced or damaged | See (5) |

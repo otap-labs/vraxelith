@@ -20,8 +20,8 @@ Contents:
 
 | Status | Risks |
 |---|---|
-| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36, R-37 |
-| Mitigated | R-03, R-08, R-15, R-30, R-35 |
+| Open | R-01, R-05, R-06, R-09, R-10, R-12, R-13, R-14, R-20, R-28, R-31, R-33, R-36 |
+| Mitigated | R-03, R-08, R-15, R-30, R-35, R-37 |
 | Accepted | R-04, R-11 (v1), R-16, R-17 (until milestone 8+), R-19, R-21, R-22, R-23, R-24, R-32 |
 | Resolved | R-02, R-07, R-18, R-25, R-26, R-27, R-29, R-34, R-38, R-39 |
 
@@ -68,7 +68,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
 | [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
-| [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST` or a lost first unreclaimed WAL segment silently lost acknowledged rows | Open (missing `MANIFEST` and missing WAL prefix fixed; loss of the whole `wal/` directory not detected) |
+| [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST`, a lost first unreclaimed WAL segment, or a lost `wal/` directory silently lost acknowledged rows | Mitigated (all three refused; residual: losses before the first start after upgrading, a foreign `wal/`, `MANIFEST` and `wal/` lost together with no segments) |
 | [R-38](#r-38) | Cancelling a maintenance caller released the manifest lock while its worker still ran | A cancelled compaction's merge overwrote a segment a later flush had published (wrong file under a valid manifest entry) | **Resolved** |
 | [R-39](#r-39) | A WAL failure did not wake commit waiters | A flush waiting for a record whose write failed hung forever, holding the manifest lock, and graceful shutdown hung behind it | **Resolved** |
 | [R-35](#r-35) | Parquet decoder spins, panics or requests gigabytes on some malformed files | Without a checksum check first, a corrupt segment could stall or crash a query or the process | Mitigated (all segment reads check the CRC first; upstream decoder unchanged) |
@@ -860,18 +860,47 @@ Short form. Full description and mitigation for each risk are in
   cannot be detected.** An older build reads a version 2 slot as damaged
   and refuses to start (checked with the `aa1cc07` build,
   `docs/compatibility.md`).
-- **Still open:** loss of the **whole `wal/` directory** (every segment and
-  `SYNCED`) still reads as an empty WAL, and acknowledged records above
-  `manifest.max_seq` are lost silently. Detecting it needs a record outside
-  `wal/` (for example in the manifest). Reproduced on `ceb07b3`
-  (`tests/crash.rs`, `#[ignore]` until fixed):
-  `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused` opens
-  with 0 of 50 acknowledged rows; the control
-  `restored_backup_without_wal_opens_with_every_row` (a real
-  `Engine::backup`, which has no `wal/`) passes. Proposed fix, under design
-  review: `docs/design/wal-required-record.md`. Missing or truncated segment files
-  that the manifest references are already refused (size check at
-  startup).
+- **Lost `wal/` directory (fixed, 2026-11-24).** With every segment and
+  `SYNCED` gone, startup read an empty WAL and continued at
+  `max_seq + 1`. Reproduced on `ceb07b3`:
+  `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused` opened
+  with 0 of 50 acknowledged rows (`max_seq = 0`, nothing flushed). A real
+  backup legitimately has no `wal/`, so the manifest now records it
+  (`docs/design/wal-required-record.md`):
+  - envelope format 2 with an explicit boolean `wal_required`; format 1 is
+    read as false and adopted;
+  - `Engine::open` publishes `true` after `Wal::open` (WAL and a written
+    `SYNCED` slot durable), before replay or serving; a failed publication
+    fails the open; no later publication for it;
+  - the read-only preflight refuses `wal_required` with `wal/` or `SYNCED`
+    missing or `SYNCED` all zero, before any change (`segments/` is now
+    created only after the preflight);
+  - `Engine::backup` writes its copy with `false` and returns exactly that
+    manifest; the source stays `true`.
+- **Tests:** `crash.rs`
+  `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused`,
+  `restored_backup_without_wal_opens_with_every_row` (restore, then a new
+  unflushed write, then a lost `wal/` is refused),
+  `lost_wal_directory_after_clean_shutdown_is_refused`,
+  `missing_or_zeroed_synced_with_a_required_wal_is_refused`,
+  `interrupted_wal_required_publication_fails_the_open_and_recovers`,
+  `wal_required_is_published_once`,
+  `version_1_manifest_is_adopted_on_first_open`; `manifest.rs` format
+  unit test; `compat.rs`
+  `current_build_adopts_a_manifest_format_1_database_written_by_ceb07b3`.
+  Mutation-checked. Old builds (`ceb07b3`, `aa1cc07`, `4f3fb7b`) refuse
+  format 2, also without `wal/`, unchanged and without creating a WAL
+  (`docs/compatibility.md`).
+- **Residual:**
+  - a `wal/` lost before the first start of a build with this change
+    (adoption) cannot be detected;
+  - a `wal/` replaced by another database's WAL (would need a WAL identity);
+  - `MANIFEST` and `wal/` lost together in a directory with no segments
+    looks fresh;
+  - deleting `wal/` after a clean shutdown is refused (conservative).
+
+  Missing or truncated segment files that the manifest references are
+  refused (size check at startup).
 
 ### R-38
 

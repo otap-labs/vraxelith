@@ -507,9 +507,12 @@ open(data_dir):
       recorded start segment missing -> fail: Corruption ("required WAL segment")
       continuity, watermark checks, gaps; min_next_seq beyond a log with records
           -> fail: Corruption
+  manifest.wal_required and wal/SYNCED missing, wal/ missing, or SYNCED all zero
+      -> fail: Corruption ("uses a WAL"; nothing changed, no wal/ created)
   check_wal_replayable: scan every required WAL segment, decode each payload
       older converter version -> fail: IncompatibleSchema
   # recovery: mutations start here
+  create segments/ if missing
   delete MANIFEST.tmp
   no MANIFEST loaded (fresh directory): create empty
   delete files under segments/ not referenced by manifest   # orphans, *.tmp
@@ -528,6 +531,8 @@ open(data_dir):
       invalid data elsewhere / gaps -> refuse to start (corruption)
       fsync the previous last segment, create SYNCED if missing,
       move the watermark to the active segment (version-2 slot with the start)
+  if not manifest.wal_required: publish it true (open fails if this fails)
+      # the WAL and a written SYNCED slot are durable; before replay/serving
   decode every WAL payload
   persist an in-place schema upgrade (only now, after all payloads decoded)
   for record in wal (in seq order):
@@ -705,6 +710,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F29 | WAL reclamation cannot record the new start (write or `fdatasync` of `SYNCED` fails) | Nothing unlinked; slot possibly written | WAL poisoned -> engine read-only (1); restart recovers with either start |
 | F30 | Caller of flush, compaction (or the maintenance task), retention or backup cancelled while a blocking worker writes a segment or the manifest | Worker still running | The operation continues on its own task and keeps the manifest lock until it completes; later operations wait; no segment id is reused |
 | F31 | WAL write or sync fails while a flush waits for that record to commit (`wait_committed`) | WAL poisoned | The waiter is woken with the poison error; the flush fails (engine read-only) and releases the manifest lock, so a shutdown waiting behind it finishes with an error |
+| F32 | Whole `wal/` directory (or `SYNCED`) lost, manifest `wal_required = true` | Segments and `MANIFEST` only | Startup refuses with a corruption error before any change; no replacement WAL is created. A backup (manifest copy with `wal_required = false`) opens and sets it before serving |
 
 (1) Restart recovers from disk.
 
@@ -749,6 +755,7 @@ Tests per scenario:
 | F29 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoint `wal-watermark-sync`); `vraxelith-wal` `stale_and_equal_reclaim_requests_are_no_ops`, `rotation_after_reclaim_keeps_the_recorded_start` |
 | F30 | `crash.rs` `cancelled_compaction_cannot_overwrite_a_later_flush`, `cancelled_maintenance_compaction_cannot_overwrite_a_later_flush` (paused before the merge output write), `cancelled_compaction_publication_cannot_race_a_later_flush` (paused before the manifest rename) |
 | F31 | `crash.rs` `flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors`; `vraxelith-wal` `parked_commit_waiter_is_woken_by_a_write_failure`, `write_failure_between_check_and_sleep_still_wakes_the_waiter` |
+| F32 | `crash.rs` `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused`, `restored_backup_without_wal_opens_with_every_row`, `lost_wal_directory_after_clean_shutdown_is_refused`, `missing_or_zeroed_synced_with_a_required_wal_is_refused`, `interrupted_wal_required_publication_fails_the_open_and_recovers`, `wal_required_is_published_once`, `version_1_manifest_is_adopted_on_first_open`; `compat.rs` `current_build_adopts_a_manifest_format_1_database_written_by_ceb07b3` |
 
 ## 8. Concurrency model
 

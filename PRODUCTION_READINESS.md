@@ -86,7 +86,8 @@ Benchmarks are split in two columns:
 | Damaged or lost watermark refused, not truncated | Yes | Yes | - | - | See note 4 |
 | Older-converter WAL refused on replay | Yes (`IncompatibleSchema`) | Yes | - | - | See note 5 |
 | Missing `MANIFEST` in an existing database refused, files kept | Yes (`Corruption`) | Yes | - | - | See note 6 |
-| Missing required WAL segment refused, files kept (start of the log recorded in `SYNCED`) | Yes (`Corruption`) | Yes (incl. reclamation crash points) | - | - | See note 6; a prefix lost before the first start after upgrading, or the whole `wal/` directory, is not detected (RISKS R-37) |
+| Missing required WAL segment refused, files kept (start of the log recorded in `SYNCED`) | Yes (`Corruption`) | Yes (incl. reclamation crash points) | - | - | See note 6; a prefix lost before the first start after upgrading is not detected (RISKS R-37) |
+| Lost `wal/` directory refused (manifest `wal_required`, format 2); backups restore without a WAL | Yes (`Corruption`) | Yes (incl. interrupted publication, v1 adoption, old-build compatibility) | - | - | See note 6; a `wal/` lost before the first start after upgrading is not detected (RISKS R-37) |
 | fsync failure handling (poison, read-only) | Yes | Yes (fault injection) | - | - | `failpoints.rs`, `crash.rs` |
 | Crash during flush / compaction / manifest publication | Yes | Yes (8 injection points) | - | - | `vraxelith-storage/tests/crash.rs` |
 | Disk-full and I/O errors (ENOSPC, EIO) | Yes (same path as other I/O errors) | Yes: WAL write, segment write (restart and same-process retry), manifest publication (both sides of the rename); injected faults (Gate 2) | - | - | PLAN step 2; `vraxelith-storage/tests/crash.rs` |
@@ -123,7 +124,11 @@ Benchmarks are split in two columns:
    `missing_needed_wal_segment_below_manifest_max_seq_is_refused`,
    `legitimately_reclaimed_wal_prefix_opens_with_every_row`,
    `wal_reclamation_faults_are_fatal_and_lose_nothing`; WAL crate tests for
-   stale reclaims, rotation, v1 adoption and the empty start segment.
+   stale reclaims, rotation, v1 adoption and the empty start segment. Lost
+   `wal/`: `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused`,
+   `restored_backup_without_wal_opens_with_every_row`,
+   `interrupted_wal_required_publication_fails_the_open_and_recovers`,
+   `version_1_manifest_is_adopted_on_first_open`.
 
 ### Storage and resources
 

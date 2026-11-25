@@ -20,6 +20,14 @@
 #    its output goes to NAME.reverse.txt.
 #    - Refused: the directory must be byte-identical afterwards.
 #    - Opened: the old build must read what the current build reads.
+# 3b. If the current build opened it (upgrading it in place), remove wal/
+#    from that upgraded copy: the old build and the current build must both
+#    refuse it without changing files or directories or creating a wal/
+#    (output: NAME.upgraded-nowal.txt).
+# 5. Reverse without a WAL: the same current database with wal/ removed
+#    (RISKS R-37), opened by the old build; its output goes to
+#    NAME.reverse-nowal.txt. Recorded either way; if refused, files and
+#    directories must be unchanged and no wal/ may be created.
 #
 # Options (environment):
 #   COMPAT_REUSE_OLD=1     reuse .tmp/compat-bin/compat_fixture-COMMIT if it
@@ -43,7 +51,7 @@ mkdir -p "$OUT" "$BIN"
 
 say() { printf 'compat %s (%s): %s\n' "$NAME" "$COMMIT" "$*"; }
 fail() { say "FAIL: $*"; exit 1; }
-tree_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum); }
+tree_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum; find . | sort); }
 fresh_copy() { rm -rf "$SCRATCH"; cp -a "$OUT/$NAME" "$SCRATCH"; }
 
 OLD="$BIN/compat_fixture-$COMMIT"
@@ -83,6 +91,23 @@ if "$CUR" open "$SCRATCH" >"$OUT/$NAME.current.txt" 2>&1; then
   diff -u "$OUT/$NAME.rows.txt" "$SCRATCH.current-rows.txt" >/dev/null \
     || fail "current build reads different rows (see $SCRATCH.current-rows.txt)"
   say "PASS: current build reads the same rows"
+  # 3b. The upgraded copy loses its WAL.
+  fresh_copy
+  "$CUR" open "$SCRATCH" >/dev/null
+  rm -rf "$SCRATCH/wal"
+  before=$(tree_hash "$SCRATCH")
+  {
+    echo "# old build ($COMMIT)"
+    "$OLD" open "$SCRATCH" 2>&1 && echo "OPENED"
+    echo "# current build"
+    "$CUR" open "$SCRATCH" 2>&1 && echo "OPENED"
+  } >"$OUT/$NAME.upgraded-nowal.txt" || true
+  sed -i "s|$SCRATCH|<copy>|g" "$OUT/$NAME.upgraded-nowal.txt"
+  ! grep -q '^OPENED' "$OUT/$NAME.upgraded-nowal.txt" \
+    || fail "an upgraded database without wal/ was opened (see $NAME.upgraded-nowal.txt)"
+  [ "$before" = "$(tree_hash "$SCRATCH")" ] || fail "a refused open changed the upgraded copy"
+  [ ! -e "$SCRATCH/wal" ] || fail "a refused open created a replacement wal/"
+  say "PASS: upgraded copy without wal/ refused by both builds, unchanged, no replacement wal/"
 else
   sed -i "s|$SCRATCH|<copy>|g" "$OUT/$NAME.current.txt"
   say "current build refused it: $(tail -1 "$OUT/$NAME.current.txt")"
@@ -114,5 +139,19 @@ else
   say "old build refused a current database: $(tail -1 "$OUT/$NAME.reverse.txt")"
   [ "$before" = "$(tree_hash "$SCRATCH")" ] || fail "old build's refused open changed the directory"
   say "PASS: old build's refused open left the directory byte-identical"
+fi
+
+# Reverse without a WAL.
+rm -rf "$SCRATCH"; cp -a "$NEW" "$SCRATCH"
+rm -rf "$SCRATCH/wal"
+before=$(tree_hash "$SCRATCH")
+if "$OLD" open "$SCRATCH" >"$OUT/$NAME.reverse-nowal.txt" 2>&1; then
+  say "old build opened a current database whose wal/ was removed: $(cat "$OUT/$NAME.reverse-nowal.txt")"
+else
+  sed -i "s|$SCRATCH|<copy>|g" "$OUT/$NAME.reverse-nowal.txt"
+  say "old build refused a current database without wal/: $(tail -1 "$OUT/$NAME.reverse-nowal.txt")"
+  [ "$before" = "$(tree_hash "$SCRATCH")" ] || fail "old build's refused open changed the directory"
+  [ ! -e "$SCRATCH/wal" ] || fail "old build created a replacement wal/"
+  say "PASS: refused without changes; no replacement wal/"
 fi
 rm -rf "$SCRATCH" "$NEW" "$SCRATCH".*-rows.txt

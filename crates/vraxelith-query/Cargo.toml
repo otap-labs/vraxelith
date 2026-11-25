@@ -24,4 +24,5 @@ chrono = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 opentelemetry-proto.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

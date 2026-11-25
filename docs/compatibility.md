@@ -27,6 +27,7 @@ commit, and committed under `crates/vraxelith-query/tests/fixtures/compat/`.
 |---|---|---|---|---|
 | `v1-4f3fb7b` | `4f3fb7b` (last pushed commit before milestone 3B) | 1 | 1, no `SYNCED` | 3 segments (logs, spans, metrics) plus WAL-only records |
 | `v2-aa1cc07` | `aa1cc07` (pushed `origin/main`, 2026-11-15) | 2 | 2, with `SYNCED` | Same layout |
+| `v2-ceb07b3` | `ceb07b3` (last build with manifest format 1, 2026-11-24) | 2 | 2, `SYNCED` version 2 slots | Same layout |
 
 Both hold the same synthetic data: 20 log records, 24 spans and 30 metric
 points, about half in segments and half only in the WAL. The row dumps use
@@ -46,8 +47,8 @@ uncommitted compatibility tooling.
 
 | Old build | Current build opens the old database | Old build opens a current database |
 |---|---|---|
-| `4f3fb7b` (v1) | Refused: `IncompatibleSchema` ("holds segments with table schema version 1, but this build reads only version 2"). Directory byte-identical; the old build then reads exactly the same rows. | Refused: "WAL corruption ... unsupported WAL format version 2". Directory byte-identical. |
-| `aa1cc07` (v2) | Opens (3 segments, 3 WAL records replayed); reads exactly the old build's rows. | Opens; reads exactly the rows the current build reads. Since the WAL start record (below): refused, directory byte-identical. |
+| `4f3fb7b` (v1) | Refused: `IncompatibleSchema` ("holds segments with table schema version 1, but this build reads only version 2"). Directory byte-identical; the old build then reads exactly the same rows. | Refused: "WAL corruption ... unsupported WAL format version 2". Directory byte-identical. Since manifest format 2 (below): "manifest format 2 is newer than supported 1". |
+| `aa1cc07` (v2) | Opens (3 segments, 3 WAL records replayed); reads exactly the old build's rows. | Opens; reads exactly the rows the current build reads. Since the WAL start record (below): refused, directory byte-identical. Since manifest format 2: refused by the manifest check first. |
 
 Exact outputs: `NAME.rows.txt`, `NAME.current.txt` and `NAME.reverse.txt`
 next to each fixture.
@@ -107,3 +108,31 @@ still refused, by the older-converter WAL check, with a different message.
   (`data_directory_with_another_schema_version_is_refused`).
 * Each fixture is small and synthetic; it covers every on-disk structure
   (manifest, Parquet segments, trace filters, WAL, `SYNCED`), not volume.
+
+## Manifest format 2: WAL-required record (2026-11-24, RISKS R-37)
+
+The manifest now records `wal_required` (envelope format 2), so a lost
+`wal/` is refused instead of read as an empty WAL. `scripts/compat.sh`
+gained two checks:
+- 3b: an old database upgraded in place by the current build, then
+  `wal/` removed (output `NAME.upgraded-nowal.txt`);
+- 5: a current database with `wal/` removed, opened by the old build
+  (`NAME.reverse-nowal.txt`).
+
+A refused open must leave files and directories unchanged and create no
+`wal/`. The new fixture `v2-ceb07b3` is a database written by the last
+build with manifest format 1. Runs:
+`COMPAT_REUSE_OLD=1 scripts/compat.sh ceb07b3 v2-ceb07b3` (writes the
+fixture), then `COMPAT_REUSE_OLD=1 COMPAT_KEEP_FIXTURE=1` for `aa1cc07` and
+`4f3fb7b`.
+
+| Old build | Current build opens the old database | Upgraded copy, `wal/` removed | Old build opens a current database | ... with `wal/` removed |
+|---|---|---|---|---|
+| `ceb07b3` | Opens (3 segments, 3 WAL records replayed), same rows; publishes format 2 with `wal_required = true` | Both builds refuse; unchanged; no `wal/` created. Old: "manifest format 2 is newer than supported 1". Current: "... uses a WAL ..." | Refused ("manifest format 2 is newer than supported 1"), unchanged | Refused, unchanged, no `wal/` created |
+| `aa1cc07` | Opens, same rows | Both refuse; unchanged; no `wal/` created | Refused (manifest format), unchanged | Refused, unchanged, no `wal/` created |
+| `4f3fb7b` | Refused (`IncompatibleSchema`), unchanged | Not applicable (not opened) | Refused (manifest format), unchanged | Refused, unchanged, no `wal/` created |
+
+A format 1 manifest is adopted on the first open. A `wal/` lost before that
+open cannot be detected (`version_1_manifest_is_adopted_on_first_open`).
+Regression test without an old build:
+`current_build_adopts_a_manifest_format_1_database_written_by_ceb07b3`.

@@ -1,0 +1,4 @@
+# old build (ceb07b3)
+Error: data corruption: manifest format 2 is newer than supported 1
+# current build
+Error: data corruption: <copy>/wal is missing, or its SYNCED file is missing or was never written, but MANIFEST records that this data directory uses a WAL: acknowledged records that were not flushed would be lost; refusing to start an empty WAL (no file was changed)

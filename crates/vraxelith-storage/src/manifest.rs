@@ -28,7 +28,9 @@ use crate::error::{Error, Result};
 pub const MANIFEST_FILE: &str = "MANIFEST";
 pub(crate) const MANIFEST_TMP: &str = "MANIFEST.tmp";
 const ENVELOPE_MAGIC: &str = "VRAXELITH_MANIFEST";
-pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+/// Envelope format written by this build. Version 2 (RISKS R-37) adds the
+/// required boolean `wal_required`; version 1 is still read (as `false`).
+pub const MANIFEST_FORMAT_VERSION: u32 = 2;
 
 /// Identifies the stream of data for one tenant and one signal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -132,6 +134,14 @@ pub struct Manifest {
     #[serde(default = "schema_v1")]
     pub table_schema_version: u32,
     pub streams: BTreeMap<String, StreamEntry>,
+    /// This data directory uses a WAL: `wal/SYNCED` with a written slot was
+    /// durable when this was published (RISKS R-37). Startup then refuses a
+    /// missing `wal/`, a missing `SYNCED`, or an all-zero one, instead of
+    /// starting an empty WAL. Published by `Engine::open` after the WAL is
+    /// durable and before anything is served; `false` in a backup's copy
+    /// (which has no WAL). Required in format 2; absent (false) in format 1.
+    #[serde(default)]
+    pub wal_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -200,8 +210,23 @@ impl Manifest {
         if crc32c::crc32c(env.body.as_bytes()) != env.crc32c {
             return Err(Error::Corruption("manifest checksum mismatch".into()));
         }
-        let m: Manifest = serde_json::from_str(&env.body)
+        let body: serde_json::Value = serde_json::from_str(&env.body)
             .map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
+        let v1 = env.format_version < 2;
+        // Format 2 must state `wal_required` explicitly: a missing value would
+        // otherwise read as "no WAL needed" and hide a lost WAL.
+        if !v1 && !body.get("wal_required").is_some_and(|v| v.is_boolean()) {
+            return Err(Error::Corruption(
+                "manifest format 2 requires a boolean wal_required".into(),
+            ));
+        }
+        let mut m: Manifest = serde_json::from_value(body)
+            .map_err(|e| Error::Corruption(format!("manifest body: {e}")))?;
+        if v1 {
+            // Written before the flag existed: adopted on the next open.
+            m.wal_required = false;
+        }
+        m.format_version = MANIFEST_FORMAT_VERSION;
         Ok(Some(m))
     }
 
@@ -312,5 +337,66 @@ mod tests {
             Manifest::load(d.path()),
             Err(Error::Corruption(_))
         ));
+    }
+
+    /// Write `MANIFEST` with envelope `version` around `body` (valid CRC).
+    fn write_envelope(dir: &Path, version: u32, body: &serde_json::Value) {
+        let body = serde_json::to_string(body).unwrap();
+        let env = Envelope {
+            magic: ENVELOPE_MAGIC.into(),
+            format_version: version,
+            crc32c: crc32c::crc32c(body.as_bytes()),
+            body,
+        };
+        fs::write(
+            dir.join(MANIFEST_FILE),
+            serde_json::to_string(&env).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn wal_required_is_explicit_in_format_2_and_absent_in_format_1() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = Manifest::new();
+        m.wal_required = true;
+        m.store(d.path()).unwrap();
+        let text = fs::read_to_string(d.path().join(MANIFEST_FILE)).unwrap();
+        let env: Envelope = serde_json::from_str(&text).unwrap();
+        assert_eq!(env.format_version, 2);
+        let body: serde_json::Value = serde_json::from_str(&env.body).unwrap();
+        assert_eq!(body["wal_required"], serde_json::Value::Bool(true));
+        assert!(Manifest::load(d.path()).unwrap().unwrap().wal_required);
+
+        // Format 2 without the field, or with a non-boolean, is corrupt.
+        let mut missing = body.clone();
+        missing.as_object_mut().unwrap().remove("wal_required");
+        for bad in [
+            missing.clone(),
+            {
+                let mut b = body.clone();
+                b["wal_required"] = "true".into();
+                b
+            },
+            {
+                let mut b = body.clone();
+                b["wal_required"] = serde_json::Value::Null;
+                b
+            },
+        ] {
+            write_envelope(d.path(), 2, &bad);
+            assert!(
+                matches!(Manifest::load(d.path()), Err(Error::Corruption(_))),
+                "{bad}"
+            );
+        }
+        // Format 1 (no field) reads as not required, and any value it carries
+        // is ignored; it is stored back as format 2.
+        for v1 in [missing, body] {
+            write_envelope(d.path(), 1, &v1);
+            let l = Manifest::load(d.path()).unwrap().unwrap();
+            assert!(!l.wal_required);
+            assert_eq!(l.format_version, MANIFEST_FORMAT_VERSION);
+        }
     }
 }

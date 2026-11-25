@@ -523,7 +523,11 @@ fn wal_written_by_an_older_converter_is_refused_not_reinterpreted() {
         wal.close().unwrap();
     }
     make_legacy_wal(&wal_dir);
-    rewrite_manifest(d.path(), |m| m.table_schema_version = 1);
+    // The previous build's manifest has no `wal_required` (format 1: false).
+    rewrite_manifest(d.path(), |m| {
+        m.table_schema_version = 1;
+        m.wal_required = false;
+    });
     // Leave a crash leftover too: a refused start must not clean it up either.
     std::fs::write(d.path().join("MANIFEST.tmp"), b"partial").unwrap();
     let before = tree(d.path());

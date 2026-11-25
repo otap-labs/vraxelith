@@ -1,7 +1,8 @@
-# WAL-required record (proposed, RISKS R-37 remaining case)
+# WAL-required record (RISKS R-37 remaining case)
 
-Status: **proposed, for design review; not implemented.** No on-disk format
-change has been made.
+Status: **implemented** (2026-11-24), after design review. The review
+changed two things: the manifest envelope is versioned (format 2 requires
+the field), and the claim about `max_seq` below was corrected.
 
 ## Problem
 
@@ -13,9 +14,9 @@ not yet flushed are gone, without an error.
 
 Reproduced on `ceb07b3` (`tests/crash.rs`):
 
-| Test | Fixture | Result today |
+| Test | Fixture | Result before the fix |
 |---|---|---|
-| `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused` (`#[ignore]` until fixed) | `sync = always`; 50 rows acknowledged (committed sequence covers them), not flushed (0 flushes, 0 segments); closed without flushing; `wal/` removed | Opens, replays 0 records: **0 of 50 rows** |
+| `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused` (now refused twice, files and directories unchanged, no replacement `wal/`) | `sync = always`; 50 rows acknowledged (committed sequence covers them), not flushed (0 flushes, 0 segments); closed without flushing; `wal/` removed | Opens, replays 0 records: **0 of 50 rows** |
 | `restored_backup_without_wal_opens_with_every_row` (control, passes) | `Engine::backup` of a database with flushed rows and rows only in the WAL; the backup has a `MANIFEST` and segments, and **no `wal/`**; a copy is opened as a data directory | Opens with every row, replays nothing; a new write then survives a restart |
 
 Startup has to accept the second directory and refuse the first. Today they
@@ -25,8 +26,12 @@ look alike: a `MANIFEST`, no `wal/`.
 
 - `wal/SYNCED`, including the start base, is inside the directory that was
   lost.
-- `manifest.max_seq` is greater than 0 in both directories; a backup carries
-  the live database's value.
+- `manifest.max_seq` cannot separate them. In the reproduction it is **0**
+  (nothing was ever flushed), the same as in a fresh directory. A backup
+  carries the live database's value, which is usually greater than 0, as is
+  a live database's after its first flush. A directory with `max_seq = 0`
+  may be fresh or may have lost its WAL; one with `max_seq > 0` may be a
+  backup or a live database.
 - Segments: a backup has them, and a live database may have none (the
   reproduction).
 - A live database whose WAL holds nothing unflushed (after a clean shutdown)
@@ -41,8 +46,13 @@ for a backup (`Engine::backup` stores its own copy last).
 
 ### Record
 
-`wal_required: bool` in the manifest body (`serde(default)` = false; the
-envelope `format_version` stays 1).
+`wal_required: bool` in the manifest body. The envelope `format_version`
+is now 2:
+- **format 2** must contain an explicit boolean `wal_required`; a missing
+  or non-boolean value is a corruption error;
+- **format 1** (written by `ceb07b3` and older builds) is still read, with
+  `wal_required = false`, and is adopted on the first open;
+- this build writes only format 2.
 
 Meaning: this data directory has a WAL, and `wal/SYNCED` with a written slot
 was durable when the flag was published. Startup must therefore find the
@@ -53,6 +63,10 @@ WAL.
 `Engine::open`, after `Wal::open` returns and before replay or serving. If
 `wal_required` is false, it publishes the manifest with it set to true: the
 usual store, `fsync` of `MANIFEST.tmp`, rename, directory `fsync`.
+
+- If this publication fails, the open fails.
+- A pending table-schema upgrade is not persisted by this publication; it is
+  still persisted only after WAL replay.
 
 `Wal::open` returns only after the WAL is durable: the directory is created
 and its parent synced; the segment is created through a temporary file,
@@ -65,14 +79,21 @@ flag is durable before any write is acknowledged. The cost is one manifest
 publication on the first open of a fresh directory, a restored backup, or a
 directory written by an older build; later opens find it set.
 
-`Engine::backup` writes its snapshot with `wal_required = false`, because
-the copy has no WAL.
+`Engine::backup` writes its copy of the manifest with
+`wal_required = false`, because the copy has no WAL. The source manifest is
+unchanged, and `backup()` returns exactly the manifest it wrote.
 
 ### Startup rule
 
-The check runs in the read-only preflight, before any file is changed. If
-`wal_required` is true and the watermark is not `Exact` (`wal/SYNCED` is
-missing, `wal/` is missing, or all zero), startup fails with `Corruption`:
+The check runs in the read-only preflight, using the WAL state that
+`vraxelith_wal::validate` reads, before any file is changed. Startup used to
+create `segments/` before the preflight. It now creates it at the start of
+the mutation phase, so a refused start changes neither files nor
+directories.
+
+If `wal_required` is true and the watermark is not `Exact` (`wal/` is
+missing, `wal/SYNCED` is missing, or `SYNCED` is all zero), startup fails
+with `Corruption`:
 
 > wal/ (or wal/SYNCED) is missing, but MANIFEST records that this data
 > directory uses a WAL; acknowledged records that were not flushed would be
@@ -124,10 +145,11 @@ Interruptions:
   detected; this is the same limit as adopting a v1 `SYNCED` slot.
 - **Existing backups** (no field) and new backups (false) open normally, and
   are marked on their first open.
-- **Downgrade:** builds before `3483866` already refuse version 2 `SYNCED`
-  slots. A build that reads them but predates this change ignores the
-  unknown field (no `deny_unknown_fields`); if it rewrites the manifest, the
-  flag is dropped and the next open by a newer build adopts again.
+- **Downgrade:** older builds refuse manifest format 2 ("manifest format 2
+  is newer than supported 1"). They do so before touching the WAL, so they
+  leave the directory unchanged and create no replacement `wal/`, even when
+  `wal/` is gone. This was checked with `ceb07b3`, `aa1cc07` and `4f3fb7b`
+  (`scripts/compat.sh`, `docs/compatibility.md`).
 
 ## Not covered
 
@@ -152,16 +174,34 @@ Interruptions:
 - **Inferring it from `max_seq`, `version` or segments:** insufficient (see
   above).
 
-## Tests to add with the implementation
+## Tests
 
-- Remove `#[ignore]` from the reproduction: two refused opens, byte-identical
-  tree, `wal/` still absent.
-- Keep the backup control. Add: the backup's manifest has
-  `wal_required = false`; after the first open it is true; after one new
-  write, removing `wal/` is refused.
-- Crash between `Wal::open` and step 3 (failpoint before that publication):
-  the next open succeeds and sets the flag.
-- A manifest without the field (as written by `ceb07b3`) is adopted, and the
-  flag is then set.
-- A clean shutdown followed by removing `wal/`: refused (documented
-  conservative case).
+`crates/vraxelith-storage/tests/crash.rs`:
+- the reproduction above (also removes the empty `segments/`, so a refused
+  start must not create directories either);
+- `restored_backup_without_wal_opens_with_every_row`: the backup's manifest
+  is false and equal to what `backup()` returned; the source stays true;
+  the restore sets true before serving; after one new acknowledged,
+  unflushed write, removing the restored `wal/` is refused;
+- `lost_wal_directory_after_clean_shutdown_is_refused` (the documented
+  conservative case);
+- `missing_or_zeroed_synced_with_a_required_wal_is_refused` (an empty WAL,
+  where only the new rule applies);
+- `interrupted_wal_required_publication_fails_the_open_and_recovers`
+  (failpoints before and after the manifest rename);
+- `wal_required_is_published_once` (no publication on later opens or
+  ingests);
+- `version_1_manifest_is_adopted_on_first_open`, including the documented
+  undetectable loss before adoption.
+
+Two refused attempts each, with files and directories compared.
+
+Also:
+- `manifest.rs` unit test: format 2 without the field, or with a string or
+  null, is corrupt; format 1 reads as false.
+- `crates/vraxelith-query/tests/compat.rs`:
+  `current_build_adopts_a_manifest_format_1_database_written_by_ceb07b3`.
+
+Mutation-checked: removing the refusal, creating `segments/` before the
+preflight, skipping the publication, or leaving the backup copy true each
+fails a test.

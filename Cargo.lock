@@ -4095,6 +4095,7 @@ dependencies = [
  "object_store",
  "opentelemetry-proto",
  "parking_lot",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

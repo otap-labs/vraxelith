@@ -389,6 +389,9 @@ pub struct RecoveryInfo {
     pub orphan_files_removed: u64,
     pub segments: usize,
     pub manifest_version: u64,
+    /// This open published `wal_required = true` (first open of a fresh
+    /// directory, a restored backup, or a directory from an older build).
+    pub wal_required_published: bool,
     pub duration: Duration,
 }
 
@@ -435,14 +438,14 @@ impl Engine {
         cfg.data_dir = fs::canonicalize(&cfg.data_dir).map_err(|e| Error::io(&cfg.data_dir, e))?;
         let dir = cfg.data_dir.clone();
         let lock = acquire_lock(&dir)?;
-        create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         // Compatibility checks are read-only and run before recovery changes
-        // anything on disk, so a refused start leaves the directory exactly
-        // as the build that wrote it expects.
+        // anything on disk (files or directories), so a refused start leaves
+        // the directory exactly as the build that wrote it expects.
         let loaded = Manifest::load(&dir)?;
         if loaded.is_none() {
             refuse_missing_manifest(&dir)?;
         }
+        let stored_schema_version = loaded.as_ref().map(|m| m.table_schema_version);
         let checked = loaded.map(|m| check_schema_version(m, &dir)).transpose()?;
         // The same read-only WAL checks as `Wal::open` (shared code), here
         // before the manifest temp file or orphans are removed: a missing
@@ -450,13 +453,33 @@ impl Engine {
         let min_next_seq = checked.as_ref().map_or(0, |(m, _)| m.max_seq) + 1;
         let wal_checked =
             vraxelith_wal::validate(&dir.join(WAL_DIR), cfg.max_record_bytes, min_next_seq)?;
+        // A directory that uses a WAL must still have it: an absent `wal/`,
+        // `SYNCED` missing or never written would otherwise start an empty
+        // WAL and lose acknowledged records that were not flushed (R-37).
+        if checked.as_ref().is_some_and(|(m, _)| m.wal_required)
+            && !matches!(
+                wal_checked.watermark,
+                vraxelith_wal::WatermarkState::Exact(_)
+            )
+        {
+            return Err(Error::Corruption(format!(
+                "{} is missing, or its {} file is missing or was never written, but \
+                 MANIFEST records that this data directory uses a WAL: acknowledged \
+                 records that were not flushed would be lost; refusing to start an empty \
+                 WAL (no file was changed)",
+                dir.join(WAL_DIR).display(),
+                vraxelith_wal::WATERMARK_FILE
+            )));
+        }
         check_wal_replayable(
             &dir.join(WAL_DIR),
             &wal_checked.segments,
             cfg.max_record_bytes,
         )?;
+        // Recovery: mutations start here.
+        create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         Manifest::remove_temp(&dir)?;
-        let (manifest, schema_upgrade) = match checked {
+        let (mut manifest, schema_upgrade) = match checked {
             Some(c) => c,
             None => {
                 let m = Manifest::new();
@@ -511,6 +534,25 @@ impl Engine {
         wcfg.min_next_seq = manifest.max_seq + 1;
         let (wal, wal_report) = Wal::open(wcfg)?;
         info.wal_truncated_bytes = wal_report.truncated_bytes;
+        // `Wal::open` returned, so the WAL and a written `SYNCED` slot are
+        // durable. Record that this directory requires them before anything
+        // is replayed or served, so before any acknowledgement. Only a fresh
+        // directory, a restored backup or one written by an older build needs
+        // this publication; a failure fails the open. A pending table schema
+        // upgrade is not persisted here (only after replay, below).
+        if !manifest.wal_required {
+            let mut next = manifest.clone();
+            next.wal_required = true;
+            next.version += 1;
+            if schema_upgrade && let Some(v) = stored_schema_version {
+                next.table_schema_version = v;
+            }
+            next.store(&dir)?;
+            manifest.wal_required = true;
+            manifest.version = next.version;
+            info.wal_required_published = true;
+        }
+        info.manifest_version = manifest.version;
 
         let engine = Arc::new_cyclic(|this| Engine {
             this: this.clone(),
@@ -1241,7 +1283,8 @@ impl Engine {
     /// Write a consistent, self-contained copy of the database to `dest`
     /// (which must not exist). All buffered data is flushed first, so the copy
     /// contains every write acknowledged before this call. The copy is a valid
-    /// data directory.
+    /// data directory without a WAL. Returns the manifest written to `dest`
+    /// (`wal_required = false`; the first open of the copy sets it).
     pub async fn backup(&self, dest: &Path) -> Result<Manifest> {
         let dest = dest.to_path_buf();
         self.run_owned(move |e| async move { e.backup_owned(&dest).await })
@@ -1266,7 +1309,10 @@ impl Engine {
             .flatten()
             .cloned()
             .collect();
-        let snapshot = manifest.clone();
+        // The copy has no WAL: its manifest must not require one. The source
+        // manifest is unchanged.
+        let mut snapshot = manifest.clone();
+        snapshot.wal_required = false;
         let src = self.cfg.data_dir.clone();
         let dest = dest.to_path_buf();
         let m = snapshot.clone();
