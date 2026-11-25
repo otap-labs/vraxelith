@@ -186,9 +186,11 @@ In `PLAN.md` order:
      half of it server ingest; no queue wait; end to end dominated by the
      200 ms batch timeout
      (`bench-results/2026-11-24-collector-transport-50k/`).
-   - **Collector rate ramp (gRPC):** 75k records/s held; 100k failed in
-     both runs. Every record was still delivered, but live segments and
-     memtables grew during the load, with one memtable-budget rejection.
+   - **Collector rate ramp (gRPC):** pre-registered verdicts 50k 1/1,
+     75k 1/2 (one marginal miss on the live-segment trend), 100k 0/2;
+     75k is not established as sustained capacity. Every record was still
+     delivered, but at 100k live segments and memtables grew during the
+     load, with one memtable-budget rejection.
      Compaction falls behind first: merges do not scale with rate, and a
      merge holds the manifest lock that flushes need
      (`bench-results/2026-11-24-collector-rate-ramp/`).

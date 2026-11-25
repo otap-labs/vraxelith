@@ -585,14 +585,15 @@ Setup:
 - pre-registered criteria for whether a rate holds during load:
   [`bench-results/2026-11-24-collector-rate-ramp/`](bench-results/2026-11-24-collector-rate-ramp/README.md).
 
-**Highest tested rate that held: 75k records/s. 100k failed in both runs.
-Server compaction fell behind first.**
+**Pre-registered verdicts: 50k passed 1/1, 75k passed 1/2 (one marginal
+miss on the live-segment trend), 100k passed 0/2. This does not establish
+75k as sustained capacity. Server compaction fell behind first.**
 
-| Rate | Runs: verdict | Live segments, max in last load quarter | Peak memtables (hard limit 1.07 GB) | Rejections / retries | Ack -> queryable p50 / p99 | Peak RSS server / Collector |
+| Rate | Runs passed: verdicts | Live segments, max in last load quarter | Peak memtables (hard limit 1.07 GB) | Rejections / retries | Ack -> queryable p50 / p99 | Peak RSS server / Collector |
 |---|---|---|---|---|---|---|
-| 50k | 1: pass (control) | 42 | 0.44 GB | 0 / 0 | 226 / 321 ms | 3.9 GB / 168 MB |
-| 75k | 2: pass; pass except segment trend 1.78 vs control 1.76 per min | 46-48 | 0.60-0.69 GB | 0 / 0 | 243-247 / 330-436 ms | 4.2-4.9 GB / 201 MB |
-| 100k | 2: fail; fail | 76-97 | 0.91-1.06 GB | 1 / 1 (r100k-1) | 158-225 / 305-313 ms | 6.8-7.9 GB / 221 MB |
+| 50k | 1/1: pass (control) | 42 | 0.44 GB | 0 / 0 | 226 / 321 ms | 3.9 GB / 168 MB |
+| 75k | 1/2: pass; fail (segment trend 1.78 vs control 1.76 per min, all else held) | 46-48 | 0.60-0.69 GB | 0 / 0 | 243-247 / 330-436 ms | 4.2-4.9 GB / 201 MB |
+| 100k | 0/2: fail; fail | 76-97 | 0.91-1.06 GB | 1 / 1 (r100k-1) | 158-225 / 305-313 ms | 6.8-7.9 GB / 221 MB |
 
 - **Delivery:** every run delivered and reconciled every record per signal.
   Backlog at the end of the load was under 1 s of offered records, and the
