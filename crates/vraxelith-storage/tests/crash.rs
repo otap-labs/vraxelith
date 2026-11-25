@@ -1394,3 +1394,105 @@ fn flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors() {
     fail::remove("wal-wait-before-sleep");
     fail::remove("wal-write");
 }
+
+/// RISKS R-37, remaining case: the whole `wal/` directory is lost. A write is
+/// acknowledged under `sync = always` and not flushed (no segment holds it),
+/// the engine is closed without flushing, and `wal/` is removed. Startup
+/// must refuse with a corruption error and change nothing. Today it opens
+/// an empty WAL and the acknowledged rows are silently gone.
+#[test]
+#[ignore = "R-37: fails until the manifest records that a WAL is required (design review)"]
+fn lost_wal_directory_with_acknowledged_unflushed_rows_is_refused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let cfg = config(d.path());
+    assert_eq!(cfg.wal_sync, vraxelith_wal::SyncPolicy::Always);
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    {
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let r = synth::logs_request(1, 1, 50, BASE, 1_000);
+        model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+        let out = rt
+            .block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+            .unwrap();
+        assert_eq!(out.accepted, 50);
+        // Acknowledged (synced) but not flushed.
+        assert!(engine.stats().wal_committed_seq >= out.seq.unwrap());
+        assert_eq!((engine.stats().flushes, engine.stats().segments), (0, 0));
+        model.check(&engine);
+        drop(engine); // close without flushing
+    }
+    assert!(!tree(d.path()).keys().any(|k| k.starts_with("segments/")));
+    assert!(wal_seqs(d.path()).contains(&1));
+    std::fs::remove_dir_all(d.path().join("wal")).unwrap();
+    let before = tree(d.path());
+    for attempt in 1..=2 {
+        match rt.block_on(Engine::open(cfg.clone())) {
+            Err(Error::Corruption(_))
+            | Err(Error::Wal(vraxelith_wal::WalError::Corruption { .. })) => {}
+            Err(e) => panic!("attempt {attempt}: unexpected error {e}"),
+            Ok((engine, info)) => {
+                let got = stream_rows(&engine, &key).len();
+                panic!(
+                    "attempt {attempt}: opened ({} WAL records replayed) with {got} of 50 \
+                     acknowledged rows",
+                    info.wal_records_replayed
+                )
+            }
+        }
+        assert_eq!(tree(d.path()), before, "attempt {attempt} changed files");
+        assert!(!d.path().join("wal").exists());
+    }
+}
+
+/// Control: a backup made by `Engine::backup` legitimately has no `wal/`
+/// (everything acknowledged was flushed into it). Restoring it (opening a
+/// copy as a data directory) must succeed with every acknowledged row, and
+/// a restored database then accepts new writes that survive a restart.
+#[test]
+fn restored_backup_without_wal_opens_with_every_row() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(async {
+        ingest_some(&engine, &mut model, 1, 4).await;
+        engine.flush(true).await.unwrap();
+        // More rows only in the WAL and memtables when the backup starts.
+        ingest_some(&engine, &mut model, 2, 3).await;
+    });
+    let backup = d.path().join("backup");
+    rt.block_on(engine.backup(&backup)).unwrap();
+    assert!(backup.join("MANIFEST").exists());
+    assert!(!backup.join("wal").exists(), "a backup has no WAL");
+    drop(engine);
+
+    let restored = d.path().join("restored");
+    copy_tree(&backup, &restored);
+    let (engine, info) = rt.block_on(Engine::open(config(&restored))).unwrap();
+    assert_eq!(info.wal_records_replayed, 0);
+    model.check(&engine);
+    assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+    // The restored database accepts a new write, and it survives a restart.
+    rt.block_on(ingest_some(&engine, &mut model, 3, 1));
+    drop(engine);
+    let (engine, info) = rt.block_on(Engine::open(config(&restored))).unwrap();
+    assert_eq!(info.wal_records_replayed, 1);
+    model.check(&engine);
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), dst).unwrap();
+        }
+    }
+}

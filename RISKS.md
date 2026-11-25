@@ -863,7 +863,13 @@ Short form. Full description and mitigation for each risk are in
 - **Still open:** loss of the **whole `wal/` directory** (every segment and
   `SYNCED`) still reads as an empty WAL, and acknowledged records above
   `manifest.max_seq` are lost silently. Detecting it needs a record outside
-  `wal/` (for example in the manifest). Missing or truncated segment files
+  `wal/` (for example in the manifest). Reproduced on `ceb07b3`
+  (`tests/crash.rs`, `#[ignore]` until fixed):
+  `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused` opens
+  with 0 of 50 acknowledged rows; the control
+  `restored_backup_without_wal_opens_with_every_row` (a real
+  `Engine::backup`, which has no `wal/`) passes. Proposed fix, under design
+  review: `docs/design/wal-required-record.md`. Missing or truncated segment files
   that the manifest references are already refused (size check at
   startup).
 
