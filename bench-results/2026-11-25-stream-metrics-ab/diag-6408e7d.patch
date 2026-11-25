@@ -1,0 +1,1082 @@
+diff --git a/crates/vraxelith-query/tests/metrics_merge_diag.rs b/crates/vraxelith-query/tests/metrics_merge_diag.rs
+new file mode 100644
+index 0000000..5f6e3ce
+--- /dev/null
++++ b/crates/vraxelith-query/tests/metrics_merge_diag.rs
+@@ -0,0 +1,743 @@
++//! DIAGNOSTIC (streaming metrics A/B, not production tests): metric query
++//! semantics through actual compacted segments, on low-duplication data.
++//!
++//! Every fixture of `docs/design/metrics-semantics.md` (each under its own
++//! metric name) and a large low-duplication bulk set (many series, varied
++//! attribute types, counters with resets, gauges with markers, histograms
++//! with several bucket layouts) are ingested into one tenant, spread over
++//! four flushed level-0 segments of one partition. Points with identical
++//! sort keys `(metric_name, series_id, timestamp)` and different payloads,
++//! and exact duplicates, are placed in different input segments.
++//!
++//! The level-0 metrics inputs are copied to `$VRX_MERGE_DIAG_OUT/capture`
++//! (for `merge_probe`), then `Engine::compact` merges them: with the
++//! in-memory path, or with the streaming path when
++//! `VRAXELITH_DIAG_STREAM_METRICS=1`. The test checks that only compacted
++//! segments remain (no memtable rows), that the expected merge path ran
++//! (from `VRAXELITH_DIAG_EVENTS`), and every documented answer, through the
++//! reference SQL read from the document.
++
++use std::sync::Arc;
++
++use arrow::array::{AsArray, RecordBatch};
++use arrow::datatypes::{Decimal128Type, Float64Type};
++use arrow::util::display::array_value_to_string;
++use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
++use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
++use opentelemetry_proto::tonic::metrics::v1::{
++    AggregationTemporality, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint,
++    ResourceMetrics, ScopeMetrics, Sum, metric::Data, number_data_point,
++};
++use opentelemetry_proto::tonic::resource::v1::Resource;
++use vraxelith_model::Signal;
++use vraxelith_model::synth::kv_str;
++use vraxelith_query::{QueryConfig, QueryEngine};
++use vraxelith_storage::{Engine, EngineConfig, Manifest, OtlpRequest};
++
++const T: u64 = 1_700_000_000_000_000_000;
++const SEC: u64 = 1_000_000_000;
++const DELTA: i32 = AggregationTemporality::Delta as i32;
++const CUMULATIVE: i32 = AggregationTemporality::Cumulative as i32;
++const TENANT: &str = "t";
++const SEGMENTS: usize = 4;
++/// Bulk series multiplier: about 107,000 points per unit.
++const SCALE: u64 = 10;
++
++fn doc_query(name: &str, metric: &str, from_s: u64, to_s: u64) -> String {
++    let path = concat!(
++        env!("CARGO_MANIFEST_DIR"),
++        "/../../docs/design/metrics-semantics.md"
++    );
++    let doc = std::fs::read_to_string(path).unwrap();
++    let marker = format!("<!-- query: {name} -->\n```sql\n");
++    let start = doc
++        .find(&marker)
++        .unwrap_or_else(|| panic!("no query {name}"))
++        + marker.len();
++    let len = doc[start..].find("```").unwrap();
++    doc[start..start + len]
++        .replace("$metric", metric)
++        .replace("$from", &(T + from_s * SEC).to_string())
++        .replace("$to", &(T + to_s * SEC).to_string())
++}
++
++type Pt = (Option<u64>, u64, Option<i64>);
++
++fn number_points(attrs: &[KeyValue], points: &[Pt]) -> Vec<NumberDataPoint> {
++    points
++        .iter()
++        .map(|&(start, t, v)| NumberDataPoint {
++            attributes: attrs.to_vec(),
++            start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
++            time_unix_nano: T + t * SEC,
++            value: v.map(number_data_point::Value::AsInt),
++            flags: u32::from(v.is_none()),
++            ..Default::default()
++        })
++        .collect()
++}
++
++fn metric(name: &str, data: Data) -> Metric {
++    Metric {
++        name: name.into(),
++        data: Some(data),
++        ..Default::default()
++    }
++}
++
++fn request(service: &str, metrics: Vec<Metric>) -> OtlpRequest {
++    request_res(vec![kv_str("service.name", service)], metrics)
++}
++
++fn request_res(resource: Vec<KeyValue>, metrics: Vec<Metric>) -> OtlpRequest {
++    OtlpRequest::Metrics(ExportMetricsServiceRequest {
++        resource_metrics: vec![ResourceMetrics {
++            resource: Some(Resource {
++                attributes: resource,
++                ..Default::default()
++            }),
++            scope_metrics: vec![ScopeMetrics {
++                metrics,
++                ..Default::default()
++            }],
++            ..Default::default()
++        }],
++    })
++}
++
++fn sum_req(service: &str, name: &str, temporality: i32, points: &[Pt]) -> OtlpRequest {
++    sum_req_points(service, name, temporality, number_points(&[], points))
++}
++
++fn sum_req_values(
++    service: &str,
++    name: &str,
++    temporality: i32,
++    points: &[(Option<u64>, u64, number_data_point::Value)],
++) -> OtlpRequest {
++    let data_points = points
++        .iter()
++        .map(|&(start, t, v)| NumberDataPoint {
++            start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
++            time_unix_nano: T + t * SEC,
++            value: Some(v),
++            ..Default::default()
++        })
++        .collect();
++    sum_req_points(service, name, temporality, data_points)
++}
++
++fn sum_req_points(
++    service: &str,
++    name: &str,
++    temporality: i32,
++    data_points: Vec<NumberDataPoint>,
++) -> OtlpRequest {
++    let data = Data::Sum(Sum {
++        data_points,
++        aggregation_temporality: temporality,
++        is_monotonic: true,
++    });
++    request(service, vec![metric(name, data)])
++}
++
++type HistPt = (
++    &'static str,
++    i32,
++    Option<u64>,
++    u64,
++    &'static [f64],
++    [u64; 3],
++    f64,
++);
++const B10: &[f64] = &[10.0, 100.0];
++const B5: &[f64] = &[5.0, 50.0];
++const B20: &[f64] = &[20.0, 200.0];
++
++fn hist_req(name: &str, p: &HistPt) -> OtlpRequest {
++    let &(route, temporality, start, t, bounds, buckets, sum) = p;
++    let dp = HistogramDataPoint {
++        attributes: vec![kv_str("route", route)],
++        start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
++        time_unix_nano: T + t * SEC,
++        count: buckets.iter().sum(),
++        sum: Some(sum),
++        bucket_counts: buckets.to_vec(),
++        explicit_bounds: bounds.to_vec(),
++        ..Default::default()
++    };
++    let h = Data::Histogram(Histogram {
++        data_points: vec![dp],
++        aggregation_temporality: temporality,
++    });
++    request("api", vec![metric(name, h)])
++}
++
++/// Requests per input segment, ingested and flushed in segment order.
++struct Plan {
++    segs: Vec<Vec<OtlpRequest>>,
++}
++
++impl Plan {
++    fn add(&mut self, seg: usize, r: OtlpRequest) {
++        self.segs[seg].push(r);
++    }
++}
++
++const CUMULATIVE_WITH_RESET: [Pt; 5] = [
++    (Some(0), 10, Some(10)),
++    (Some(0), 20, Some(25)),
++    (Some(0), 30, Some(40)),
++    (Some(35), 40, Some(5)),
++    (Some(35), 50, Some(12)),
++];
++const DELTA_SERIES: [Pt; 3] = [
++    (Some(0), 10, Some(3)),
++    (Some(10), 20, Some(4)),
++    (Some(20), 30, Some(5)),
++];
++const BIG: i64 = 9_007_199_254_740_992;
++
++fn without_time(points: &[Pt], t: u64) -> Vec<Pt> {
++    points.iter().copied().filter(|p| p.1 != t).collect()
++}
++
++/// The documented fixtures, each under its own metric name, with points of
++/// one series spread over different input segments.
++fn fixtures(plan: &mut Plan) {
++    use number_data_point::Value::{AsDouble, AsInt};
++    // Reset: the run before the reset in segment 0, the rest in segment 2.
++    let (before, after) = CUMULATIVE_WITH_RESET.split_at(3);
++    plan.add(0, sum_req("api", "c_reset", CUMULATIVE, before));
++    plan.add(2, sum_req("api", "c_reset", CUMULATIVE, after));
++    for (i, p) in DELTA_SERIES.iter().enumerate() {
++        plan.add(i % SEGMENTS, sum_req("worker", "d_delta", DELTA, &[*p]));
++    }
++    let legacy = [
++        (None, 10, Some(100)),
++        (None, 20, Some(130)),
++        (None, 30, Some(20)),
++        (None, 40, Some(50)),
++    ];
++    for (i, p) in legacy.iter().enumerate() {
++        plan.add(3 - i, sum_req("legacy", "l_legacy", CUMULATIVE, &[*p]));
++    }
++    for (i, &(start, t, v)) in CUMULATIVE_WITH_RESET.iter().enumerate() {
++        let p = [(start, t, AsDouble(v.unwrap() as f64 + 0.5))];
++        plan.add(i % SEGMENTS, sum_req_values("api", "f_double", CUMULATIVE, &p));
++    }
++    plan.add(1, sum_req_values("api", "x_mixed", CUMULATIVE, &[(Some(0), 10, AsInt(10))]));
++    plan.add(3, sum_req_values("api", "x_mixed", CUMULATIVE, &[(Some(0), 20, AsDouble(25.5))]));
++    // Mixed temporalities.
++    plan.add(0, sum_req("api", "t_mixed", CUMULATIVE, &CUMULATIVE_WITH_RESET));
++    plan.add(3, sum_req("worker", "t_mixed", DELTA, &DELTA_SERIES));
++    // Gaps.
++    plan.add(1, sum_req("api", "g_cum", CUMULATIVE, &without_time(&CUMULATIVE_WITH_RESET, 20)));
++    plan.add(2, sum_req("worker", "g_delta", DELTA, &without_time(&DELTA_SERIES, 20)));
++    // Retries: every request sent twice, the copies in different segments.
++    for seg in [0, 2] {
++        plan.add(seg, sum_req("api", "r_retry", CUMULATIVE, &CUMULATIVE_WITH_RESET));
++        plan.add(seg + 1, sum_req("worker", "r_retry", DELTA, &DELTA_SERIES));
++        plan.add(seg, sum_req("api", "r_conflict", CUMULATIVE, &CUMULATIVE_WITH_RESET));
++        plan.add(seg + 1, sum_req("worker", "r_conflict", DELTA, &DELTA_SERIES));
++    }
++    // A conflicting value for the delta point (10, 20]: same sort key as the
++    // retried copies (segments 1 and 3), different payload, in segment 0.
++    plan.add(0, sum_req("worker", "r_conflict", DELTA, &[(Some(10), 20, Some(99))]));
++    // Arrival order: newest first, one point per request and segment.
++    for (i, p) in CUMULATIVE_WITH_RESET.iter().rev().enumerate() {
++        plan.add(i % SEGMENTS, sum_req("api", "o_order", CUMULATIVE, &[*p]));
++    }
++    // Overlapping writers, each writer in its own segment.
++    let a = [(Some(0), 10, Some(10)), (Some(0), 30, Some(20)), (Some(0), 50, Some(30))];
++    let b = [(Some(5), 20, Some(4)), (Some(5), 40, Some(8))];
++    plan.add(0, sum_req("api", "w_cum", CUMULATIVE, &a));
++    plan.add(3, sum_req("api", "w_cum", CUMULATIVE, &b));
++    let a = [(Some(0), 10, Some(10)), (Some(0), 30, Some(20))];
++    let b = [(Some(0), 20, Some(4))];
++    plan.add(1, sum_req("api", "w_same", CUMULATIVE, &a));
++    plan.add(2, sum_req("api", "w_same", CUMULATIVE, &b));
++    let a = [(Some(0), 10, Some(3)), (Some(10), 20, Some(4))];
++    let b = [(Some(5), 15, Some(2))];
++    plan.add(2, sum_req("worker", "w_delta", DELTA, &a));
++    plan.add(1, sum_req("worker", "w_delta", DELTA, &b));
++    // Gauge with markers; series e's value and marker share a timestamp (same
++    // sort key, different payload) and sit in different segments.
++    let series: [(&str, &[Pt], usize); 6] = [
++        ("a", &[(None, 100, Some(9)), (None, 540, Some(7))], 0),
++        ("b", &[(None, 200, Some(100))], 1),
++        ("c", &[(None, 480, Some(50)), (None, 570, None)], 2),
++        ("d", &[(None, 590, Some(4)), (None, 600, Some(6))], 3),
++        ("e", &[(None, 590, Some(3))], 0),
++        ("e", &[(None, 590, None)], 3),
++    ];
++    for (queue, pts, seg) in series {
++        let g = metric(
++            "queue_depth_g",
++            Data::Gauge(Gauge {
++                data_points: number_points(&[kv_str("queue", queue)], pts),
++            }),
++        );
++        plan.add(seg, request("broker", vec![g]));
++    }
++    // Histograms, one point per request, spread over the segments.
++    let hist: [HistPt; 9] = [
++        ("/a", DELTA, Some(0), 10, B10, [1, 2, 0], 60.0),
++        ("/a", DELTA, Some(10), 20, B10, [0, 1, 1], 170.0),
++        ("/b", DELTA, Some(0), 10, B10, [2, 0, 0], 8.0),
++        ("/c", CUMULATIVE, Some(0), 10, B10, [1, 0, 0], 5.0),
++        ("/c", CUMULATIVE, Some(0), 20, B10, [1, 1, 0], 55.0),
++        ("/c", CUMULATIVE, Some(25), 30, B10, [0, 1, 0], 40.0),
++        ("/d", DELTA, Some(0), 10, B5, [0, 3, 1], 300.0),
++        ("/e", CUMULATIVE, None, 10, B10, [2, 0, 0], 10.0),
++        ("/e", CUMULATIVE, None, 20, B10, [1, 0, 0], 3.0),
++    ];
++    for (i, p) in hist.iter().enumerate() {
++        plan.add((i * 3) % SEGMENTS, hist_req("latency_h", p));
++    }
++    let bounds: [HistPt; 3] = [
++        ("/f", CUMULATIVE, Some(0), 10, B10, [1, 0, 0], 5.0),
++        ("/f", CUMULATIVE, Some(0), 20, B20, [2, 1, 0], 60.0),
++        ("/f", CUMULATIVE, Some(0), 30, B20, [3, 2, 1], 400.0),
++    ];
++    for (i, p) in bounds.iter().enumerate() {
++        plan.add(3 - i, hist_req("latency_b", p));
++    }
++    // Integer precision.
++    plan.add(0, sum_req("api", "p_prec", CUMULATIVE, &[(Some(0), 10, Some(BIG))]));
++    plan.add(2, sum_req("api", "p_prec", CUMULATIVE, &[(Some(0), 20, Some(BIG + 1))]));
++    plan.add(1, sum_req("api", "p_conflict", CUMULATIVE, &[(Some(0), 10, Some(BIG))]));
++    plan.add(3, sum_req("api", "p_conflict", CUMULATIVE, &[(Some(0), 10, Some(BIG + 1))]));
++    plan.add(0, sum_req("worker", "p_big", DELTA, &[(Some(0), 10, Some(1 << 62))]));
++    plan.add(3, sum_req("worker", "p_big", DELTA, &[(Some(10), 20, Some(1 << 62))]));
++    plan.add(2, sum_req("api", "p_dec", CUMULATIVE, &[(Some(0), 10, Some(BIG + 1))]));
++    plan.add(1, sum_req("api", "p_dec", CUMULATIVE, &[(Some(0), 20, Some(BIG))]));
++}
++
++struct Rng(u64);
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
++        let mut z = self.0;
++        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
++        z ^ (z >> 31)
++    }
++    fn below(&mut self, n: u64) -> u64 {
++        self.next() % n
++    }
++    fn word(&mut self, len: usize) -> String {
++        (0..len)
++            .map(|_| (b'a' + self.below(26) as u8) as char)
++            .collect()
++    }
++}
++
++fn kv(key: &str, v: any_value::Value) -> KeyValue {
++    KeyValue {
++        key: key.into(),
++        value: Some(AnyValue { value: Some(v) }),
++        ..Default::default()
++    }
++}
++
++/// Low-duplication bulk: 64 services x 3 metric kinds x 4 names, about
++/// 4,000 x `SCALE` series with varied attribute types, 25-35 points each over 40
++/// minutes, split by time into the four segments (each segment also gets
++/// some points of every other quarter, so inputs overlap in time). For
++/// metric names 0 and 1, about 1% of points get a second point with the
++/// same sort key and a different value in another segment; for every name,
++/// about 1% are re-sent unchanged into another segment. Returns the number of points.
++fn bulk(plan: &mut Plan, rng: &mut Rng) -> u64 {
++    use any_value::Value::{BoolValue, DoubleValue, IntValue, StringValue};
++    let layouts: [&[f64]; 3] = [&[1.0, 5.0, 25.0], &[10.0, 100.0, 1000.0], &[0.5, 2.0, 8.0]];
++    let mut n = 0u64;
++    for svc in 0..64 {
++        let resource = vec![
++            kv_str("service.name", &format!("svc-{svc}")),
++            kv_str("host.name", &format!("host-{}", rng.word(6))),
++            kv("process.pid", IntValue(rng.below(60_000) as i64)),
++        ];
++        for kind in 0..3 {
++            for name in 0..4 {
++                let mname = format!("bulk_{}_{name}", ["counter", "gauge", "hist"][kind]);
++                let mut by_seg: Vec<Vec<Metric>> = (0..SEGMENTS).map(|_| Vec::new()).collect();
++                for _series in 0..(rng.below(4) + 3) * SCALE {
++                    let attrs = vec![
++                        kv_str("route", &format!("/r/{}", rng.word(5))),
++                        kv("status", IntValue([200, 201, 404, 500][rng.below(4) as usize])),
++                        kv("ratio", DoubleValue(rng.below(1000) as f64 / 7.0)),
++                        kv("cached", BoolValue(rng.below(2) == 0)),
++                        kv("pod", StringValue(rng.word(12))),
++                    ];
++                    let points = 25 + rng.below(11);
++                    let temporality = if rng.below(4) == 0 { DELTA } else { CUMULATIVE };
++                    let layout = layouts[rng.below(3) as usize];
++                    let mut start = rng.below(30);
++                    let mut total = rng.below(1000);
++                    let mut hist_buckets = vec![0u64; layout.len() + 1];
++                    let mut hist_sum = 0.0;
++                    for p in 0..points {
++                        let t = 60 + p * 2400 / points + rng.below(30);
++                        let seg = if rng.below(10) == 0 {
++                            rng.below(SEGMENTS as u64) as usize
++                        } else {
++                            (p * SEGMENTS as u64 / points) as usize
++                        };
++                        if kind == 0 && temporality == CUMULATIVE && rng.below(40) == 0 {
++                            start = t - 1;
++                            total = 0;
++                        }
++                        let inc = rng.below(500);
++                        total += inc;
++                        if kind == 2 {
++                            if temporality == DELTA {
++                                hist_buckets.iter_mut().for_each(|c| *c = 0);
++                                hist_sum = 0.0;
++                            }
++                            for _ in 0..(inc % 7 + 1) {
++                                let i = rng.below(hist_buckets.len() as u64) as usize;
++                                hist_buckets[i] += 1;
++                                hist_sum += rng.below(2000) as f64 / 3.0;
++                            }
++                        }
++                        let emit = |seg: usize, value_shift: i64, by_seg: &mut Vec<Vec<Metric>>| {
++                            let data = match kind {
++                                0 => {
++                                    let v = if temporality == DELTA { inc } else { total } as i64 + value_shift;
++                                    let value = if name % 2 == 0 {
++                                        number_data_point::Value::AsInt(v)
++                                    } else {
++                                        number_data_point::Value::AsDouble(v as f64 + 0.25)
++                                    };
++                                    Data::Sum(Sum {
++                                        data_points: vec![NumberDataPoint {
++                                            attributes: attrs.clone(),
++                                            start_time_unix_nano: T + (if temporality == DELTA { t - 1 } else { start }) * SEC,
++                                            time_unix_nano: T + t * SEC,
++                                            value: Some(value),
++                                            ..Default::default()
++                                        }],
++                                        aggregation_temporality: temporality,
++                                        is_monotonic: true,
++                                    })
++                                }
++                                1 => {
++                                    let marker = value_shift == 0 && p == points - 1 && name == 3;
++                                    Data::Gauge(Gauge {
++                                        data_points: vec![NumberDataPoint {
++                                            attributes: attrs.clone(),
++                                            time_unix_nano: T + t * SEC,
++                                            value: (!marker).then_some(number_data_point::Value::AsDouble(
++                                                (total as f64).sin() * 100.0 + value_shift as f64,
++                                            )),
++                                            flags: u32::from(marker),
++                                            ..Default::default()
++                                        }],
++                                    })
++                                }
++                                _ => {
++                                    let mut b = hist_buckets.clone();
++                                    let i = (inc as usize) % b.len();
++                                    b[i] += value_shift as u64;
++                                    Data::Histogram(Histogram {
++                                        data_points: vec![HistogramDataPoint {
++                                            attributes: attrs.clone(),
++                                            start_time_unix_nano: T + (if temporality == DELTA { t - 1 } else { start }) * SEC,
++                                            time_unix_nano: T + t * SEC,
++                                            count: b.iter().sum(),
++                                            sum: Some(hist_sum + value_shift as f64),
++                                            bucket_counts: b,
++                                            explicit_bounds: layout.to_vec(),
++                                            min: Some(0.1),
++                                            max: Some(hist_sum.max(1.0)),
++                                            ..Default::default()
++                                        }],
++                                        aggregation_temporality: temporality,
++                                    })
++                                }
++                            };
++                            by_seg[seg].push(metric(&mname, data));
++                        };
++                        emit(seg, 0, &mut by_seg);
++                        n += 1;
++                        let other = (seg + 1 + rng.below(SEGMENTS as u64 - 1) as usize) % SEGMENTS;
++                        match rng.below(100) {
++                            // Conflicting payloads only for names 0 and 1:
++                            // names 2 and 3 must answer identically in both
++                            // arms; 0 and 1 hold documented-undefined
++                            // conflicts whose answers may depend on order.
++                            0 if name < 2 => {
++                                emit(other, 1 + rng.below(9) as i64, &mut by_seg);
++                                n += 1;
++                            }
++                            1 => {
++                                emit(other, 0, &mut by_seg);
++                                n += 1;
++                            }
++                            _ => {}
++                        }
++                    }
++                }
++                for (seg, metrics) in by_seg.into_iter().enumerate() {
++                    for chunk in metrics.chunks(500) {
++                        plan.add(seg, request_res(resource.clone(), chunk.to_vec()));
++                    }
++                }
++            }
++        }
++    }
++    n
++}
++
++fn rt() -> tokio::runtime::Runtime {
++    tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(4)
++        .enable_all()
++        .build()
++        .unwrap()
++}
++
++async fn rows(q: &QueryEngine, name: &str, metric: &str, from_s: u64, to_s: u64) -> Vec<String> {
++    let batches: Vec<RecordBatch> = q
++        .sql(TENANT, &doc_query(name, metric, from_s, to_s))
++        .await
++        .unwrap();
++    let mut out = Vec::new();
++    for b in &batches {
++        for i in 0..b.num_rows() {
++            let cells: Vec<String> = b
++                .columns()
++                .iter()
++                .map(|c| array_value_to_string(c, i).unwrap())
++                .collect();
++            out.push(cells.join("|"));
++        }
++    }
++    out
++}
++
++async fn scalar(q: &QueryEngine, name: &str, metric: &str, from_s: u64, to_s: u64) -> f64 {
++    let batches = q
++        .sql(TENANT, &doc_query(name, metric, from_s, to_s))
++        .await
++        .unwrap();
++    let b = batches.iter().find(|b| b.num_rows() == 1).unwrap();
++    b.column(0).as_primitive::<Float64Type>().value(0)
++}
++
++async fn increase(q: &QueryEngine, metric: &str, from_s: u64, to_s: u64) -> (i128, f64) {
++    let batches = q
++        .sql(TENANT, &doc_query("sum-increase", metric, from_s, to_s))
++        .await
++        .unwrap();
++    let b = batches.iter().find(|b| b.num_rows() == 1).unwrap();
++    (
++        b.column(0).as_primitive::<Decimal128Type>().value(0),
++        b.column(1).as_primitive::<Float64Type>().value(0),
++    )
++}
++
++async fn overlap_kinds(q: &QueryEngine, metric: &str) -> Vec<String> {
++    rows(q, "sum-overlaps", metric, 0, 0)
++        .await
++        .into_iter()
++        .map(|r| r.rsplit('|').next().unwrap().to_string())
++        .collect()
++}
++
++fn metrics_segments(dir: &std::path::Path) -> Vec<vraxelith_storage::SegmentMeta> {
++    let m = Manifest::load(dir).unwrap().unwrap();
++    m.streams
++        .iter()
++        .filter(|(k, e)| match &e.key {
++            Some(key) => key.tenant == TENANT && key.signal() == Signal::Metrics,
++            None => k.as_str() == format!("{TENANT}/metrics"),
++        })
++        .flat_map(|(_, e)| e.segments.clone())
++        .collect()
++}
++
++#[test]
++#[ignore = "diagnostic; run with VRX_MERGE_DIAG_OUT set"]
++fn documented_answers_hold_through_compacted_low_duplication_segments() {
++    let out = std::path::PathBuf::from(std::env::var("VRX_MERGE_DIAG_OUT").unwrap());
++    let streaming = std::env::var("VRAXELITH_DIAG_STREAM_METRICS").is_ok_and(|v| v == "1");
++    let events = std::env::var("VRAXELITH_DIAG_EVENTS").expect("VRAXELITH_DIAG_EVENTS");
++    let d = tempfile::tempdir().unwrap();
++    rt().block_on(async {
++        let cfg = EngineConfig::new(d.path());
++        let (engine, _) = Engine::open(cfg).await.unwrap();
++        let engine: Arc<Engine> = engine;
++        let q = QueryEngine::new(engine.clone(), QueryConfig::default());
++
++        let mut plan = Plan {
++            segs: (0..SEGMENTS).map(|_| Vec::new()).collect(),
++        };
++        let mut rng = Rng(42);
++        let bulk_points = bulk(&mut plan, &mut rng);
++        fixtures(&mut plan);
++        for reqs in std::mem::take(&mut plan.segs) {
++            for r in reqs {
++                engine.ingest(TENANT, r).await.unwrap();
++            }
++            engine.flush(true).await.unwrap();
++        }
++
++        // Capture the level-0 inputs (for merge_probe) before compacting.
++        let inputs = metrics_segments(d.path());
++        assert!(inputs.len() >= SEGMENTS, "{} inputs", inputs.len());
++        assert!(inputs.iter().all(|s| s.level == 0));
++        let cap = out.join("capture");
++        std::fs::create_dir_all(&cap).unwrap();
++        let mut entries = Vec::new();
++        let mut input_rows = 0;
++        for s in &inputs {
++            let name = std::path::Path::new(&s.path).file_name().unwrap().to_string_lossy().to_string();
++            std::fs::copy(d.path().join(&s.path), cap.join(&name)).unwrap();
++            input_rows += s.rows;
++            entries.push(serde_json::json!({"file": name, "id": s.id, "level": s.level, "rows": s.rows,
++                "file_bytes": s.file_bytes, "crc32c": s.file_crc32c, "partition_start": s.partition_start}));
++        }
++        let bytes_in: u64 = inputs.iter().map(|s| s.file_bytes).sum();
++        std::fs::write(
++            cap.join("capture.json"),
++            serde_json::to_vec_pretty(&serde_json::json!({"stream": format!("{TENANT}/metrics"),
++                "signal": "metrics", "bytes_in": bytes_in, "output_level": 1, "inputs": entries}))
++            .unwrap(),
++        )
++        .unwrap();
++
++        let t = std::time::Instant::now();
++        let merges = engine.compact().await.unwrap();
++        let compact_s = t.elapsed().as_secs_f64();
++        let after = metrics_segments(d.path());
++        assert_eq!(after.len(), 1, "one compacted metrics segment: {after:?}");
++        assert!(after[0].level >= 1);
++        assert_eq!(after[0].rows, input_rows);
++        assert_eq!(engine.stats().memtable_bytes, 0, "queries must read compacted segments only");
++
++        // The expected merge path ran for every metrics merge.
++        let ev = std::fs::read_to_string(&events).unwrap();
++        let paths: Vec<String> = ev
++            .lines()
++            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
++            .filter(|e| e["kind"] == "merge_path" && e["signal"] == "metrics")
++            .map(|e| e["path"].as_str().unwrap().to_string())
++            .collect();
++        let want = if streaming { "streaming" } else { "in_memory" };
++        assert!(!paths.is_empty() && paths.iter().all(|p| p == want), "{paths:?}");
++
++        // Documented answers (docs/design/metrics-semantics.md).
++        assert_eq!(increase(&q, "c_reset", 0, 60).await, (52, 0.0));
++        assert_eq!(increase(&q, "c_reset", 20, 40).await, (20, 0.0));
++        assert!(overlap_kinds(&q, "c_reset").await.is_empty());
++        assert_eq!(increase(&q, "d_delta", 0, 60).await, (12, 0.0));
++        assert_eq!(increase(&q, "d_delta", 20, 40).await, (5, 0.0));
++        assert_eq!(increase(&q, "l_legacy", 0, 60).await, (80, 0.0));
++        assert_eq!(increase(&q, "f_double", 0, 60).await, (0, 53.0));
++        assert_eq!(increase(&q, "f_double", 20, 40).await, (0, 20.5));
++        assert_eq!(increase(&q, "x_mixed", 0, 60).await, (10, 15.5));
++        assert_eq!(rows(&q, "temporalities", "t_mixed", 0, 0).await, ["1|1", "2|1"]);
++        assert_eq!(increase(&q, "t_mixed", 0, 60).await, (64, 0.0));
++        assert_eq!(increase(&q, "t_mixed", 20, 40).await, (25, 0.0));
++        assert_eq!(scalar(&q, "naive-sum", "t_mixed", 0, 60).await, 104.0);
++        assert_eq!(increase(&q, "g_cum", 0, 60).await, (52, 0.0));
++        assert_eq!(increase(&q, "g_cum", 20, 40).await, (35, 0.0));
++        assert_eq!(increase(&q, "g_delta", 0, 60).await, (8, 0.0));
++        let gaps = rows(&q, "delta-gaps", "g_delta", 0, 0).await;
++        assert_eq!(gaps.len(), 1);
++        assert!(gaps[0].ends_with("|2023-11-14T22:13:30Z|2023-11-14T22:13:40Z"), "{gaps:?}");
++        assert_eq!(increase(&q, "r_retry", 0, 60).await, (64, 0.0));
++        assert_eq!(scalar(&q, "naive-sum", "r_retry", 0, 60).await, 208.0);
++        assert!(overlap_kinds(&q, "r_retry").await.is_empty());
++        // Documented: the conflict is reported (as in metrics_semantics.rs);
++        // the full list is recorded and compared between arms.
++        let r_conflict = overlap_kinds(&q, "r_conflict").await;
++        assert!(r_conflict.contains(&"conflicting values".to_string()), "{r_conflict:?}");
++        assert_eq!(increase(&q, "o_order", 0, 60).await, (52, 0.0));
++        assert_eq!(increase(&q, "o_order", 20, 40).await, (20, 0.0));
++        assert_eq!(increase(&q, "w_cum", 0, 60).await, (38, 0.0));
++        assert_eq!(
++            overlap_kinds(&q, "w_cum").await,
++            ["cumulative run starts before an earlier run ended"]
++        );
++        assert_eq!(
++            overlap_kinds(&q, "w_same").await,
++            ["cumulative value decreases within its run"]
++        );
++        assert_eq!(increase(&q, "w_delta", 0, 60).await, (9, 0.0));
++        assert_eq!(
++            overlap_kinds(&q, "w_delta").await,
++            ["delta interval overlaps the previous point"; 2]
++        );
++        assert_eq!(scalar(&q, "gauge-latest", "queue_depth_g", 300, 600).await, 13.0);
++        assert_eq!(
++            rows(&q, "histogram-buckets", "latency_h", 0, 60).await,
++            ["10,100|1|5", "10,100|2|5", "10,100|3|1", "5,50|1|0", "5,50|2|3", "5,50|3|1"]
++        );
++        assert_eq!(
++            rows(&q, "histogram-sum", "latency_h", 0, 60).await,
++            ["10,100|336.0", "5,50|300.0"]
++        );
++        assert_eq!(
++            rows(&q, "histogram-buckets", "latency_b", 0, 60).await,
++            ["10,100|1|1", "10,100|2|0", "10,100|3|0", "20,200|1|1", "20,200|2|1", "20,200|3|1"]
++        );
++        assert_eq!(
++            rows(&q, "histogram-sum", "latency_b", 0, 60).await,
++            ["10,100|5.0", "20,200|340.0"]
++        );
++        assert_eq!(
++            rows(&q, "histogram-buckets", "latency_b", 10, 20).await,
++            ["20,200|1|0", "20,200|2|0", "20,200|3|0"]
++        );
++        assert_eq!(rows(&q, "histogram-sum", "latency_b", 10, 20).await, ["20,200|0.0"]);
++        assert_eq!(increase(&q, "p_prec", 10, 60).await, (1, 0.0));
++        assert_eq!(overlap_kinds(&q, "p_conflict").await, ["conflicting values"]);
++        assert_eq!(rows(&q, "sum-increase", "p_big", 0, 60).await, ["9223372036854775808|0.0"]);
++        assert_eq!(increase(&q, "p_dec", 10, 60).await, (BIG as i128, 0.0));
++        assert_eq!(
++            overlap_kinds(&q, "p_dec").await,
++            ["cumulative value decreases within its run"]
++        );
++
++        // Reference queries over the bulk metrics: recorded for comparison
++        // between arms (no documented answer).
++        let mut bulk_answers = serde_json::Map::new();
++        for name in 0..4 {
++            let c = format!("bulk_counter_{name}");
++            let h = format!("bulk_hist_{name}");
++            let g = format!("bulk_gauge_{name}");
++            bulk_answers.insert(format!("sum-increase {c} 0..2500"), rows(&q, "sum-increase", &c, 0, 2500).await.into());
++            bulk_answers.insert(format!("sum-increase {c} 600..1800"), rows(&q, "sum-increase", &c, 600, 1800).await.into());
++            bulk_answers.insert(format!("sum-overlaps {c}"), rows(&q, "sum-overlaps", &c, 0, 0).await.into());
++            bulk_answers.insert(format!("histogram-buckets {h} 0..2500"), rows(&q, "histogram-buckets", &h, 0, 2500).await.into());
++            bulk_answers.insert(format!("histogram-sum {h} 0..2500"), rows(&q, "histogram-sum", &h, 0, 2500).await.into());
++            bulk_answers.insert(format!("gauge-latest {g} 2200..2500"), vec![scalar(&q, "gauge-latest", &g, 2200, 2500).await.to_string()].into());
++        }
++        let result = serde_json::json!({
++            "streaming_metrics": streaming,
++            "bulk_points_generated": bulk_points,
++            "inputs": inputs.len(),
++            "input_rows": input_rows,
++            "input_bytes": bytes_in,
++            "merges": merges,
++            "compact_s": compact_s,
++            "merge_paths": paths,
++            "output": {"rows": after[0].rows, "file_bytes": after[0].file_bytes,
++                "crc32c": after[0].file_crc32c, "level": after[0].level},
++            "documented_answers": "all hold",
++            "r_conflict_overlap_rows": rows(&q, "sum-overlaps", "r_conflict", 0, 0).await,
++            "p_conflict_overlap_rows": rows(&q, "sum-overlaps", "p_conflict", 0, 0).await,
++            "gauge_e_latest": rows(&q, "gauge-latest", "queue_depth_g", 589, 600).await,
++            "bulk_reference_answers": bulk_answers,
++        });
++        std::fs::write(
++            out.join("result.json"),
++            serde_json::to_vec_pretty(&result).unwrap(),
++        )
++        .unwrap();
++        engine.shutdown().await.unwrap();
++    });
++}
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index a1cb1c4..c1a0586 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -199,6 +199,8 @@ struct Memtable {
+     bytes: usize,
+     rows: usize,
+     created: Option<Instant>,
++    /// DIAGNOSTIC: when the memtable became due for flush, and why.
++    due: Option<(Instant, &'static str)>,
+ }
+ 
+ impl Memtable {
+@@ -682,6 +684,7 @@ impl Engine {
+         let added = sm.active.push(seq, batch);
+         let freeze = sm.active.bytes >= self.cfg.memtable_flush_bytes;
+         if freeze {
++            sm.active.due = Some((Instant::now(), "size"));
+             sm.freeze();
+         }
+         st.mem_bytes += added;
+@@ -857,8 +860,18 @@ impl Engine {
+     /// frozen memtable. Returns the number of segments written.
+     pub async fn flush(&self, force: bool) -> Result<usize> {
+         self.run_owned(move |e| async move {
++            let w = Instant::now();
+             let mut manifest = e.manifest.lock().await;
+-            e.flush_locked(&mut manifest, force).await
++            crate::events::record(
++                "flush_pass_start",
++                serde_json::json!({"force": force, "lock_wait_s": w.elapsed().as_secs_f64()}),
++            );
++            let r = e.flush_locked(&mut manifest, force).await;
++            crate::events::record(
++                "flush_pass_end",
++                serde_json::json!({"written": r.as_ref().ok(), "pass_s": w.elapsed().as_secs_f64()}),
++            );
++            r
+         })
+         .await
+     }
+@@ -872,6 +885,21 @@ impl Engine {
+             let mut work = Vec::new();
+             for (k, sm) in st.mem.iter_mut() {
+                 if force || self.active_due(&sm.active) {
++                    if sm.active.due.is_none() && !sm.active.is_empty() {
++                        let now = Instant::now();
++                        let aged = sm
++                            .active
++                            .created
++                            .map(|c| c + self.cfg.memtable_max_age)
++                            .filter(|d| *d <= now);
++                        sm.active.due = Some(if sm.active.bytes >= self.cfg.memtable_flush_bytes {
++                            (now, "size_late")
++                        } else if let Some(d) = aged {
++                            (d, "age")
++                        } else {
++                            (now, "forced")
++                        });
++                    }
+                     sm.freeze();
+                 }
+                 work.extend(sm.frozen.iter().map(|m| (k.clone(), m.clone())));
+@@ -895,6 +923,26 @@ impl Engine {
+         let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else {
+             return Ok(0);
+         };
++        let diag_start = Instant::now();
++        if crate::events::enabled() {
++            let (mem_bytes, frozen) = {
++                let st = self.state.read();
++                (st.mem_bytes, st.mem.values().map(|m| m.frozen.len()).sum::<usize>())
++            };
++            crate::events::record(
++                "flush_start",
++                serde_json::json!({
++                    "stream": key.to_string(),
++                    "reason": mt.due.map(|d| d.1),
++                    "due_t": mt.due.map(|d| crate::events::monotonic_of(d.0)),
++                    "delay_s": mt.due.map(|d| diag_start.saturating_duration_since(d.0).as_secs_f64()),
++                    "bytes": mt.bytes,
++                    "rows": mt.rows,
++                    "mem_bytes": mem_bytes,
++                    "frozen": frozen,
++                }),
++            );
++        }
+         // Never persist rows whose WAL record is not durable.
+         self.wal
+             .wait_committed(max_seq)
+@@ -971,6 +1019,12 @@ impl Engine {
+             .flushed_bytes
+             .fetch_add(bytes, Ordering::Relaxed);
+         tracing::debug!(stream = %key, rows, bytes, max_seq, "flushed memtable");
++        crate::events::record(
++            "flush_end",
++            serde_json::json!({"stream": key.to_string(), "rows": rows, "file_bytes": bytes,
++                "duration_s": diag_start.elapsed().as_secs_f64()}),
++        );
++        self.diag_eligible("flush");
+         Ok(1)
+     }
+ 
+@@ -1036,7 +1090,12 @@ impl Engine {
+         if !self.cfg.compaction.enabled {
+             return Ok(round);
+         }
++        let w = Instant::now();
+         let mut manifest = self.manifest.lock().await;
++        crate::events::record(
++            "compaction_round_start",
++            serde_json::json!({"lock_wait_s": w.elapsed().as_secs_f64()}),
++        );
+         loop {
+             let Some((key, inputs)) = self.pick_compaction() else {
+                 break;
+@@ -1045,12 +1104,104 @@ impl Engine {
+                 round.yielded = true;
+                 break;
+             }
+-            self.merge(&mut manifest, &key, inputs).await?;
++            let ms = Instant::now();
++            let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
++            let level = inputs.iter().map(|s| s.meta.level).max().unwrap_or(0) + 1;
++            let n_in = inputs.len();
++            let partition = inputs[0].meta.partition_start;
++            *crate::events::MERGING.lock().unwrap() = inputs.iter().map(|s| s.meta.id).collect();
++            crate::events::record(
++                "merge_start",
++                serde_json::json!({"stream": key.to_string(), "level": level, "inputs": n_in,
++                    "bytes_in": bytes_in, "partition": partition}),
++            );
++            self.diag_eligible("merge_start");
++            let r = self.merge(&mut manifest, &key, inputs).await;
++            crate::events::MERGING.lock().unwrap().clear();
++            crate::events::record(
++                "merge_end",
++                serde_json::json!({"stream": key.to_string(), "level": level, "inputs": n_in,
++                    "bytes_in": bytes_in, "ok": r.is_ok(), "duration_s": ms.elapsed().as_secs_f64()}),
++            );
++            self.diag_eligible("merge_end");
++            r?;
+             round.merges += 1;
+         }
++        crate::events::record(
++            "compaction_round_end",
++            serde_json::json!({"merges": round.merges, "yielded": round.yielded,
++                "round_s": w.elapsed().as_secs_f64()}),
++        );
+         Ok(round)
+     }
+ 
++    /// DIAGNOSTIC: work eligible for compaction under `pick_compaction`'s
++    /// rules (same grouping by stream, partition and level, `min_segments`,
++    /// oldest first, `max_input_bytes` cap, at least 2 inputs), repeating
++    /// the pick within each group as the picker would if nothing else
++    /// changed. Inputs of the merge in progress are excluded and reported
++    /// separately. Reads state only.
++    fn diag_eligible(&self, after: &str) {
++        if !crate::events::enabled() {
++            return;
++        }
++        let merging: HashSet<u64> = crate::events::MERGING.lock().unwrap().iter().copied().collect();
++        let st = self.state.read();
++        let opts = &self.cfg.compaction;
++        let (mut groups, mut picks, mut segs, mut bytes, mut max_pick) = (0u64, 0u64, 0u64, 0u64, 0u64);
++        let (mut live, mut live_bytes, mut merging_bytes) = (0u64, 0u64, 0u64);
++        let mut by_level: BTreeMap<u32, u64> = BTreeMap::new();
++        for list in st.segments.values() {
++            let mut g: BTreeMap<(i64, u32), Vec<&Arc<SegmentHandle>>> = BTreeMap::new();
++            for s in list {
++                live += 1;
++                live_bytes += s.meta.file_bytes;
++                if merging.contains(&s.meta.id) {
++                    merging_bytes += s.meta.file_bytes;
++                    continue;
++                }
++                g.entry((s.meta.partition_start, s.meta.level)).or_default().push(s);
++            }
++            for ((_, level), mut v) in g {
++                v.sort_by_key(|s| s.meta.id);
++                let mut rest: &[&Arc<SegmentHandle>] = &v;
++                let mut counted = false;
++                while rest.len() >= opts.min_segments {
++                    let (mut n, mut b) = (0usize, 0u64);
++                    for s in rest {
++                        if n > 0 && b + s.meta.file_bytes > opts.max_input_bytes {
++                            break;
++                        }
++                        b += s.meta.file_bytes;
++                        n += 1;
++                    }
++                    if n < 2 {
++                        break;
++                    }
++                    picks += 1;
++                    segs += n as u64;
++                    bytes += b;
++                    max_pick = max_pick.max(b);
++                    *by_level.entry(level).or_default() += n as u64;
++                    counted = true;
++                    rest = &rest[n..];
++                }
++                if counted {
++                    groups += 1;
++                }
++            }
++        }
++        let mem_bytes = st.mem_bytes;
++        drop(st);
++        crate::events::record(
++            "eligible",
++            serde_json::json!({"after": after, "groups": groups, "picks": picks, "segments": segs,
++                "bytes": bytes, "max_pick_bytes": max_pick, "by_level": by_level,
++                "merging_segments": merging.len(), "merging_bytes": merging_bytes,
++                "live_segments": live, "live_bytes": live_bytes, "mem_bytes": mem_bytes}),
++        );
++    }
++
+     fn pick_compaction(&self) -> Option<(StreamKey, Vec<Arc<SegmentHandle>>)> {
+         let st = self.state.read();
+         let opts = &self.cfg.compaction;
+@@ -1555,7 +1706,16 @@ pub fn merge_segment_files(
+     max_seq: u64,
+     observe: &mut dyn FnMut(MergePhase<'_>),
+ ) -> Result<SegmentMeta> {
+-    if signal != Signal::Logs {
++    // DIAGNOSTIC (streaming metrics A/B): VRAXELITH_DIAG_STREAM_METRICS=1
++    // also streams metrics merges. Spans always keep the in-memory merge.
++    let stream = signal == Signal::Logs
++        || (signal == Signal::Metrics && crate::events::stream_metrics());
++    crate::events::record(
++        "merge_path",
++        serde_json::json!({"signal": signal.table_name(),
++            "path": if stream { "streaming" } else { "in_memory" }}),
++    );
++    if !stream {
+         return merge_segment_files_in_memory(
+             dir,
+             rel_dir,
+diff --git a/crates/vraxelith-storage/src/events.rs b/crates/vraxelith-storage/src/events.rs
+new file mode 100644
+index 0000000..39d0dd1
+--- /dev/null
++++ b/crates/vraxelith-storage/src/events.rs
+@@ -0,0 +1,75 @@
++//! DIAGNOSTIC ONLY (compaction backlog at 75k): timestamped flush, merge
++//! and eligible-work events. Applied as a patch to a disposable build of
++//! fd9eadf; not production code. Nothing here changes what the engine
++//! does: it only reads state and appends to a file.
++//!
++//! `VRAXELITH_DIAG_EVENTS=PATH` appends one JSON line per event to PATH,
++//! `t` in CLOCK_MONOTONIC seconds (the generator's clock). Without the
++//! variable, nothing is recorded.
++
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++static OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
++
++fn out() -> &'static Option<Mutex<File>> {
++    OUT.get_or_init(|| {
++        std::env::var_os("VRAXELITH_DIAG_EVENTS").map(|p| {
++            Mutex::new(
++                OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(p)
++                    .expect("open VRAXELITH_DIAG_EVENTS"),
++            )
++        })
++    })
++}
++
++pub fn enabled() -> bool {
++    out().is_some()
++}
++
++pub fn monotonic_s() -> f64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: clock_gettime writes into the provided timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
++}
++
++/// Monotonic seconds of a past `Instant` (Instant uses CLOCK_MONOTONIC on
++/// Linux, so the two clocks agree).
++pub fn monotonic_of(i: Instant) -> f64 {
++    let now = Instant::now();
++    let t = monotonic_s();
++    if i <= now {
++        t - (now - i).as_secs_f64()
++    } else {
++        t + (i - now).as_secs_f64()
++    }
++}
++
++pub fn record(kind: &str, mut fields: serde_json::Value) {
++    if let Some(f) = out() {
++        if let Some(o) = fields.as_object_mut() {
++            o.insert("t".into(), monotonic_s().into());
++            o.insert("kind".into(), kind.into());
++        }
++        let _ = writeln!(f.lock().unwrap(), "{fields}");
++    }
++}
++
++/// Input segment ids of the merge in progress (excluded from eligible work).
++pub static MERGING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++/// DIAGNOSTIC (streaming metrics A/B): whether metrics compaction merges
++/// stream (`VRAXELITH_DIAG_STREAM_METRICS=1`), read once per process.
++pub fn stream_metrics() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VRAXELITH_DIAG_STREAM_METRICS").is_ok_and(|v| v == "1"))
++}
+diff --git a/crates/vraxelith-storage/src/lib.rs b/crates/vraxelith-storage/src/lib.rs
+index f18b657..17c8d88 100644
+--- a/crates/vraxelith-storage/src/lib.rs
++++ b/crates/vraxelith-storage/src/lib.rs
+@@ -15,6 +15,7 @@
+ 
+ mod engine;
+ mod error;
++pub mod events;
+ pub mod manifest;
+ pub mod payload;
+ pub mod segment;

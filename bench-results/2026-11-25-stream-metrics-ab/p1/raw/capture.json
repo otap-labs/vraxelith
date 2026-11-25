@@ -1,0 +1,107 @@
+{
+  "bytes_in": 20320065,
+  "inputs": [
+    {
+      "crc32c": 1371507442,
+      "file": "0000000000000001.parquet",
+      "file_bytes": 2320319,
+      "id": 1,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 130253
+    },
+    {
+      "crc32c": 2783611606,
+      "file": "0000000000000002.parquet",
+      "file_bytes": 2325348,
+      "id": 2,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 130274
+    },
+    {
+      "crc32c": 2580321122,
+      "file": "0000000000000003.parquet",
+      "file_bytes": 373417,
+      "id": 3,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 18410
+    },
+    {
+      "crc32c": 258055753,
+      "file": "0000000000000004.parquet",
+      "file_bytes": 2467147,
+      "id": 4,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 129886
+    },
+    {
+      "crc32c": 3785141058,
+      "file": "0000000000000005.parquet",
+      "file_bytes": 2467661,
+      "id": 5,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 130090
+    },
+    {
+      "crc32c": 2824880637,
+      "file": "0000000000000006.parquet",
+      "file_bytes": 75825,
+      "id": 6,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 2287
+    },
+    {
+      "crc32c": 2443111248,
+      "file": "0000000000000007.parquet",
+      "file_bytes": 2486519,
+      "id": 7,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 130497
+    },
+    {
+      "crc32c": 605594041,
+      "file": "0000000000000008.parquet",
+      "file_bytes": 2479008,
+      "id": 8,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 130425
+    },
+    {
+      "crc32c": 2818532051,
+      "file": "0000000000000009.parquet",
+      "file_bytes": 200626,
+      "id": 9,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 9444
+    },
+    {
+      "crc32c": 1049282233,
+      "file": "0000000000000010.parquet",
+      "file_bytes": 2619968,
+      "id": 10,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 129903
+    },
+    {
+      "crc32c": 2010958043,
+      "file": "0000000000000011.parquet",
+      "file_bytes": 2504227,
+      "id": 11,
+      "level": 0,
+      "partition_start": 1699999200000000000,
+      "rows": 123700
+    }
+  ],
+  "output_level": 1,
+  "signal": "metrics",
+  "stream": "t/metrics"
+}

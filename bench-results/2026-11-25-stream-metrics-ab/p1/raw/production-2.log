@@ -1,0 +1,9 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.36229705810547}
+decode: 0.87 s, arrow out 603 MB, live heap 0 -> 603 MB (peak 634 MB), RSS 556 MB
+concat: 0.38 s, arrow out 577 MB, live heap 603 -> 577 MB (peak 1180 MB), RSS 949 MB
+sort: 1.21 s, arrow out 640 MB, live heap 577 -> 1217 MB (peak 1221 MB), RSS 1283 MB
+write: 1.22 s, arrow out 0 MB, live heap 1217 -> 1217 MB (peak 1243 MB), RSS 1297 MB
+filter: 0.00 s, arrow out 0 MB, live heap 1217 -> 1217 MB (peak 1217 MB), RSS 1297 MB
+merge 3.76 s, peak live heap 1243 MB
+checks: length+crc true rows 1065169 (equal true) sorted true full rows equal inputs true ties 15862 groups (31725 rows, 5292 differing) filter has all None (0 ids, 0 distinct) identical to reference Some(true) keys equal None moved None
+total 3.76 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/p1/raw/production-2.json

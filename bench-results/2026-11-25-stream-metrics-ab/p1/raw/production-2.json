@@ -1,0 +1,197 @@
+{
+  "args": {
+    "capture": "/home/labhas/personal/vraxelith/.tmp/smetrics/p1-in_memory/capture",
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/p1/raw/production-2.json",
+    "scratch": "/home/labhas/personal/vraxelith/.tmp/smetrics/scratch/production-2",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/smetrics/reference.parquet",
+    "arm": "production"
+  },
+  "git_commit": "6408e7d",
+  "allocator": "glibc defaults",
+  "stream": "t/metrics",
+  "signal": "metrics",
+  "output_level": 1,
+  "inputs": [
+    {
+      "file": "0000000000000001.parquet",
+      "id": 1,
+      "level": 0,
+      "rows": 130253,
+      "file_bytes": 2320319,
+      "crc32c": 1371507442
+    },
+    {
+      "file": "0000000000000002.parquet",
+      "id": 2,
+      "level": 0,
+      "rows": 130274,
+      "file_bytes": 2325348,
+      "crc32c": 2783611606
+    },
+    {
+      "file": "0000000000000003.parquet",
+      "id": 3,
+      "level": 0,
+      "rows": 18410,
+      "file_bytes": 373417,
+      "crc32c": 2580321122
+    },
+    {
+      "file": "0000000000000004.parquet",
+      "id": 4,
+      "level": 0,
+      "rows": 129886,
+      "file_bytes": 2467147,
+      "crc32c": 258055753
+    },
+    {
+      "file": "0000000000000005.parquet",
+      "id": 5,
+      "level": 0,
+      "rows": 130090,
+      "file_bytes": 2467661,
+      "crc32c": 3785141058
+    },
+    {
+      "file": "0000000000000006.parquet",
+      "id": 6,
+      "level": 0,
+      "rows": 2287,
+      "file_bytes": 75825,
+      "crc32c": 2824880637
+    },
+    {
+      "file": "0000000000000007.parquet",
+      "id": 7,
+      "level": 0,
+      "rows": 130497,
+      "file_bytes": 2486519,
+      "crc32c": 2443111248
+    },
+    {
+      "file": "0000000000000008.parquet",
+      "id": 8,
+      "level": 0,
+      "rows": 130425,
+      "file_bytes": 2479008,
+      "crc32c": 605594041
+    },
+    {
+      "file": "0000000000000009.parquet",
+      "id": 9,
+      "level": 0,
+      "rows": 9444,
+      "file_bytes": 200626,
+      "crc32c": 2818532051
+    },
+    {
+      "file": "0000000000000010.parquet",
+      "id": 10,
+      "level": 0,
+      "rows": 129903,
+      "file_bytes": 2619968,
+      "crc32c": 1049282233
+    },
+    {
+      "file": "0000000000000011.parquet",
+      "id": 11,
+      "level": 0,
+      "rows": 123700,
+      "file_bytes": 2504227,
+      "crc32c": 2010958043
+    }
+  ],
+  "input_rows": 1065169,
+  "input_file_bytes": 20320065,
+  "output_rows": 1065169,
+  "output_file_bytes": 11835935,
+  "decoded_batches": 19,
+  "merge_function": "vraxelith_storage::merge_segment_files",
+  "arm": "production",
+  "stream_stats": null,
+  "phases": [
+    {
+      "name": "decode",
+      "seconds": 0.873959999,
+      "arrow_bytes_out": 602716952,
+      "live_heap_mb_start": 0.004919,
+      "live_heap_mb_end": 603.090155,
+      "live_heap_mb_peak": 633.744507,
+      "rss_mb_end": 556.39453125
+    },
+    {
+      "name": "concat",
+      "seconds": 0.376392159,
+      "arrow_bytes_out": 576800090,
+      "live_heap_mb_start": 603.090411,
+      "live_heap_mb_end": 576.833113,
+      "live_heap_mb_peak": 1179.912275,
+      "rss_mb_end": 949.171875
+    },
+    {
+      "name": "sort",
+      "seconds": 1.212539222,
+      "arrow_bytes_out": 639714188,
+      "live_heap_mb_start": 576.833113,
+      "live_heap_mb_end": 1216.561069,
+      "live_heap_mb_peak": 1220.821897,
+      "rss_mb_end": 1283.171875
+    },
+    {
+      "name": "write",
+      "seconds": 1.221062981,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 1216.561069,
+      "live_heap_mb_end": 1216.561189,
+      "live_heap_mb_peak": 1242.95727,
+      "rss_mb_end": 1297.03515625
+    },
+    {
+      "name": "filter",
+      "seconds": 2.8e-6,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 1216.561189,
+      "live_heap_mb_end": 1216.561189,
+      "live_heap_mb_peak": 1216.561189,
+      "rss_mb_end": 1297.03515625
+    }
+  ],
+  "checks": {
+    "output_path": "/home/labhas/personal/vraxelith/.tmp/smetrics/scratch/production-2/merged/0000000000000001.parquet",
+    "output_crc32c": 1837841846,
+    "length_and_crc_match": true,
+    "decoded_rows": 1065169,
+    "rows_equal_input": true,
+    "sorted_by": [
+      "metric_name",
+      "series_id",
+      "timestamp"
+    ],
+    "sort_order_holds": true,
+    "trace_ids_checked": 0,
+    "distinct_trace_ids": 0,
+    "trace_filter_has_all_ids": null,
+    "trace_filter_bytes": null,
+    "full_rows_equal_inputs": true,
+    "duplicate_rows": 10571,
+    "tie_groups": 15862,
+    "rows_in_tie_groups": 31725,
+    "tie_groups_with_differing_rows": 5292,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/smetrics/reference.parquet",
+    "reference_crc32c": 1837841846,
+    "identical_to_reference": true,
+    "reference_rows": null,
+    "sort_keys_equal_to_reference_row_by_row": null,
+    "rows_at_different_positions_than_reference": null
+  },
+  "total_seconds": 3.755817985,
+  "peak_live_heap_mb": 1242.95727,
+  "peak_rss_mb": 1296.9296875,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 29.36229705810547
+  },
+  "safety_stop": null
+}
