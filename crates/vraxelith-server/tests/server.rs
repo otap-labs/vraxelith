@@ -555,3 +555,114 @@ async fn otlp_http_errors_are_google_rpc_status() {
     );
     s.shutdown().await.unwrap();
 }
+
+/// Non-finite metric values through the real HTTP query endpoint. One gauge
+/// with a finite value, NaN, +Infinity, -Infinity, a no-recorded-value
+/// point (staleness marker, flags bit 0) and an integer point (whose
+/// `value_double` is a genuine SQL NULL), plus a literal NULL column.
+///
+/// JSON contract (`docs/operations.md`, "Query results as JSON"): finite
+/// floats are JSON numbers; NaN, +Infinity and -Infinity are the strings
+/// "NaN", "Infinity", "-Infinity"; SQL NULLs keep the existing behavior
+/// (the key is omitted from the row). The staleness marker is a NULL value
+/// with flags & 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_finite_metric_values_round_trip_through_the_http_query_endpoint() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric::Data,
+        number_data_point::Value,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let (server, _grpc, base) = start(d.path()).await;
+    let point = |i: u64, value: Option<Value>, flags: u32| NumberDataPoint {
+        time_unix_nano: BASE + i * 1_000_000_000,
+        value,
+        flags,
+        ..Default::default()
+    };
+    let req = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![Metric {
+                    name: "g".into(),
+                    data: Some(Data::Gauge(Gauge {
+                        data_points: vec![
+                            point(1, Some(Value::AsDouble(1.5)), 0),
+                            point(2, Some(Value::AsDouble(f64::NAN)), 0),
+                            point(3, Some(Value::AsDouble(f64::INFINITY)), 0),
+                            point(4, Some(Value::AsDouble(f64::NEG_INFINITY)), 0),
+                            point(5, None, 1), // no recorded value
+                            point(6, Some(Value::AsInt(7)), 0),
+                        ],
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let http = reqwest::Client::new();
+    let r = http
+        .post(format!("{base}/v1/metrics"))
+        .bearer_auth(ACME_INGEST)
+        .header("content-type", "application/x-protobuf")
+        .body(req.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // Raw text first: what the client actually receives.
+    let r = http
+        .post(format!("{base}/api/v1/query"))
+        .bearer_auth(ACME_QUERY)
+        .json(&serde_json::json!({ "sql":
+            "SELECT value_double, value_double IS NULL AS is_null, \
+             isnan(value_double) AS is_nan, value_int, flags, \
+             CAST(NULL AS DOUBLE) AS null_control \
+             FROM metrics WHERE metric_name = 'g' ORDER BY timestamp" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    eprintln!("HTTP /api/v1/query body: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("response is not valid JSON ({e}): {text}"));
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(v["row_count"], 6);
+    assert_eq!(rows.len(), 6);
+    let field = |i: usize, k: &str| rows[i].get(k).cloned();
+    // What the database knows: IS NULL only for the two genuine NULLs.
+    let is_null: Vec<bool> = rows
+        .iter()
+        .map(|r| r["is_null"].as_bool().unwrap())
+        .collect();
+    assert_eq!(is_null, [false, false, false, false, true, true]);
+    assert_eq!(field(1, "is_nan"), Some(true.into()));
+    // What the client receives.
+    assert_eq!(field(0, "value_double"), Some(serde_json::json!(1.5)));
+    assert_eq!(field(1, "value_double"), Some("NaN".into()));
+    assert_eq!(field(2, "value_double"), Some("Infinity".into()));
+    assert_eq!(field(3, "value_double"), Some("-Infinity".into()));
+    // Genuine SQL NULLs: key omitted, as before.
+    assert_eq!(field(4, "value_double"), None);
+    assert_eq!(field(5, "value_double"), None);
+    for r in rows {
+        assert!(r.get("null_control").is_none(), "{r}");
+    }
+    // The staleness marker is told apart from the integer point by flags
+    // (and value_int).
+    assert_eq!(field(4, "flags"), Some(1.into()));
+    assert_eq!(field(4, "value_int"), None);
+    assert_eq!(field(5, "flags"), Some(0.into()));
+    assert_eq!(field(5, "value_int"), Some(7.into()));
+    // Unrelated fields keep their JSON types.
+    for (i, r) in rows.iter().enumerate().take(4) {
+        assert_eq!(r["flags"], 0, "row {i}");
+        assert!(r.get("value_int").is_none(), "row {i}");
+    }
+    server.shutdown().await.unwrap();
+}

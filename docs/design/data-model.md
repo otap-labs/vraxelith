@@ -390,6 +390,11 @@ histogram, exponential histogram, summary):
 
 A number point without a value and **without** the flag is still rejected.
 
+Non-finite doubles (NaN, +Infinity, -Infinity) are stored as sent. The HTTP
+query endpoint returns them as the strings `"NaN"`, `"Infinity"` and
+`"-Infinity"`; SQL nulls are omitted. See `docs/operations.md`, "Query
+results as JSON".
+
 ## Validation (rejected -> OTLP partial success)
 
 **logs** - a record is rejected when:

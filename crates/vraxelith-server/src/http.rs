@@ -296,8 +296,75 @@ struct QueryBody {
     sql: String,
 }
 
+/// JSON for non-finite floats. JSON has no NaN or infinity, and the default
+/// Arrow encoder writes `null` for them, which a client cannot tell apart
+/// (or, with omitted SQL nulls, easily tell from a missing value). Contract
+/// (`docs/operations.md`, "Query results as JSON"): finite values are JSON
+/// numbers, byte for byte as before (the default encoder writes them);
+/// NaN, +Infinity and -Infinity are the strings `"NaN"`, `"Infinity"` and
+/// `"-Infinity"`; SQL nulls are unchanged (the key is omitted).
+#[derive(Debug)]
+struct NonFiniteFloatsAsStrings;
+
+enum FloatValues<'a> {
+    F16(&'a arrow::array::Float16Array),
+    F32(&'a arrow::array::Float32Array),
+    F64(&'a arrow::array::Float64Array),
+}
+
+struct NonFiniteFloatEncoder<'a> {
+    values: FloatValues<'a>,
+    /// The default encoder, used for finite values.
+    finite: arrow::json::writer::NullableEncoder<'a>,
+}
+
+impl arrow::json::Encoder for NonFiniteFloatEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        let v = match &self.values {
+            FloatValues::F16(a) => a.value(idx).to_f64(),
+            FloatValues::F32(a) => f64::from(a.value(idx)),
+            FloatValues::F64(a) => a.value(idx),
+        };
+        match v {
+            v if v.is_nan() => out.extend_from_slice(b"\"NaN\""),
+            f64::INFINITY => out.extend_from_slice(b"\"Infinity\""),
+            f64::NEG_INFINITY => out.extend_from_slice(b"\"-Infinity\""),
+            _ => self.finite.encode(idx, out),
+        }
+    }
+}
+
+impl arrow::json::EncoderFactory for NonFiniteFloatsAsStrings {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a arrow::datatypes::FieldRef,
+        array: &'a dyn arrow::array::Array,
+        _options: &'a arrow::json::EncoderOptions,
+    ) -> Result<Option<arrow::json::writer::NullableEncoder<'a>>, arrow::error::ArrowError> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{DataType, Float16Type, Float32Type, Float64Type};
+        static DEFAULT: std::sync::LazyLock<arrow::json::EncoderOptions> =
+            std::sync::LazyLock::new(arrow::json::EncoderOptions::default);
+        let values = match array.data_type() {
+            DataType::Float16 => FloatValues::F16(array.as_primitive::<Float16Type>()),
+            DataType::Float32 => FloatValues::F32(array.as_primitive::<Float32Type>()),
+            DataType::Float64 => FloatValues::F64(array.as_primitive::<Float64Type>()),
+            _ => return Ok(None),
+        };
+        // Default options: for a float array they only matter for nulls,
+        // which the writer handles from the null buffer below.
+        let finite = arrow::json::writer::make_encoder(field, array, &DEFAULT)?;
+        Ok(Some(arrow::json::writer::NullableEncoder::new(
+            Box::new(NonFiniteFloatEncoder { values, finite }),
+            array.nulls().cloned(),
+        )))
+    }
+}
+
 fn batches_to_json(batches: &[RecordBatch]) -> Result<String, arrow::error::ArrowError> {
-    let mut w = arrow::json::ArrayWriter::new(Vec::new());
+    let mut w = arrow::json::WriterBuilder::new()
+        .with_encoder_factory(Arc::new(NonFiniteFloatsAsStrings))
+        .build::<_, arrow::json::writer::JsonArray>(Vec::new());
     for b in batches {
         w.write(b)?;
     }
@@ -486,5 +553,127 @@ async fn admin_backup(State(s): S, headers: HeaderMap, body: Bytes) -> Response 
         }))
         .into_response(),
         Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Float32Array, Float64Array, Int64Array, ListArray, RecordBatch};
+    use arrow::datatypes::{DataType, Float64Type};
+
+    use super::batches_to_json;
+
+    fn batch(cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
+        RecordBatch::try_from_iter(cols).unwrap()
+    }
+
+    fn default_json(b: &RecordBatch) -> String {
+        let mut w = arrow::json::ArrayWriter::new(Vec::new());
+        w.write(b).unwrap();
+        w.finish().unwrap();
+        String::from_utf8(w.into_inner()).unwrap()
+    }
+
+    /// Finite values (all float widths, signs, magnitudes) and nulls are
+    /// written exactly as by the default encoder.
+    #[test]
+    fn finite_floats_and_nulls_are_byte_identical_to_the_default_encoder() {
+        let b = batch(vec![
+            (
+                "f64",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    Some(-0.0),
+                    Some(3.0),
+                    Some(1e21),
+                    Some(1e-7),
+                    Some(f64::MAX),
+                    Some(f64::MIN_POSITIVE),
+                    None,
+                ])) as ArrayRef,
+            ),
+            (
+                "f32",
+                Arc::new(Float32Array::from(vec![
+                    Some(0.1f32),
+                    Some(-2.5),
+                    Some(f32::MAX),
+                    Some(1e-30),
+                    None,
+                    Some(7.0),
+                    Some(0.0),
+                    Some(123456.79),
+                ])),
+            ),
+            (
+                "f16",
+                arrow::compute::cast(
+                    &Float32Array::from(vec![
+                        Some(0.5f32),
+                        None,
+                        Some(65504.0),
+                        Some(-1.0),
+                        Some(3.25),
+                        None,
+                        Some(0.0),
+                        Some(6.1035156e-5),
+                    ]),
+                    &DataType::Float16,
+                )
+                .unwrap(),
+            ),
+            (
+                "i64",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(-3),
+                    Some(0),
+                    None,
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ])),
+            ),
+        ]);
+        assert_eq!(
+            batches_to_json(std::slice::from_ref(&b)).unwrap(),
+            default_json(&b)
+        );
+    }
+
+    /// Special values become strings, also inside lists; the default encoder
+    /// wrote `null` for all three.
+    #[test]
+    fn non_finite_floats_are_strings_also_when_nested() {
+        let list = ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
+            Some(vec![
+                Some(1.0),
+                Some(f64::NAN),
+                None,
+                Some(f64::NEG_INFINITY),
+            ]),
+            None,
+        ]);
+        let b = batch(vec![
+            (
+                "v",
+                Arc::new(Float32Array::from(vec![
+                    Some(f32::INFINITY),
+                    Some(f32::NAN),
+                ])) as ArrayRef,
+            ),
+            ("l", Arc::new(list)),
+        ]);
+        assert_eq!(
+            batches_to_json(std::slice::from_ref(&b)).unwrap(),
+            r#"[{"v":"Infinity","l":[1.0,"NaN",null,"-Infinity"]},{"v":"NaN"}]"#
+        );
+        assert_eq!(
+            default_json(&b),
+            r#"[{"v":null,"l":[1.0,null,null,null]},{"v":null}]"#
+        );
     }
 }

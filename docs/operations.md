@@ -228,6 +228,31 @@ curl -s -H "authorization: Bearer $VRAXELITH_QUERY_KEY" http://localhost:4318/ap
 * Attributes are maps: `attributes['http.route']`.
 * SQL is read-only.
 
+### Query results as JSON
+
+`POST /api/v1/query` returns `{"row_count": N, "elapsed_ms": T, "rows": [...]}`,
+one JSON object per row, keyed by column name.
+
+| SQL value | JSON |
+|---|---|
+| Finite float (`DOUBLE`, `FLOAT`, `HALF`) | Number, e.g. `1.5` |
+| NaN | String `"NaN"` |
+| +Infinity | String `"Infinity"` |
+| -Infinity | String `"-Infinity"` |
+| SQL `NULL` (any type) | Key omitted from the row object |
+| Other types | Unchanged (Arrow JSON encoding) |
+
+* JSON has no NaN or infinity. Before 2026-11-24, all three were returned
+  as `null`, which a client could not tell apart.
+* The same applies to floats inside lists, maps and structs.
+* SQL still sees the original values: `value_double IS NULL` is false for
+  them, `isnan(value_double)` is true for NaN, and comparisons and
+  aggregates are unchanged.
+* A staleness marker (a no-recorded-value point) has `NULL` values, so its
+  value keys are omitted, and `flags & 1` set (`"flags": 1`). It is told
+  apart from other missing values by `flags`. For example, an integer gauge
+  point also omits `value_double`, but has `"flags": 0` and a `value_int`.
+
 ## Monitoring
 
 `GET /metrics` (admin key) exposes Prometheus text:
