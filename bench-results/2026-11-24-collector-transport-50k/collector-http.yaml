@@ -1,0 +1,56 @@
+# OpenTelemetry Collector v0.166.0 (core distribution, otelcol), pinned.
+# Identical in both arms except the exporter (OTLP/gRPC vs OTLP/HTTP
+# protobuf) below. Generator -> this Collector over OTLP/gRPC.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:24317
+        max_recv_msg_size_mib: 64
+processors:
+  batch:
+    send_batch_size: 8192
+    send_batch_max_size: 0
+    timeout: 200ms
+exporters:
+  otlp_http:
+    endpoint: http://127.0.0.1:14318
+    encoding: proto
+    compression: gzip
+    timeout: 5s
+    headers:
+      x-tenant-id: bench
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 28888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http]

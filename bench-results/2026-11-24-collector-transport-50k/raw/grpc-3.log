@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":27.198284149169922}
+fixtures queryable 72 ms after acknowledgement
+load: offered 50000/s acked 49998/s retries 0 not_sent 0 req p99 3.5 ms trace p99 35.7 ms window p99 23.5 ms server CPU 19.1 s/M acked, generator 4.3 s/M; server RSS 112 -> 1434 MB (max 3988); idle end 374 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-24-collector-transport-50k/raw/grpc-3.json

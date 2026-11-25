@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":27.411911010742188}
+fixtures queryable 75 ms after acknowledgement
+load: offered 50000/s acked 49996/s retries 0 not_sent 0 req p99 3.7 ms trace p99 34.7 ms window p99 26.1 ms server CPU 19.3 s/M acked, generator 4.3 s/M; server RSS 109 -> 852 MB (max 3818); idle end 344 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-24-collector-transport-50k/raw/http-1.json

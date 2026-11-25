@@ -177,10 +177,18 @@ In `PLAN.md` order:
    format 2 records `wal_required`; backups restore without a WAL). Not
    detected: losses before the first start after upgrading, a foreign
    `wal/` (R-37 mitigated).
-   Performance work is paused.
-   Remaining step 12
-   methodology: transport runs beyond one gRPC rate (rate ramp, OTLP/HTTP),
-   cold cache, cardinality churn, realistic data.
+   Performance work resumed after the recovery fixes:
+   - **Admission check:** no measurable cost at 50k
+     (`bench-results/2026-11-24-admission-50k/`).
+   - **Collector transport:** an OpenTelemetry Collector in front of the
+     server delivered every record at 50k over both OTLP/gRPC and
+     OTLP/HTTP protobuf, with the same CPU. Export round trip about 21 ms,
+     half of it server ingest; no queue wait; end to end dominated by the
+     200 ms batch timeout
+     (`bench-results/2026-11-24-collector-transport-50k/`).
+
+   Remaining step 12 methodology: a rate ramp (both transports), cold
+   cache, cardinality churn, realistic data.
 2. **4, PLAN step 12:** reduce the post-3B ingest regression (R-33).
    Attributed (`bench-results/2026-11-21-r33/`): the throughput loss of
    13-31% is the watermark `fdatasync` on the group-commit path. At 32

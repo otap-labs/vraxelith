@@ -552,6 +552,29 @@ session, no guard stops:
   `fdatasync` stalls.
 - **Correctness:** 0 retries and 0 query mismatches in every run.
 
+### OpenTelemetry Collector to server: OTLP/gRPC vs OTLP/HTTP, 50k (2026-11-24)
+
+Setup:
+- generator -> Collector v0.166.0 (core; OTLP/gRPC receiver, batch
+  processor 8192 / 200 ms, sending queue, gzip) -> server `fd9eadf`
+  (production defaults, `sync = always`);
+- only the Collector's exporter differs between arms;
+- three alternating pairs, 480 s load plus 120 s drain, no guard stops:
+  [`bench-results/2026-11-24-collector-transport-50k/`](bench-results/2026-11-24-collector-transport-50k/README.md).
+
+**No material difference.**
+
+| Export | Delivered (offered = Collector accepted = exported = server rows) | Retries / drops | Server CPU per M | Collector CPU per M | Export round trip mean (Collector client) | Server engine ingest mean | Queue wait | End to end p50 (probe) |
+|---|---|---|---|---|---|---|---|---|
+| OTLP/gRPC | 24.0 M records per run, all three signals | 0 / 0 | 19.1-19.5 s | 5.4-5.5 s | 21.4-22.1 ms | 11.0-11.8 ms | about 0 ms | 218-227 ms |
+| OTLP/HTTP protobuf | 24.0 M records per run, all three signals | 0 / 0 | 19.1-19.3 s | 5.4-5.5 s | 20.1-21.0 ms | 11.2-12.1 ms | about 0 ms | 231-243 ms |
+
+- **Delivery:** the queue drained within 1 s of the load ending, and query
+  results were correct.
+- **End to end:** the Collector's 200 ms batch timeout dominates.
+- **Export round trip:** about half of it is server ingest; the rest is
+  transport and decoding.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

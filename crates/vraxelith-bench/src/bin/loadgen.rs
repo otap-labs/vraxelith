@@ -13,6 +13,17 @@
 //! requests are protobuf-encoded here and decoded by the server's gRPC
 //! stack instead of being handed over as decoded structs, acknowledgements
 //! travel over HTTP/2, and queries return JSON over HTTP.
+//!
+//! With an OpenTelemetry Collector between the generator and the server
+//! (`--grpc` is then the Collector's OTLP receiver), acknowledgements come
+//! from the Collector. Options for that setup, all off by default:
+//! `--collector-pid` (CPU/RSS sampling and a safety ceiling),
+//! `--collector-metrics` / `--server-metrics` (Prometheus scrapes per
+//! sample, plus a final raw scrape), `--fixture-wait-s` (wait until the
+//! fixtures are queryable before queries start), `--probe-every-s` (one
+//! log record every N s; time from its acknowledgement until the server
+//! returns it) and `--final-counts` (row counts per table after the idle
+//! period). Offered and acknowledged records are also kept per signal.
 
 #[path = "../memstats.rs"]
 mod memstats;
@@ -90,6 +101,29 @@ struct Args {
     /// Safety stop: host MemAvailable reserve (GiB).
     #[arg(long, default_value_t = 6.0)]
     reserve_gib: f64,
+    /// Collector process id between the generator and the server.
+    #[arg(long)]
+    collector_pid: Option<u32>,
+    /// Safety stop: Collector RSS ceiling (GiB).
+    #[arg(long, default_value_t = 4.0)]
+    collector_rss_limit_gib: f64,
+    /// Collector internal Prometheus metrics URL, scraped once per sample.
+    #[arg(long)]
+    collector_metrics: Option<String>,
+    /// Server Prometheus metrics URL (`.../metrics`), scraped once per sample.
+    #[arg(long)]
+    server_metrics: Option<String>,
+    /// Wait up to this long for the fixtures to become queryable before
+    /// queries start (0: assume they are visible when acknowledged).
+    #[arg(long, default_value_t = 0)]
+    fixture_wait_s: u64,
+    /// During load, send one probe log record every N seconds and time it
+    /// from acknowledgement until a query returns it (0: off).
+    #[arg(long, default_value_t = 0)]
+    probe_every_s: u64,
+    /// After the idle period, count each table's rows on the server.
+    #[arg(long, default_value_t = false)]
+    final_counts: bool,
 }
 
 fn now_ns() -> u64 {
@@ -226,6 +260,9 @@ impl Clients {
 struct Counters {
     sent_records: AtomicU64,
     acked_records: AtomicU64,
+    /// Per signal (logs, spans, metric points): scheduled, and acknowledged.
+    offered_by_signal: [AtomicU64; 3],
+    acked_by_signal: [AtomicU64; 3],
     inflight: AtomicU64,
     retries: AtomicU64,
     not_sent_requests: AtomicU64,
@@ -287,6 +324,15 @@ struct Sample {
     generator: memstats::ProcMem,
     generator_cpu_seconds: f64,
     mem_available_gib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector: Option<memstats::ProcMem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_cpu_seconds: Option<f64>,
+    /// Latest scrapes (series -> value; histogram buckets omitted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_metrics: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_metrics: Option<std::collections::BTreeMap<String, f64>>,
 }
 
 #[derive(Serialize)]
@@ -317,6 +363,25 @@ struct Phase {
     server_rss_mb_end: f64,
     server_rss_mb_max: f64,
     generator_rss_mb_max: f64,
+    /// Logs, spans, metric points.
+    offered_records_by_signal: [u64; 3],
+    acked_records_by_signal: [u64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_cpu_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_rss_mb_max: Option<f64>,
+}
+
+/// One end-to-end probe: a single log record sent through `--grpc`.
+#[derive(Serialize, Clone)]
+struct Probe {
+    t_s: f64,
+    /// Until acknowledged by `--grpc`.
+    ack_ms: f64,
+    /// From that acknowledgement until a server query returned the record
+    /// (`None`: not seen within 60 s). Resolution: the 50 ms poll interval
+    /// plus one query.
+    visible_after_ack_ms: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -334,6 +399,55 @@ struct Report {
     ack_gaps: Vec<AckGap>,
     phases: Vec<Phase>,
     timeline: Vec<Sample>,
+    /// Time from the fixtures' acknowledgement until both fixture queries
+    /// returned them (with `--fixture-wait-s`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixture_visible_ms: Option<f64>,
+    probes: Vec<Probe>,
+    /// Rows per table after the idle period (`--final-counts`); logs and
+    /// spans include the fixtures and probes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_table_counts: Option<std::collections::BTreeMap<String, u64>>,
+    /// Raw final scrapes (with histogram buckets), after the idle period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_metrics_final: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_metrics_final: Option<String>,
+}
+
+/// Prometheus text -> series -> value, without histogram buckets.
+fn parse_prometheus(text: &str) -> std::collections::BTreeMap<String, f64> {
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .filter_map(|l| {
+            let (k, v) = l.rsplit_once(' ')?;
+            let name = k.split('{').next()?;
+            if name.ends_with("_bucket") {
+                return None;
+            }
+            Some((k.to_string(), v.parse::<f64>().ok()?))
+        })
+        .collect()
+}
+
+async fn scrape(http: &reqwest::Client, url: &str) -> Option<String> {
+    http.get(url).send().await.ok()?.text().await.ok()
+}
+
+async fn count_rows(http: &reqwest::Client, base: &str, sql: &str) -> Option<u64> {
+    http.post(format!("{base}/api/v1/query"))
+        .header("x-tenant-id", TENANT)
+        .json(&serde_json::json!({ "sql": sql }))
+        .send()
+        .await
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?
+        .get("rows")?
+        .get(0)?
+        .get("n")?
+        .as_u64()
 }
 
 fn monotonic_s() -> f64 {
@@ -426,6 +540,26 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Collector and server Prometheus scrapes, once a second.
+    type Scrape = Arc<Mutex<Option<std::collections::BTreeMap<String, f64>>>>;
+    let collector_scrape: Scrape = Arc::default();
+    let server_scrape: Scrape = Arc::default();
+    for (url, slot) in [
+        (args.collector_metrics.clone(), collector_scrape.clone()),
+        (args.server_metrics.clone(), server_scrape.clone()),
+    ] {
+        let Some(url) = url else { continue };
+        let (http, stop) = (http.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Relaxed) {
+                if let Some(t) = scrape(&http, &url).await {
+                    *slot.lock().unwrap() = Some(parse_prometheus(&t));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
     // Sampler and safety stop (own thread).
     let sampler = {
         let (c, stop, idle, aborted, reason, offered, ec, timeline) = (
@@ -439,6 +573,8 @@ async fn main() -> anyhow::Result<()> {
             timeline.clone(),
         );
         let pid = args.server_pid;
+        let (cpid, climit) = (args.collector_pid, args.collector_rss_limit_gib);
+        let (cscrape, sscrape) = (collector_scrape.clone(), server_scrape.clone());
         let every = Duration::from_millis(args.sample_ms);
         let (limit, reserve, smaps_every) =
             (args.rss_limit_gib, args.reserve_gib, args.smaps_every_s);
@@ -470,11 +606,22 @@ async fn main() -> anyhow::Result<()> {
                     generator: memstats::proc_mem(None),
                     generator_cpu_seconds: memstats::cpu_seconds_of(std::process::id()),
                     mem_available_gib: mem_available_gib(),
+                    collector: cpid.map(|p| memstats::proc_mem(Some(p))),
+                    collector_cpu_seconds: cpid.map(memstats::cpu_seconds_of),
+                    collector_metrics: cscrape.lock().unwrap().clone(),
+                    server_metrics: sscrape.lock().unwrap().clone(),
                 };
+                let collector_rss_gib = s
+                    .collector
+                    .map_or(0.0, |m| m.rss_mb * 1024.0 * 1024.0 / GIB);
                 let breach = if server.rss_mb * 1024.0 * 1024.0 / GIB > limit {
                     Some(format!(
                         "server RSS {:.1} GiB above the {limit} GiB ceiling",
                         server.rss_mb / 1024.0
+                    ))
+                } else if collector_rss_gib > climit {
+                    Some(format!(
+                        "Collector RSS {collector_rss_gib:.1} GiB above the {climit} GiB ceiling"
                     ))
                 } else if s.mem_available_gib < reserve {
                     Some(format!(
@@ -491,6 +638,10 @@ async fn main() -> anyhow::Result<()> {
                     *reason.lock().unwrap() = Some(format!("{r} (t = {:.1} s)", s.t_s));
                     // SAFETY: kill only sends a signal to the given pid.
                     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                    if let Some(cp) = cpid {
+                        // SAFETY: as above.
+                        unsafe { libc::kill(cp as i32, libc::SIGKILL) };
+                    }
                 }
                 timeline.lock().unwrap().push(s);
                 std::thread::sleep(every);
@@ -510,6 +661,114 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    let window_sql = format!(
+        "SELECT count(*) AS n FROM logs WHERE service_name = '{}' AND timestamp >= to_timestamp_nanos({}) AND timestamp < to_timestamp_nanos({})",
+        fixture.service, fixture.from_ns, fixture.to_ns
+    );
+    let mut fixture_visible_ms = None;
+    if args.fixture_wait_s > 0 {
+        let t = Instant::now();
+        let deadline = t + Duration::from_secs(args.fixture_wait_s);
+        loop {
+            let mut traces_ok = true;
+            for tid in &fixture.trace_ids {
+                let n = async {
+                    http.get(format!("{}/api/v1/traces/{tid}", args.http))
+                        .header("x-tenant-id", TENANT)
+                        .send()
+                        .await
+                        .ok()?
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()?
+                        .get("row_count")?
+                        .as_u64()
+                }
+                .await;
+                traces_ok &= n == Some(SPANS_PER_TRACE as u64);
+            }
+            let logs_ok =
+                count_rows(&http, &args.http, &window_sql).await == Some(FIXTURE_LOGS as u64);
+            if traces_ok && logs_ok {
+                fixture_visible_ms = Some(t.elapsed().as_secs_f64() * 1e3);
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "fixtures not queryable after {} s",
+                args.fixture_wait_s
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!(
+            "fixtures queryable {:.0} ms after acknowledgement",
+            fixture_visible_ms.unwrap_or(0.0)
+        );
+    }
+
+    // Probes: one log record every N s during load.
+    let probes: Arc<Mutex<Vec<Probe>>> = Arc::default();
+    let prober = (args.probe_every_s > 0).then(|| {
+        let (http, base, stop, idle, probes, clients) = (
+            http.clone(),
+            args.http.clone(),
+            stop.clone(),
+            idle.clone(),
+            probes.clone(),
+            clients.clone(),
+        );
+        let every = Duration::from_secs(args.probe_every_s);
+        tokio::spawn(async move {
+            let mut i = 0u64;
+            tokio::time::sleep(every).await;
+            while !stop.load(Relaxed) && !idle.load(Relaxed) {
+                let service = format!("probe-{i}");
+                let mut req = synth::logs_request(0xF3_0000_0000 + i, 1, 1, now_ns() - SEC, SEC);
+                for rl in &mut req.resource_logs {
+                    if let Some(r) = rl.resource.as_mut() {
+                        for kv in &mut r.attributes {
+                            if kv.key == "service.name" {
+                                *kv = synth::kv_str("service.name", service.clone());
+                            }
+                        }
+                    }
+                }
+                let t_s = t0.elapsed().as_secs_f64();
+                let sent = Instant::now();
+                let mut cl = clients.clone();
+                let acked = loop {
+                    match cl.send(OtlpRequest::Logs(req.clone())).await {
+                        Ok(()) => break true,
+                        Err(SendError::Retryable) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await
+                        }
+                        Err(SendError::Fatal(_)) => break false,
+                    }
+                };
+                if acked {
+                    let ack_ms = sent.elapsed().as_secs_f64() * 1e3;
+                    let acked_at = Instant::now();
+                    let sql =
+                        format!("SELECT count(*) AS n FROM logs WHERE service_name = '{service}'");
+                    let mut visible = None;
+                    while acked_at.elapsed() < Duration::from_secs(60) {
+                        if count_rows(&http, &base, &sql).await == Some(1) {
+                            visible = Some(acked_at.elapsed().as_secs_f64() * 1e3);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    probes.lock().unwrap().push(Probe {
+                        t_s,
+                        ack_ms,
+                        visible_after_ack_ms: visible,
+                    });
+                }
+                i += 1;
+                tokio::time::sleep(every).await;
+            }
+        })
+    });
 
     // Queries, back to back, as in `sustained`.
     let querier = {
@@ -591,6 +850,7 @@ async fn main() -> anyhow::Result<()> {
     let load_start = t0.elapsed().as_secs_f64();
     let srv_cpu0 = memstats::cpu_seconds_of(args.server_pid);
     let gen_cpu0 = memstats::cpu_seconds_of(std::process::id());
+    let col_cpu0 = args.collector_pid.map(memstats::cpu_seconds_of);
     let acked0 = c.acked_records.load(Relaxed);
     let generator = {
         let (c, log, pool, clients, aborted) = (
@@ -631,6 +891,7 @@ async fn main() -> anyhow::Result<()> {
                         let scheduled = start + due;
                         let lag = Instant::now().saturating_duration_since(scheduled);
                         next[k] += 1;
+                        c.offered_by_signal[k].fetch_add(per_req[k], Relaxed);
                         if c.inflight.load(Relaxed) >= max_inflight {
                             c.not_sent_requests.fetch_add(1, Relaxed);
                             continue;
@@ -667,6 +928,7 @@ async fn main() -> anyhow::Result<()> {
                             if ok {
                                 c.ack_max_us.fetch_max((ms * 1e3) as u64, Relaxed);
                                 c.acked_records.fetch_add(records, Relaxed);
+                                c.acked_by_signal[k].fetch_add(records, Relaxed);
                                 let now_us = t0.elapsed().as_micros() as u64;
                                 let prev_us = c.last_ack_us.swap(now_us, Relaxed);
                                 let mut l = log.lock().unwrap();
@@ -699,6 +961,7 @@ async fn main() -> anyhow::Result<()> {
     let load_end = t0.elapsed().as_secs_f64();
     let srv_cpu1 = memstats::cpu_seconds_of(args.server_pid);
     let gen_cpu1 = memstats::cpu_seconds_of(std::process::id());
+    let col_cpu1 = args.collector_pid.map(memstats::cpu_seconds_of);
     let acked = c.acked_records.load(Relaxed) - acked0;
 
     // Idle: nothing sent or queried.
@@ -712,8 +975,32 @@ async fn main() -> anyhow::Result<()> {
     }
     let idle_end = t0.elapsed().as_secs_f64();
     let idle_cpu1 = memstats::cpu_seconds_of(args.server_pid);
+    let final_table_counts = if args.final_counts {
+        let mut m = std::collections::BTreeMap::new();
+        for t in ["logs", "spans", "metrics"] {
+            if let Some(n) =
+                count_rows(&http, &args.http, &format!("SELECT count(*) AS n FROM {t}")).await
+            {
+                m.insert(t.to_string(), n);
+            }
+        }
+        Some(m)
+    } else {
+        None
+    };
+    let collector_metrics_final = match &args.collector_metrics {
+        Some(u) => scrape(&http, u).await,
+        None => None,
+    };
+    let server_metrics_final = match &args.server_metrics {
+        Some(u) => scrape(&http, u).await,
+        None => None,
+    };
     stop.store(true, Relaxed);
     let _ = querier.await;
+    if let Some(p) = prober {
+        let _ = p.await;
+    }
     sampler.join().expect("sampler");
     let timeline = std::mem::take(&mut *timeline.lock().unwrap());
 
@@ -737,6 +1024,14 @@ async fn main() -> anyhow::Result<()> {
     };
     let (ls, le, lm, lg) = phase_rss(&lp);
     let (is, ie, im, ig) = phase_rss(&ip);
+    let collector_rss_max = |v: &[&Sample]| {
+        args.collector_pid.map(|_| {
+            v.iter()
+                .filter_map(|s| s.collector.map(|m| m.rss_mb))
+                .fold(0.0, f64::max)
+        })
+    };
+    let by = |a: &[AtomicU64; 3]| [a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed)];
     let load = Phase {
         name: "load",
         start_s: load_start,
@@ -766,6 +1061,10 @@ async fn main() -> anyhow::Result<()> {
         server_rss_mb_end: le,
         server_rss_mb_max: lm,
         generator_rss_mb_max: lg,
+        offered_records_by_signal: by(&c.offered_by_signal),
+        acked_records_by_signal: by(&c.acked_by_signal),
+        collector_cpu_seconds: col_cpu0.zip(col_cpu1).map(|(a, b)| b - a),
+        collector_rss_mb_max: collector_rss_max(&lp),
     };
     let idle_phase = Phase {
         name: "idle",
@@ -794,6 +1093,10 @@ async fn main() -> anyhow::Result<()> {
         server_rss_mb_end: ie,
         server_rss_mb_max: im,
         generator_rss_mb_max: ig,
+        offered_records_by_signal: [0; 3],
+        acked_records_by_signal: [0; 3],
+        collector_cpu_seconds: None,
+        collector_rss_mb_max: collector_rss_max(&ip),
     };
     eprintln!(
         "load: offered {}/s acked {:.0}/s retries {} not_sent {} req p99 {:.1} ms trace p99 {:.1} ms window p99 {:.1} ms server CPU {:.1} s/M acked, generator {:.1} s/M; server RSS {:.0} -> {:.0} MB (max {:.0}); idle end {:.0} MB; mismatches {}",
@@ -828,6 +1131,11 @@ async fn main() -> anyhow::Result<()> {
         phases: vec![load, idle_phase],
         timeline,
         args: args.clone(),
+        fixture_visible_ms,
+        probes: std::mem::take(&mut *probes.lock().unwrap()),
+        final_table_counts,
+        collector_metrics_final,
+        server_metrics_final,
     };
     std::fs::write(&args.out, serde_json::to_string_pretty(&report)?)?;
     eprintln!("wrote {}", args.out.display());

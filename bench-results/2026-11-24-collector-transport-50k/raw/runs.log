@@ -1,0 +1,18 @@
+2026-11-24T22:20:22-08:00 start grpc-1 arm=grpc load=0.97 3.55 4.21 mem_available_gib=27.4 disk_gib=64 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-24T22:30:26-08:00 collector grpc-1 exit=0 server exit=0
+2026-11-24T22:30:26-08:00 end grpc-1 exit=0 load=0.30 1.44 2.85 mem_available_gib=27.4
+2026-11-24T22:30:26-08:00 start http-1 arm=http load=0.30 1.44 2.85 mem_available_gib=27.4 disk_gib=64 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=a0633ddee91c6c6a
+2026-11-24T22:40:30-08:00 collector http-1 exit=0 server exit=0
+2026-11-24T22:40:30-08:00 end http-1 exit=0 load=0.60 1.33 2.19 mem_available_gib=26.5
+2026-11-24T22:40:30-08:00 start grpc-2 arm=grpc load=0.60 1.33 2.19 mem_available_gib=26.5 disk_gib=64 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-24T22:50:39-08:00 collector grpc-2 exit=0 server exit=0
+2026-11-24T22:50:39-08:00 end grpc-2 exit=0 load=0.38 1.19 1.76 mem_available_gib=26.9
+2026-11-24T22:50:39-08:00 start http-2 arm=http load=0.38 1.19 1.76 mem_available_gib=26.9 disk_gib=64 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=a0633ddee91c6c6a
+2026-11-24T23:00:48-08:00 collector http-2 exit=0 server exit=0
+2026-11-24T23:00:48-08:00 end http-2 exit=0 load=0.42 1.30 1.62 mem_available_gib=27.2
+2026-11-24T23:00:48-08:00 start grpc-3 arm=grpc load=0.42 1.30 1.62 mem_available_gib=27.2 disk_gib=64 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883
+2026-11-24T23:10:57-08:00 collector grpc-3 exit=0 server exit=0
+2026-11-24T23:10:57-08:00 end grpc-3 exit=0 load=0.34 1.27 1.58 mem_available_gib=27.3
+2026-11-24T23:10:57-08:00 start http-3 arm=http load=0.34 1.27 1.58 mem_available_gib=27.3 disk_gib=64 server=8d22fb522f39c823 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=a0633ddee91c6c6a
+2026-11-24T23:21:01-08:00 collector http-3 exit=0 server exit=0
+2026-11-24T23:21:01-08:00 end http-3 exit=0 load=0.41 1.20 1.48 mem_available_gib=27.2
