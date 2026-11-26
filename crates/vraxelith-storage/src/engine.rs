@@ -1521,7 +1521,7 @@ pub enum MaintenancePass {
 /// [`merge_segment_files`] (used by benchmarks to measure each step).
 #[doc(hidden)]
 pub enum MergePhase<'a> {
-    /// A streaming merge (logs) finished: its steps interleave, so it
+    /// A streaming merge (logs, metrics) finished: its steps interleave, so it
     /// reports where its time and memory went once, at the end.
     Streamed(&'a crate::stream_merge::StreamStats),
     /// All inputs read, checked and decoded.
@@ -1537,8 +1537,8 @@ pub enum MergePhase<'a> {
 /// The work of one compaction merge, run on a blocking thread by
 /// `Engine::merge`. Returns the new segment's metadata (stream unset).
 ///
-/// Logs use the streaming merge (`stream_merge::merge_streaming`), whose
-/// memory does not grow with the inputs' row count. Spans and metrics use
+/// Logs and metrics use the streaming merge (`stream_merge::merge_streaming`),
+/// whose memory does not grow with the inputs' row count. Spans use
 /// [`merge_segment_files_in_memory`].
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
@@ -1555,7 +1555,7 @@ pub fn merge_segment_files(
     max_seq: u64,
     observe: &mut dyn FnMut(MergePhase<'_>),
 ) -> Result<SegmentMeta> {
-    if signal != Signal::Logs {
+    if signal == Signal::Traces {
         return merge_segment_files_in_memory(
             dir,
             rel_dir,
@@ -1592,8 +1592,8 @@ pub fn merge_segment_files(
 
 /// Compaction merge that holds every input in memory: read and check every
 /// input against its manifest CRC, decode, concatenate, then sort and write
-/// the merged segment (`write_segment`). Used for spans and metrics, and by
-/// benchmarks as the baseline for logs.
+/// the merged segment (`write_segment`). Used for spans, and by
+/// benchmarks as the baseline for logs and metrics.
 ///
 /// The decoded input batches are released as soon as they are concatenated,
 /// so they are no longer live while the merged batch is sorted and written.

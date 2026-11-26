@@ -482,16 +482,54 @@ fn compaction_refuses_an_input_that_does_not_match_its_checksum() {
     });
 }
 
-/// Logs compaction streams its inputs and relies on each being sorted. A
-/// segment whose CRC matches the manifest but whose rows are out of order
-/// exactly at the merge's batch boundary (row 65,536) must fail the
-/// compaction before anything is published; the inputs stay live and
+/// Logs and metrics compaction stream their inputs and rely on each being
+/// sorted. A segment whose CRC matches the manifest but whose rows are out
+/// of order exactly at the merge's batch boundary (row 65,536) must fail
+/// the compaction before anything is published; the inputs stay live and
 /// readable, and reopening removes the abandoned output.
 #[test]
 fn compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary() {
+    refuses_input_out_of_sort_order_at_a_batch_boundary(Signal::Logs);
+}
+
+#[test]
+fn compaction_refuses_a_metrics_input_out_of_sort_order_at_a_batch_boundary() {
+    refuses_input_out_of_sort_order_at_a_batch_boundary(Signal::Metrics);
+}
+
+/// A request of `signal` with `rows` rows (logs: one resource; metrics: five
+/// point types x series x points) and its converted batch.
+fn ordered_request(
+    signal: Signal,
+    seed: u64,
+    rows: usize,
+) -> (OtlpRequest, arrow::array::RecordBatch) {
+    match signal {
+        Signal::Logs => {
+            let r = synth::logs_request(seed, 1, rows, BASE, 10_000_000_000);
+            let b = convert_logs(&r, 0).unwrap().batch;
+            (OtlpRequest::Logs(r), b)
+        }
+        Signal::Metrics => {
+            let (series, points) = if rows >= 100 {
+                (rows / 500, 100)
+            } else {
+                (1, rows / 5)
+            };
+            // 100 ms apart: one 60 s test partition.
+            let r = synth::metrics_request(seed, series, points, BASE, 100_000_000);
+            let b = convert_metrics(&r, 0).unwrap().batch;
+            assert_eq!(b.num_rows(), rows);
+            (OtlpRequest::Metrics(r), b)
+        }
+        Signal::Traces => unreachable!("spans merge in memory"),
+    }
+}
+
+fn refuses_input_out_of_sort_order_at_a_batch_boundary(signal: Signal) {
     let d = tempfile::tempdir().unwrap();
     let rt = rt();
-    let key = StreamKey::new("t", Signal::Logs);
+    let key = StreamKey::new("t", signal);
     let mut model = Model::default();
     let mut cfg = config(d.path());
     // One flush = one segment, even for the large one.
@@ -506,9 +544,9 @@ fn compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary() {
             .enumerate()
         {
             for j in 0..requests {
-                let r = synth::logs_request(i as u64 * 100 + j, 1, rows, BASE, 10_000_000_000);
-                model.add(&key, &convert_logs(&r, 0).unwrap().batch);
-                engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+                let (r, b) = ordered_request(signal, i as u64 * 100 + j, rows);
+                model.add(&key, &b);
+                engine.ingest("t", r).await.unwrap();
             }
             engine.flush(true).await.unwrap();
         }
@@ -527,7 +565,7 @@ fn compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary() {
     let meta = &mut m.stream_mut(&key).segments[1];
     let path = d.path().join(&meta.path);
     let sorted = arrow::compute::concat_batches(
-        &Signal::Logs.schema(),
+        &signal.schema(),
         &vraxelith_storage::segment::read_parquet(&path).unwrap(),
     )
     .unwrap();
@@ -540,7 +578,7 @@ fn compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary() {
     )
     .unwrap();
     let w = vraxelith_storage::segment::write_parquet(
-        Signal::Logs,
+        signal,
         &bad,
         &path,
         &vraxelith_storage::SegmentOptions::default(),
@@ -567,9 +605,9 @@ fn compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary() {
         }
         // Nothing published; the engine stays writable.
         assert_eq!(std::fs::read(d.path().join("MANIFEST")).unwrap(), manifest);
-        let r = synth::logs_request(999, 1, 5, BASE, 1_000_000);
-        model.add(&key, &convert_logs(&r, 0).unwrap().batch);
-        engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+        let (r, b) = ordered_request(signal, 999, 5);
+        model.add(&key, &b);
+        engine.ingest("t", r).await.unwrap();
     });
     assert_eq!(engine.snapshot(&key).segments.len(), 3, "inputs still live");
     model.check(&engine);

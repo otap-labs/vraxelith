@@ -1,0 +1,6 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.258319854736328}
+stream_merge: 16.50 s, arrow out 0 MB, live heap 0 -> 0 MB (peak 359 MB), RSS 364 MB
+stream stats: StreamStats { crc_read_s: 0.020275277, decode_s: 4.291596097999999, key_convert_s: 0.1941209809999999, order_check_s: 0.04058285199999998, select_s: 0.5813430719999904, interleave_s: 3.2713612260000002, parquet_write_s: 8.064129382000004, parquet_close_s: 0.031369275, filter_hash_s: 0.0, filter_build_write_s: 2e-7, input_batches: 165, output_batches: 163, rows: 10662505, input_file_bytes_held: 9366628, max_held_input_arrow_bytes: 239883712, max_output_batch_arrow_bytes: 32114816, max_writer_in_progress_bytes: 51403, max_pending_hashes: 0, distinct_trace_ids: 0 }
+merge 16.50 s, peak live heap 359 MB
+checks: length+crc true rows 10662505 (equal true) sorted true full rows equal inputs true ties 25565 groups (10662505 rows, 2508 differing) filter has all None (0 ids, 0 distinct) identical to reference Some(false) keys equal Some(true) moved Some(837744)
+total 16.50 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/promotion/raw/l3-production-2.json

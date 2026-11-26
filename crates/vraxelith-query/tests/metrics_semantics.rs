@@ -674,3 +674,357 @@ fn integer_counters_keep_full_precision() {
         );
     });
 }
+
+/// One histogram point as a request (the fixture rows of
+/// `ingest_histograms`).
+fn histogram_request(name: &str, p: &HistPt) -> OtlpRequest {
+    let &(route, temporality, start, t, bounds, buckets, sum) = p;
+    let dp = HistogramDataPoint {
+        attributes: vec![kv_str("route", route)],
+        start_time_unix_nano: start.map_or(0, |s| T + s * SEC),
+        time_unix_nano: T + t * SEC,
+        count: buckets.iter().sum(),
+        sum: Some(sum),
+        bucket_counts: buckets.to_vec(),
+        explicit_bounds: bounds.to_vec(),
+        ..Default::default()
+    };
+    let h = Data::Histogram(Histogram {
+        data_points: vec![dp],
+        aggregation_temporality: temporality,
+    });
+    request("api", vec![metric(name, h)])
+}
+
+/// The answers above hold through compacted segments. Every fixture is
+/// stored in one tenant under its own metric name, its points spread over
+/// four flushed segments of one partition: retried copies, conflicting
+/// values with the same sort key `(metric_name, series_id, timestamp)` (a
+/// delta value, a 2^53 counter, a gauge value and its marker), the reset
+/// and the overlapping writers each sit in different inputs. Compaction
+/// merges the four into one segment; the reference queries then read only
+/// that segment.
+#[test]
+fn documented_answers_hold_after_compaction() {
+    use number_data_point::Value::{AsDouble, AsInt};
+    const BIG: i64 = 9_007_199_254_740_992;
+    const K: &str = "k";
+    let d = tempfile::tempdir().unwrap();
+    rt().block_on(async {
+        let (engine, _) = Engine::open(EngineConfig::new(d.path())).await.unwrap();
+        let q = QueryEngine::new(engine.clone(), QueryConfig::default());
+        let mut segs: [Vec<OtlpRequest>; 4] = Default::default();
+        let (before, after) = CUMULATIVE_WITH_RESET.split_at(3);
+        segs[0].push(sum_request("api", "c_reset", CUMULATIVE, before));
+        segs[2].push(sum_request("api", "c_reset", CUMULATIVE, after));
+        for (i, p) in DELTA_SERIES.iter().enumerate() {
+            segs[i].push(sum_request("worker", "d_delta", DELTA, &[*p]));
+        }
+        let legacy = [
+            (None, 10, Some(100)),
+            (None, 20, Some(130)),
+            (None, 30, Some(20)),
+            (None, 40, Some(50)),
+        ];
+        for (i, p) in legacy.iter().enumerate() {
+            segs[3 - i].push(sum_request("legacy", "l_legacy", CUMULATIVE, &[*p]));
+        }
+        for (i, &(start, t, v)) in CUMULATIVE_WITH_RESET.iter().enumerate() {
+            let p = [(start, t, AsDouble(v.unwrap() as f64 + 0.5))];
+            segs[i % 4].push(sum_request_values("api", "f_double", CUMULATIVE, &p));
+        }
+        segs[1].push(sum_request_values(
+            "api",
+            "x_mixed",
+            CUMULATIVE,
+            &[(Some(0), 10, AsInt(10))],
+        ));
+        segs[3].push(sum_request_values(
+            "api",
+            "x_mixed",
+            CUMULATIVE,
+            &[(Some(0), 20, AsDouble(25.5))],
+        ));
+        segs[0].push(sum_request(
+            "api",
+            "t_mixed",
+            CUMULATIVE,
+            &CUMULATIVE_WITH_RESET,
+        ));
+        segs[3].push(sum_request("worker", "t_mixed", DELTA, &DELTA_SERIES));
+        segs[1].push(sum_request(
+            "api",
+            "g_cum",
+            CUMULATIVE,
+            &without_time(&CUMULATIVE_WITH_RESET, 20),
+        ));
+        segs[2].push(sum_request(
+            "worker",
+            "g_delta",
+            DELTA,
+            &without_time(&DELTA_SERIES, 20),
+        ));
+        for seg in [0, 2] {
+            segs[seg].push(sum_request(
+                "api",
+                "r_retry",
+                CUMULATIVE,
+                &CUMULATIVE_WITH_RESET,
+            ));
+            segs[seg + 1].push(sum_request("worker", "r_retry", DELTA, &DELTA_SERIES));
+            segs[seg].push(sum_request("worker", "r_conflict", DELTA, &DELTA_SERIES));
+        }
+        segs[1].push(sum_request(
+            "worker",
+            "r_conflict",
+            DELTA,
+            &[(Some(10), 20, Some(99))],
+        ));
+        for (i, p) in CUMULATIVE_WITH_RESET.iter().rev().enumerate() {
+            segs[i % 4].push(sum_request("api", "o_order", CUMULATIVE, &[*p]));
+        }
+        let a = [
+            (Some(0), 10, Some(10)),
+            (Some(0), 30, Some(20)),
+            (Some(0), 50, Some(30)),
+        ];
+        segs[0].push(sum_request("api", "w_cum", CUMULATIVE, &a));
+        segs[3].push(sum_request(
+            "api",
+            "w_cum",
+            CUMULATIVE,
+            &[(Some(5), 20, Some(4)), (Some(5), 40, Some(8))],
+        ));
+        segs[1].push(sum_request(
+            "api",
+            "w_same",
+            CUMULATIVE,
+            &[(Some(0), 10, Some(10)), (Some(0), 30, Some(20))],
+        ));
+        segs[2].push(sum_request(
+            "api",
+            "w_same",
+            CUMULATIVE,
+            &[(Some(0), 20, Some(4))],
+        ));
+        segs[2].push(sum_request(
+            "worker",
+            "w_delta",
+            DELTA,
+            &[(Some(0), 10, Some(3)), (Some(10), 20, Some(4))],
+        ));
+        segs[1].push(sum_request(
+            "worker",
+            "w_delta",
+            DELTA,
+            &[(Some(5), 15, Some(2))],
+        ));
+        let gauges: [(&str, &[Pt], usize); 6] = [
+            ("a", &[(None, 100, Some(9)), (None, 540, Some(7))], 0),
+            ("b", &[(None, 200, Some(100))], 1),
+            ("c", &[(None, 480, Some(50)), (None, 570, None)], 2),
+            ("d", &[(None, 590, Some(4)), (None, 600, Some(6))], 3),
+            ("e", &[(None, 590, Some(3))], 0),
+            ("e", &[(None, 590, None)], 3),
+        ];
+        for (queue, pts, seg) in gauges {
+            let data_points = number_points(&[kv_str("queue", queue)], pts);
+            let g = metric("queue_depth", Data::Gauge(Gauge { data_points }));
+            segs[seg].push(request("broker", vec![g]));
+        }
+        let hist: [HistPt; 9] = [
+            ("/a", DELTA, Some(0), 10, B10, [1, 2, 0], 60.0),
+            ("/a", DELTA, Some(10), 20, B10, [0, 1, 1], 170.0),
+            ("/b", DELTA, Some(0), 10, B10, [2, 0, 0], 8.0),
+            ("/c", CUMULATIVE, Some(0), 10, B10, [1, 0, 0], 5.0),
+            ("/c", CUMULATIVE, Some(0), 20, B10, [1, 1, 0], 55.0),
+            ("/c", CUMULATIVE, Some(25), 30, B10, [0, 1, 0], 40.0),
+            ("/d", DELTA, Some(0), 10, B5, [0, 3, 1], 300.0),
+            ("/e", CUMULATIVE, None, 10, B10, [2, 0, 0], 10.0),
+            ("/e", CUMULATIVE, None, 20, B10, [1, 0, 0], 3.0),
+        ];
+        for (i, p) in hist.iter().enumerate() {
+            segs[(i * 3) % 4].push(histogram_request("latency_ms", p));
+        }
+        let bounds: [HistPt; 3] = [
+            ("/f", CUMULATIVE, Some(0), 10, B10, [1, 0, 0], 5.0),
+            ("/f", CUMULATIVE, Some(0), 20, B20, [2, 1, 0], 60.0),
+            ("/f", CUMULATIVE, Some(0), 30, B20, [3, 2, 1], 400.0),
+        ];
+        for (i, p) in bounds.iter().enumerate() {
+            segs[3 - i].push(histogram_request("latency_b", p));
+        }
+        segs[0].push(sum_request(
+            "api",
+            "p_prec",
+            CUMULATIVE,
+            &[(Some(0), 10, Some(BIG))],
+        ));
+        segs[2].push(sum_request(
+            "api",
+            "p_prec",
+            CUMULATIVE,
+            &[(Some(0), 20, Some(BIG + 1))],
+        ));
+        segs[1].push(sum_request(
+            "api",
+            "p_conflict",
+            CUMULATIVE,
+            &[(Some(0), 10, Some(BIG))],
+        ));
+        segs[3].push(sum_request(
+            "api",
+            "p_conflict",
+            CUMULATIVE,
+            &[(Some(0), 10, Some(BIG + 1))],
+        ));
+        segs[0].push(sum_request(
+            "worker",
+            "p_big",
+            DELTA,
+            &[(Some(0), 10, Some(1 << 62))],
+        ));
+        segs[3].push(sum_request(
+            "worker",
+            "p_big",
+            DELTA,
+            &[(Some(10), 20, Some(1 << 62))],
+        ));
+        segs[2].push(sum_request(
+            "api",
+            "p_dec",
+            CUMULATIVE,
+            &[(Some(0), 10, Some(BIG + 1))],
+        ));
+        segs[1].push(sum_request(
+            "api",
+            "p_dec",
+            CUMULATIVE,
+            &[(Some(0), 20, Some(BIG))],
+        ));
+        let mut rows_in = 0;
+        for reqs in segs {
+            for r in reqs {
+                rows_in += engine.ingest(K, r).await.unwrap().accepted;
+            }
+            engine.flush(true).await.unwrap();
+        }
+        let key = vraxelith_storage::StreamKey::new(K, vraxelith_model::Signal::Metrics);
+        assert_eq!(engine.snapshot(&key).segments.len(), 4);
+        assert_eq!(engine.compact().await.unwrap(), 1);
+        let snap = engine.snapshot(&key);
+        assert_eq!(snap.segments.len(), 1, "one compacted segment");
+        assert_eq!(snap.segments[0].meta.level, 1);
+        assert_eq!(snap.segments[0].meta.rows, rows_in);
+        assert!(
+            snap.mem.is_empty(),
+            "queries read the compacted segment only"
+        );
+
+        assert_eq!(increase(&q, K, "c_reset", 0, 60).await, (52, 0.0));
+        assert_eq!(increase(&q, K, "c_reset", 20, 40).await, (20, 0.0));
+        assert!(overlap_kinds(&q, K, "c_reset").await.is_empty());
+        assert_eq!(increase(&q, K, "d_delta", 0, 60).await, (12, 0.0));
+        assert_eq!(increase(&q, K, "d_delta", 20, 40).await, (5, 0.0));
+        assert_eq!(increase(&q, K, "l_legacy", 0, 60).await, (80, 0.0));
+        assert_eq!(increase(&q, K, "f_double", 0, 60).await, (0, 53.0));
+        assert_eq!(increase(&q, K, "f_double", 20, 40).await, (0, 20.5));
+        assert_eq!(increase(&q, K, "x_mixed", 0, 60).await, (10, 15.5));
+        assert_eq!(
+            rows(&q, K, "temporalities", "t_mixed", 0, 0).await,
+            ["1|1", "2|1"]
+        );
+        assert_eq!(increase(&q, K, "t_mixed", 0, 60).await, (64, 0.0));
+        assert_eq!(increase(&q, K, "t_mixed", 20, 40).await, (25, 0.0));
+        assert_eq!(scalar(&q, K, "naive-sum", "t_mixed", 0, 60).await, 104.0);
+        assert_eq!(increase(&q, K, "g_cum", 0, 60).await, (52, 0.0));
+        assert_eq!(increase(&q, K, "g_cum", 20, 40).await, (35, 0.0));
+        assert_eq!(increase(&q, K, "g_delta", 0, 60).await, (8, 0.0));
+        let gaps = rows(&q, K, "delta-gaps", "g_delta", 0, 0).await;
+        assert_eq!(gaps.len(), 1);
+        assert!(
+            gaps[0].ends_with("|2023-11-14T22:13:30Z|2023-11-14T22:13:40Z"),
+            "{gaps:?}"
+        );
+        assert_eq!(increase(&q, K, "r_retry", 0, 60).await, (64, 0.0));
+        assert_eq!(scalar(&q, K, "naive-sum", "r_retry", 0, 60).await, 208.0);
+        assert!(overlap_kinds(&q, K, "r_retry").await.is_empty());
+        let kinds = overlap_kinds(&q, K, "r_conflict").await;
+        assert!(
+            kinds.contains(&"conflicting values".to_string()),
+            "{kinds:?}"
+        );
+        assert_eq!(increase(&q, K, "o_order", 0, 60).await, (52, 0.0));
+        assert_eq!(increase(&q, K, "o_order", 20, 40).await, (20, 0.0));
+        assert_eq!(increase(&q, K, "w_cum", 0, 60).await, (38, 0.0));
+        assert_eq!(
+            overlap_kinds(&q, K, "w_cum").await,
+            ["cumulative run starts before an earlier run ended"]
+        );
+        assert_eq!(
+            overlap_kinds(&q, K, "w_same").await,
+            ["cumulative value decreases within its run"]
+        );
+        assert_eq!(increase(&q, K, "w_delta", 0, 60).await, (9, 0.0));
+        assert_eq!(
+            overlap_kinds(&q, K, "w_delta").await,
+            ["delta interval overlaps the previous point"; 2]
+        );
+        assert_eq!(
+            scalar(&q, K, "gauge-latest", "queue_depth", 300, 600).await,
+            13.0
+        );
+        assert_eq!(
+            rows(&q, K, "histogram-buckets", "latency_ms", 0, 60).await,
+            [
+                "10,100|1|5",
+                "10,100|2|5",
+                "10,100|3|1",
+                "5,50|1|0",
+                "5,50|2|3",
+                "5,50|3|1"
+            ]
+        );
+        assert_eq!(
+            rows(&q, K, "histogram-sum", "latency_ms", 0, 60).await,
+            ["10,100|336.0", "5,50|300.0"]
+        );
+        assert_eq!(
+            rows(&q, K, "histogram-buckets", "latency_b", 0, 60).await,
+            [
+                "10,100|1|1",
+                "10,100|2|0",
+                "10,100|3|0",
+                "20,200|1|1",
+                "20,200|2|1",
+                "20,200|3|1"
+            ]
+        );
+        assert_eq!(
+            rows(&q, K, "histogram-sum", "latency_b", 0, 60).await,
+            ["10,100|5.0", "20,200|340.0"]
+        );
+        assert_eq!(
+            rows(&q, K, "histogram-buckets", "latency_b", 10, 20).await,
+            ["20,200|1|0", "20,200|2|0", "20,200|3|0"]
+        );
+        assert_eq!(
+            rows(&q, K, "histogram-sum", "latency_b", 10, 20).await,
+            ["20,200|0.0"]
+        );
+        assert_eq!(increase(&q, K, "p_prec", 10, 60).await, (1, 0.0));
+        assert_eq!(
+            overlap_kinds(&q, K, "p_conflict").await,
+            ["conflicting values"]
+        );
+        assert_eq!(
+            rows(&q, K, "sum-increase", "p_big", 0, 60).await,
+            ["9223372036854775808|0.0"]
+        );
+        assert_eq!(increase(&q, K, "p_dec", 10, 60).await, (BIG as i128, 0.0));
+        assert_eq!(
+            overlap_kinds(&q, K, "p_dec").await,
+            ["cumulative value decreases within its run"]
+        );
+    });
+}

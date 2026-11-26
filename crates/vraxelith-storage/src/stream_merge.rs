@@ -1,4 +1,5 @@
-//! Streaming compaction merge (used for logs).
+//! Streaming compaction merge (used for logs and metrics; spans merge in
+//! memory).
 //!
 //! Segment files are sorted by their signal's sort key, so a merge can stream
 //! them instead of decoding, concatenating and sorting everything at once
@@ -450,7 +451,7 @@ mod tests {
     use super::*;
     use crate::engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};
     use arrow::array::Array;
-    use vraxelith_model::{convert_logs, synth};
+    use vraxelith_model::{convert_logs, convert_metrics, synth};
 
     const BASE: u64 = 1_700_000_000_000_000_000;
 
@@ -682,6 +683,143 @@ mod tests {
             assert_filter_has_all_ids(d.path(), meta);
         }
         assert!(me.created_ms > 0);
+    }
+
+    fn metrics(seed: u64) -> RecordBatch {
+        convert_metrics(&synth::metrics_request(seed, 3, 40, BASE, 1_000_000_000), 0)
+            .unwrap()
+            .batch
+    }
+
+    fn read_metrics(path: &Path) -> RecordBatch {
+        let bs = segment::read_parquet(path).unwrap();
+        arrow::compute::concat_batches(&Signal::Metrics.schema(), &bs).unwrap()
+    }
+
+    fn concat_metrics(parts: &[RecordBatch]) -> RecordBatch {
+        arrow::compute::concat_batches(&Signal::Metrics.schema(), parts).unwrap()
+    }
+
+    /// Metrics through `merge_segment_files` (the engine's entry point):
+    /// points with the same sort key `(metric_name, series_id, timestamp)`
+    /// and different values sit in different inputs, and exact duplicates
+    /// repeat within and across inputs. The merge streams, keeps every row
+    /// with its multiplicity, orders ties by input then row (stable), and
+    /// the same holds with batches small enough to split tie groups.
+    #[test]
+    fn metrics_equal_keys_and_duplicates_keep_every_row_through_merge_segment_files() {
+        let d = scratch();
+        let a = metrics(0);
+        let conv = sort_converter(Signal::Metrics).unwrap();
+        let keys = |b: &RecordBatch| -> Vec<Vec<u8>> {
+            sort_keys(&conv, Signal::Metrics, b)
+                .unwrap()
+                .iter()
+                .map(|r| r.as_ref().to_vec())
+                .collect()
+        };
+        // Another request with the same series and timestamps (the same
+        // resource), whose gauge values and histogram buckets differ.
+        let b = (1..).map(metrics).find(|b| keys(b) == keys(&a)).unwrap();
+        assert_ne!(multiset(&a), multiset(&b), "same keys, different values");
+        let opts = SegmentOptions::default();
+        let parts = [
+            concat_metrics(&[a.clone(), a.slice(0, 30)]),
+            b.clone(),
+            concat_metrics(&[a.slice(0, 60), b.slice(100, 20)]),
+        ];
+        let inputs: Vec<(PathBuf, u32)> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let sorted = segment::sort_batch(Signal::Metrics, part).unwrap();
+                let p = d.path().join(format!("in/{i}.parquet"));
+                let w = segment::write_parquet(Signal::Metrics, &sorted, &p, &opts).unwrap();
+                (p, w.crc32c)
+            })
+            .collect();
+        let all = concat_metrics(
+            &inputs
+                .iter()
+                .map(|(p, _)| read_metrics(p))
+                .collect::<Vec<_>>(),
+        );
+        // Expected order: the inputs in order, then a stable sort by key.
+        let all_keys = sort_keys(&conv, Signal::Metrics, &all).unwrap();
+        let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
+        order.sort_by(|x, y| all_keys.row(*x as usize).cmp(&all_keys.row(*y as usize)));
+        let want = arrow::compute::take_record_batch(&all, &arrow::array::UInt32Array::from(order))
+            .unwrap();
+
+        let mut streamed = false;
+        let me = merge_segment_files(
+            d.path(),
+            "b",
+            1,
+            Signal::Metrics,
+            0,
+            &inputs,
+            &opts,
+            1,
+            0,
+            0,
+            &mut |p: MergePhase<'_>| streamed |= matches!(p, MergePhase::Streamed(_)),
+        )
+        .unwrap();
+        assert!(streamed, "metrics merges stream");
+        let mut small = merge_streaming(
+            d.path(),
+            "a",
+            1,
+            Signal::Metrics,
+            0,
+            &inputs,
+            &opts,
+            1,
+            0,
+            0,
+            7,
+            &mut StreamStats::default(),
+        )
+        .unwrap();
+        small.created_ms = me.created_ms;
+        for meta in [&me, &small] {
+            let out = read_metrics(&d.path().join(&meta.path));
+            assert_eq!(meta.rows, all.num_rows() as u64);
+            assert_eq!(out.num_rows(), all.num_rows());
+            assert_eq!(multiset(&out), multiset(&all), "every row and duplicate");
+            assert_eq!(
+                multiset(&out).windows(2).filter(|w| w[0] == w[1]).count(),
+                multiset(&all).windows(2).filter(|w| w[0] == w[1]).count()
+            );
+            assert_eq!(out, want, "sorted; ties in input order");
+            assert!(meta.trace_filter_path.is_none());
+        }
+        // The equal-key groups really hold different values.
+        let out = read_metrics(&d.path().join(&me.path));
+        let k = keys(&out);
+        let full = multiset_rows(&out);
+        assert!(
+            (1..out.num_rows()).any(|i| k[i] == k[i - 1] && full[i] != full[i - 1]),
+            "some equal-key rows differ"
+        );
+    }
+
+    /// Full-row encodings in row order (not sorted).
+    fn multiset_rows(b: &RecordBatch) -> Vec<Vec<u8>> {
+        let full = RowConverter::new(
+            b.schema()
+                .fields()
+                .iter()
+                .map(|f| SortField::new(f.data_type().clone()))
+                .collect(),
+        )
+        .unwrap();
+        full.convert_columns(b.columns())
+            .unwrap()
+            .iter()
+            .map(|r| r.as_ref().to_vec())
+            .collect()
     }
 
     /// A corrupt input is refused before decoding, as in the in-memory merge.

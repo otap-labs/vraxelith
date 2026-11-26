@@ -541,6 +541,16 @@ Short form. Full description and mitigation for each risk are in
     20 s. That caused one guard stop in each arm.
   - Correctness checks on low-duplication metrics passed. Spans remain the
     unbounded merge.
+- **Metrics compaction streams (2026-11-25, `bench-results/2026-11-25-stream-metrics-ab/`).**
+  `merge_segment_files` now routes metrics through the streaming merge, as
+  logs. Spans keep the in-memory merge, which still decodes all inputs at
+  once.
+  - The production route reproduces the diagnostic streaming outputs byte
+    for byte on both saved fixtures. On the captured level-3 merge: 359 MB
+    and 16.6 s, against 10.3 GB and 43 s before.
+  - **Still open:** span merges (7.5-11.1 GB rises at 75k), streaming
+    buffers that grow with the input count, and process-wide budgeting.
+  - The 75k verdict is unchanged: not met.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -764,6 +774,12 @@ Short form. Full description and mitigation for each risk are in
   - **Compaction** still finished early in the drain.
   - **Still open:** the time a flush waits inside a single running merge,
     up to 13.7 s here.
+- **Metrics merges stream (2026-11-25, A/B in
+  `bench-results/2026-11-25-stream-metrics-ab/`, promoted after it).** At
+  75k, the flush wait behind metrics merges in the first 1100 s fell from
+  297 and 567 s to 126 and 72 s, and metrics merges took 6.9-16.6 s
+  instead of 21-46 s. Waits behind spans and logs merges are unchanged,
+  and memtables still reach their limit at 75k. Still open.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

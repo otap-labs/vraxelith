@@ -655,7 +655,9 @@ The in-memory peak is the decoded inputs (5.2 GB) plus the concatenation
 
 ### Streaming metrics compaction: low-duplication correctness and a 75k A/B (2026-11-25)
 
-Diagnostic env toggle; the production default is unchanged:
+Measured with a diagnostic env toggle. Metrics streaming was then
+promoted to the default; the production route reproduces these outputs
+byte for byte (`promotion/` in the same directory):
 [`bench-results/2026-11-25-stream-metrics-ab/`](bench-results/2026-11-25-stream-metrics-ab/README.md).
 
 - **Correctness (low-duplication fixture, 1.07 M rows, 11 inputs).**

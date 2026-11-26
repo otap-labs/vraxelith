@@ -217,7 +217,9 @@ In `PLAN.md` order:
          against +6.0 to +14.5 GB.
        - The server still fails 75k: level-3 spans merges add 7.5-11.1 GB
          (one guard stop per arm), and memtables reach the limit.
-       - Default unchanged.
+       - Promoted: metrics compaction now streams by default, through
+         `merge_segment_files`. Spans still merge in memory. R-28 and R-36
+         stay open, and the 75k verdict stands.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

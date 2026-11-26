@@ -1,0 +1,6 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.329082489013672}
+stream_merge: 2.96 s, arrow out 0 MB, live heap 0 -> 0 MB (peak 839 MB), RSS 632 MB
+stream stats: StreamStats { crc_read_s: 0.06289095399999999, decode_s: 0.9627849679999998, key_convert_s: 0.044046186999999994, order_check_s: 0.006076153999999999, select_s: 0.19573892000000015, interleave_s: 0.43756584299999995, parquet_write_s: 1.234148332, parquet_close_s: 0.008980078, filter_hash_s: 0.0, filter_build_write_s: 2e-7, input_batches: 19, output_batches: 17, rows: 1065169, input_file_bytes_held: 20320065, max_held_input_arrow_bytes: 602716952, max_output_batch_arrow_bytes: 34535667, max_writer_in_progress_bytes: 494374, max_pending_hashes: 0, distinct_trace_ids: 0 }
+merge 2.96 s, peak live heap 839 MB
+checks: length+crc true rows 1065169 (equal true) sorted true full rows equal inputs true ties 15862 groups (31725 rows, 5292 differing) filter has all None (0 ids, 0 distinct) identical to reference Some(false) keys equal Some(true) moved Some(4484)
+total 2.96 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/promotion/raw/lowdup-production-1.json

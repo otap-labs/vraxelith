@@ -424,7 +424,7 @@ Segments are grouped by `(stream, partition_start, level)`. When a group has
 into one segment at `level + 1`. Every input is first read whole and checked against
 its manifest CRC32C. How the rows are merged depends on the signal:
 
-* **Logs: streaming k-way merge** (`stream_merge.rs`). Inputs are already sorted by
+* **Logs and metrics: streaming k-way merge** (`stream_merge.rs`). Inputs are already sorted by
   the sort key. Each input is decoded in 64K-row batches and merged on the sort key;
   the output is written in 64K-row batches, one Parquet row group each.
   * **Order check.** Each input's order is checked as it is consumed, within and
@@ -434,9 +434,16 @@ its manifest CRC32C. How the rows are merged depends on the signal:
     order), then row order.
   * **Memory** scales with the number of inputs times the batch size, plus the
     compressed input files and the distinct trace-id hashes for the filter.
-* **Spans and metrics: in memory.** Decode, concatenate, sort (an unstable sort, so
-  the order of rows with equal keys is unspecified), write. Memory scales with the
-  decoded size of all inputs.
+* **Spans: in memory.** Decode, concatenate, sort (an unstable sort, so the order of
+  rows with equal keys is unspecified), write. Memory scales with the decoded size of
+  all inputs (RISKS R-28).
+
+Metrics compaction streams since 2026-11-25
+(`bench-results/2026-11-25-stream-metrics-ab/`): the metric reference queries
+give the documented answers through compacted segments
+(`metrics_semantics.rs` `documented_answers_hold_after_compaction`), and
+equal-key points with different values keep every row
+(`stream_merge::tests::metrics_equal_keys_and_duplicates_keep_every_row_through_merge_segment_files`).
 
 Both paths then publish a manifest that adds the output and removes the inputs in
 one rename.
@@ -708,7 +715,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F22 | ENOSPC/EIO writing or fsyncing `MANIFEST.tmp`, or at the rename | Previous `MANIFEST`; `MANIFEST.tmp` (partial or complete); new segment files | Flush fails fatally -> read-only (1); previous manifest and `flushed_seq` authoritative; `MANIFEST.tmp` and new segments deleted; records replayed from WAL |
 | F23 | ENOSPC/EIO at the directory fsync after the manifest rename | New `MANIFEST` visible to any process; whether the rename survives a power loss is unknown (the directory fsync failed, and after a failed fsync a retry cannot prove durability) | Flush fails fatally -> read-only (1). Process restart: new manifest; replay skips its records. Power loss (2): either the previous or the new manifest; with the previous one, new segments and `MANIFEST.tmp` are deleted and records replayed from WAL |
 | F24 | Corrupt compaction input (checksum mismatch, even if it still decodes) | Input file differs from the manifest CRC | Compaction fails with a corruption error before writing; nothing published; engine stays writable; `verify` reports the file |
-| F25 | Logs compaction input with a valid CRC but rows out of sort order | Input file matches the manifest; merge output partially written to `*.parquet.tmp` | Compaction fails with a corruption error naming the input; nothing published; inputs stay live and readable; engine stays writable; the temporary file is deleted as an orphan at the next start |
+| F25 | Logs or metrics compaction input with a valid CRC but rows out of sort order | Input file matches the manifest; merge output partially written to `*.parquet.tmp` | Compaction fails with a corruption error naming the input; nothing published; inputs stay live and readable; engine stays writable; the temporary file is deleted as an orphan at the next start |
 | F26 | `MANIFEST` missing (deleted or lost) in an existing database | Segment files, WAL, possibly `MANIFEST.tmp`; no `MANIFEST` | Startup refuses with a corruption error before any change; every file kept, so restoring `MANIFEST` (for example from a backup) recovers. A fresh directory (lock file and empty directories only) still initializes |
 | F27 | A required WAL segment (at or after the recorded start) deleted or lost, later segments and `SYNCED` intact | Records of that segment gone | Startup refuses with a corruption error naming the segment, before any change; every file kept |
 | F28 | Crash during WAL reclamation: after the new start is durable, before or part-way through unlinking | Segments below the recorded start remain | Startup removes them as leftovers; every needed record is at or after the start |
@@ -753,7 +760,7 @@ Tests per scenario:
 | F22 | `crash.rs` `io_errors_before_manifest_rename_keep_the_previous_manifest` (failpoints `manifest-partial-write`, `manifest-before-sync`, `manifest-before-rename`) |
 | F23 | `crash.rs` `io_errors_after_manifest_rename_recover_from_either_manifest` (failpoint `manifest-after-rename`; process restart plus two constructed power-loss fixtures) |
 | F24 | `engine.rs` `compaction_refuses_an_input_that_does_not_match_its_checksum` |
-| F25 | `engine.rs` `compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary`; unit `stream_merge::tests::input_out_of_sort_order_is_corruption` (within a batch and at a boundary) |
+| F25 | `engine.rs` `compaction_refuses_a_logs_input_out_of_sort_order_at_a_batch_boundary`, `compaction_refuses_a_metrics_input_out_of_sort_order_at_a_batch_boundary`; unit `stream_merge::tests::input_out_of_sort_order_is_corruption` (within a batch and at a boundary) |
 | F26 | `crash.rs` `missing_manifest_with_flushed_segments_is_refused_and_preserved` (WAL record already reclaimed), `missing_manifest_with_wal_data_is_refused_and_keeps_manifest_tmp`, `fresh_directory_with_lock_file_and_empty_dirs_initializes` |
 | F27 | `crash.rs` `missing_first_wal_segment_with_unflushed_records_is_refused` (review's case), `missing_needed_wal_segment_below_manifest_max_seq_is_refused` (two streams; with `MANIFEST.tmp`, a WAL temp file and an orphan segment left in place), control `legitimately_reclaimed_wal_prefix_opens_with_every_row`; `manifest_max_seq_beyond_the_wal_does_not_move_its_start`; `vraxelith-wal` `version_1_watermark_adopts_its_first_segment_and_records_it`, `missing_empty_start_segment_is_recreated_only_if_nothing_was_synced_in_it` |
 | F28 | `crash.rs` `wal_reclamation_faults_are_fatal_and_lose_nothing` (failpoints `wal-reclaim-before-unlink`, `wal-reclaim-after-unlink`) |
@@ -792,4 +799,4 @@ Tests per scenario:
 | Concurrent queries | Semaphore | `query.max_concurrent_queries` |
 | Request size | Decoded size limit (gRPC and HTTP, post-decompression) | `server.max_request_bytes` |
 | Trace filters | One per segment, loaded lazily, **not evicted** | RISKS R-09 |
-| Compaction | `max_input_bytes` of compressed inputs read into memory. Logs: decoded rows bounded by inputs x 64K-row batches. Spans and metrics: all inputs decoded at once (not bounded; R-28) | `storage.compaction_max_input_bytes` |
+| Compaction | `max_input_bytes` of compressed inputs read into memory. Logs and metrics: decoded rows bounded by inputs x 64K-row batches. Spans: all inputs decoded at once (not bounded; R-28) | `storage.compaction_max_input_bytes` |
