@@ -1,0 +1,10 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.403305053710938}
+decode: 5.94 s, arrow out 2011 MB, live heap 0 -> 2011 MB (peak 2150 MB), RSS 1642 MB
+concat: 2.42 s, arrow out 1635 MB, live heap 2011 -> 1635 MB (peak 3646 MB), RSS 2694 MB
+sort: 4.32 s, arrow out 1950 MB, live heap 1635 -> 3585 MB (peak 3594 MB), RSS 3776 MB
+write: 13.96 s, arrow out 0 MB, live heap 3585 -> 3585 MB (peak 3653 MB), RSS 3793 MB
+filter: 0.12 s, arrow out 0 MB, live heap 3585 -> 3585 MB (peak 3636 MB), RSS 3796 MB
+merge 26.96 s, peak live heap 3653 MB
+checks: length+crc true rows 2400360 (equal true) sorted true full rows equal inputs true ties 103316 groups (206959 rows, 68886 differing) filter has all Some(true) (2400360 ids, 701251 distinct) identical to reference None keys equal None moved None
+trace checks: 2400360 input ids (701251 distinct) all in filter true; 480038 traces split across inputs; lookups [(4, 3139, true, 4862, 3105), (4, 3136, true, 4681, 3133), (4, 3134, true, 4764, 3116), (4, 1198, true, 1832, 1192), (1, 11, true, 19, 12), (3, 6, true, 9, 11), (4, 3139, true, 4862, 3105), (2, 2, true, 3, 2)]
+total 26.96 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-26-spans-stream-ab/p1/raw/production-1.json

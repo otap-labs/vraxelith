@@ -149,6 +149,10 @@ struct Capture {
     bytes_in: u64,
     output_level: u32,
     inputs: Vec<Input>,
+    /// Spans: trace ids to look up besides the most split ones (written by
+    /// `merge_fixture --signal spans`).
+    #[serde(default)]
+    lookup_trace_ids: Vec<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -180,6 +184,9 @@ struct Checks {
     /// Tie groups whose rows are not all identical: their order is visible
     /// in the file bytes.
     tie_groups_with_differing_rows: u64,
+    /// Tie groups whose rows straddle a 64K-row boundary of the output (one
+    /// streaming output batch, and one Parquet row group).
+    tie_groups_across_output_batches: u64,
     reference: Option<String>,
     reference_crc32c: Option<u32>,
     identical_to_reference: Option<bool>,
@@ -244,6 +251,7 @@ fn check_traces(
     out_path: &std::path::Path,
     meta: &vraxelith_storage::SegmentMeta,
     inputs: &[(PathBuf, u32)],
+    extra_ids: &[String],
 ) -> anyhow::Result<TraceChecks> {
     use arrow::array::AsArray;
     use std::collections::HashMap;
@@ -289,8 +297,19 @@ fn check_traces(
         .collect();
     t.traces_split_across_inputs = split.len() as u64;
     split.sort_by(|a, b| (b.1, b.2, b.0).cmp(&(a.1, a.2, a.0)));
+    let mut picks: Vec<(String, u32, u64)> = split
+        .into_iter()
+        .take(3)
+        .map(|(id, f, n)| (id.clone(), f, n))
+        .collect();
+    for id in extra_ids {
+        let (m, n) = seen.get(id).copied().unwrap_or((0, 0));
+        anyhow::ensure!(n > 0, "lookup trace id {id} is not in the inputs");
+        picks.push((id.clone(), m.count_ones(), n));
+    }
     let conv = full_row_converter(Signal::Traces)?;
-    for (id, files, spans) in split.into_iter().take(3) {
+    for (id, files, spans) in picks {
+        let id = &id;
         let (mut want, mut ev_in, mut ln_in) = (Vec::new(), 0, 0);
         for (p, crc) in inputs {
             for_each_batch(p, Some(*crc), |b| {
@@ -564,13 +583,20 @@ fn check_output(
     let mut prev: Option<Vec<u8>> = None;
     let mut out_hashes: Vec<u128> = Vec::new();
     let (mut tie_groups, mut rows_in_ties, mut differing) = (0u64, 0u64, 0u64);
+    let mut across = 0u64;
     let mut group: Vec<u128> = Vec::new();
-    let mut close_group = |g: &mut Vec<u128>| {
+    let mut group_start = 0u64;
+    let mut row = 0u64;
+    let mut close_group = |g: &mut Vec<u128>, start: u64| {
         if g.len() >= 2 {
             tie_groups += 1;
             rows_in_ties += g.len() as u64;
             if g.iter().any(|h| *h != g[0]) {
                 differing += 1;
+            }
+            let end = start + g.len() as u64 - 1;
+            if start / 65_536 != end / 65_536 {
+                across += 1;
             }
         }
         g.clear();
@@ -595,15 +621,19 @@ fn check_output(
             match &prev {
                 Some(p) if p.as_slice() > r.as_ref() => sorted = false,
                 Some(p) if p.as_slice() == r.as_ref() => {}
-                _ => close_group(&mut group),
+                _ => {
+                    close_group(&mut group, group_start);
+                    group_start = row;
+                }
             }
             group.push(*h);
             prev = Some(r.as_ref().to_vec());
+            row += 1;
         }
         out_hashes.extend(hashes);
         Ok(())
     })?;
-    close_group(&mut group);
+    close_group(&mut group, group_start);
     trace_hashes.sort_unstable();
     trace_hashes.dedup();
     out_hashes.sort_unstable();
@@ -630,6 +660,7 @@ fn check_output(
         tie_groups,
         rows_in_tie_groups: rows_in_ties,
         tie_groups_with_differing_rows: differing,
+        tie_groups_across_output_batches: across,
         ..Default::default()
     })
 }
@@ -862,7 +893,7 @@ fn main() -> anyhow::Result<()> {
         checks.rows_at_different_positions_than_reference,
     );
     let trace_checks = if signal == Signal::Traces {
-        let t = check_traces(&out_path, &meta, &paths)?;
+        let t = check_traces(&out_path, &meta, &paths, &cap.lookup_trace_ids)?;
         eprintln!(
             "trace checks: {} input ids ({} distinct) all in filter {}; {} traces split across inputs; lookups {:?}",
             t.input_trace_ids,

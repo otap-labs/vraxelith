@@ -1,0 +1,69 @@
+{
+  "bytes_in": 418530526,
+  "generator": {
+    "equal_key_siblings_with_different_payload": 68851,
+    "exact_duplicates_across_inputs": 22885,
+    "exact_duplicates_within_input": 11547,
+    "input_batch_boundaries_straddled_by_an_equal_key_group": 36,
+    "inputs": 4,
+    "long_traces": 300,
+    "rows_per_input": 600000,
+    "seed": 7,
+    "traces": 701251
+  },
+  "inputs": [
+    {
+      "arrow_bytes": 488571274,
+      "crc32c": 3947202406,
+      "file": "0000000000000001.parquet",
+      "file_bytes": 104952330,
+      "id": 1,
+      "level": 0,
+      "rows": 601754
+    },
+    {
+      "arrow_bytes": 486740766,
+      "crc32c": 2409082045,
+      "file": "0000000000000002.parquet",
+      "file_bytes": 104371638,
+      "id": 2,
+      "level": 0,
+      "rows": 598924
+    },
+    {
+      "arrow_bytes": 506007240,
+      "crc32c": 3870141298,
+      "file": "0000000000000003.parquet",
+      "file_bytes": 104601354,
+      "id": 3,
+      "level": 0,
+      "rows": 599789
+    },
+    {
+      "arrow_bytes": 506105802,
+      "crc32c": 4030455867,
+      "file": "0000000000000004.parquet",
+      "file_bytes": 104605204,
+      "id": 4,
+      "level": 0,
+      "rows": 599893
+    }
+  ],
+  "lookup_labels": {
+    "equal_key_group_across_batch_boundary_input_0": "1a6d191a17ef584ed30ce66624f232ec",
+    "equal_key_group_across_batch_boundary_input_1": "1a8bb8fc10e4da1dba9829e88e8f8447",
+    "equal_key_pair_differing_across_inputs": "27e5af3db5c559d4569426b5d738d2f8",
+    "longest_trace": "8acbf848ca261cd4f14b2e27618df71b",
+    "short_trace_split_across_2_inputs": "0ad32b094bb09f6f5fbebb6002fb0f26"
+  },
+  "lookup_trace_ids": [
+    "1a6d191a17ef584ed30ce66624f232ec",
+    "1a8bb8fc10e4da1dba9829e88e8f8447",
+    "27e5af3db5c559d4569426b5d738d2f8",
+    "8acbf848ca261cd4f14b2e27618df71b",
+    "0ad32b094bb09f6f5fbebb6002fb0f26"
+  ],
+  "output_level": 1,
+  "signal": "spans",
+  "stream": "bench/spans"
+}
