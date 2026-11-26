@@ -681,6 +681,30 @@ byte for byte (`promotion/` in the same directory):
 does not meet the 75k criteria.** Level-3 spans merges (in memory) add
 7.5-11.1 GB and remain the largest source of flush waiting.
 
+### Level-3 spans merge, offline: in-memory vs streaming (2026-11-25)
+
+Setup:
+- one captured level-3 spans merge, comparable to the A/B guard stops: 4
+  inputs, 14.5 MB of Parquet, 11.25 M rows, 3,410 distinct trace ids,
+  99.76% exact duplicates;
+- three alternating fresh-process pairs in `merge_probe`;
+- streaming enabled only in the probe; production unchanged:
+  [`bench-results/2026-11-25-spans-merge-offline/`](bench-results/2026-11-25-spans-merge-offline/README.md).
+
+| Merge | Time | Peak live heap | Peak RSS | Output |
+|---|---|---|---|---|
+| production (in memory) | 44.3-46.4 s | 10.35 GB | 12.7 GB | reference |
+| streaming (probe only) | 18.1-18.2 s | 404 MB | 410 MB | byte-identical |
+
+Both outputs pass every check:
+- order, rows, values and duplicates;
+- every input trace id is in the filter;
+- lookups of traces split across all 4 inputs return every span, with
+  their events and links.
+
+The duplicated data hides tie order and filter scale; a low-duplication
+span fixture is untested.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

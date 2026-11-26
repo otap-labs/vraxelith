@@ -26,6 +26,12 @@
 //! The streaming merge interleaves these steps; it reports cumulative time
 //! per step and the largest buffers it held instead (`stream_stats`).
 //!
+//! For spans it also checks, from the inputs: the written trace filter
+//! reports every input trace id present; and for the traces whose spans are
+//! split across the most input files, a lookup (filter, then scan of the
+//! output) returns exactly the inputs' spans of that trace, compared as
+//! full rows including events and links.
+//!
 //! Afterwards (not measured) it checks the output, streaming through it: length
 //! and CRC; row count; the declared sort order; every trace id present in
 //! the trace filter; the multiset of full rows (every column, duplicates
@@ -183,6 +189,147 @@ struct Checks {
     rows_at_different_positions_than_reference: Option<u64>,
 }
 
+/// Spans only: trace-id checks against the inputs.
+#[derive(Serialize, Default)]
+struct TraceChecks {
+    input_trace_ids: u64,
+    input_distinct_trace_ids: u64,
+    trace_filter_has_all_input_ids: bool,
+    /// Distinct trace ids with spans in more than one input file.
+    traces_split_across_inputs: u64,
+    lookups: Vec<TraceLookup>,
+}
+
+/// A trace looked up in the merged output (filter, then scan).
+#[derive(Serialize)]
+struct TraceLookup {
+    trace_id: String,
+    input_files: usize,
+    spans_in_inputs: u64,
+    filter_may_contain: bool,
+    spans_returned: u64,
+    /// Full rows (every column, events and links included) returned equal
+    /// the inputs' rows of this trace, as a multiset.
+    rows_equal_inputs: bool,
+    events_returned: u64,
+    links_returned: u64,
+    events_in_inputs: u64,
+    links_in_inputs: u64,
+}
+
+/// Rows of `trace_id` in a batch: (full-row hashes, events, links).
+fn trace_rows(
+    conv: &RowConverter,
+    b: &RecordBatch,
+    trace_id: &str,
+) -> anyhow::Result<(Vec<u128>, u64, u64)> {
+    use arrow::array::{Array, AsArray};
+    let ids = b.column_by_name("trace_id").unwrap().as_string::<i32>();
+    let mask: arrow::array::BooleanArray = ids.iter().map(|v| Some(v == Some(trace_id))).collect();
+    let sel = arrow::compute::filter_record_batch(b, &mask)?;
+    let list_len = |name: &str| -> u64 {
+        let l = sel.column_by_name(name).unwrap().as_list::<i32>();
+        (0..l.len()).map(|i| l.value_length(i) as u64).sum()
+    };
+    Ok((
+        row_hashes(conv, &sel)?,
+        list_len("events"),
+        list_len("links"),
+    ))
+}
+
+/// Spans: every input trace id against the written filter, and lookups of
+/// the traces split across the most input files.
+fn check_traces(
+    out_path: &std::path::Path,
+    meta: &vraxelith_storage::SegmentMeta,
+    inputs: &[(PathBuf, u32)],
+) -> anyhow::Result<TraceChecks> {
+    use arrow::array::AsArray;
+    use std::collections::HashMap;
+    let fp = out_path.parent().unwrap().join(
+        std::path::Path::new(meta.trace_filter_path.as_ref().context("no trace filter")?)
+            .file_name()
+            .unwrap(),
+    );
+    let filter = vraxelith_storage::TraceFilter::load(&fp, meta.trace_filter_crc32c)?;
+    let mut t = TraceChecks {
+        trace_filter_has_all_input_ids: true,
+        ..Default::default()
+    };
+    // trace id -> (bitmask of input files, spans)
+    let mut seen: HashMap<String, (u64, u64)> = HashMap::new();
+    for (i, (p, crc)) in inputs.iter().enumerate() {
+        for_each_batch(p, Some(*crc), |b| {
+            for id in b
+                .column_by_name("trace_id")
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+            {
+                t.input_trace_ids += 1;
+                let e = seen.entry(id.to_string()).or_insert((0, 0));
+                e.0 |= 1 << i;
+                e.1 += 1;
+            }
+            Ok(())
+        })?;
+    }
+    t.input_distinct_trace_ids = seen.len() as u64;
+    for id in seen.keys() {
+        if !filter.may_contain(id) {
+            t.trace_filter_has_all_input_ids = false;
+        }
+    }
+    let mut split: Vec<(&String, u32, u64)> = seen
+        .iter()
+        .filter(|(_, (m, _))| m.count_ones() > 1)
+        .map(|(id, (m, n))| (id, m.count_ones(), *n))
+        .collect();
+    t.traces_split_across_inputs = split.len() as u64;
+    split.sort_by(|a, b| (b.1, b.2, b.0).cmp(&(a.1, a.2, a.0)));
+    let conv = full_row_converter(Signal::Traces)?;
+    for (id, files, spans) in split.into_iter().take(3) {
+        let (mut want, mut ev_in, mut ln_in) = (Vec::new(), 0, 0);
+        for (p, crc) in inputs {
+            for_each_batch(p, Some(*crc), |b| {
+                let (h, e, l) = trace_rows(&conv, b, id)?;
+                want.extend(h);
+                ev_in += e;
+                ln_in += l;
+                Ok(())
+            })?;
+        }
+        let may = filter.may_contain(id);
+        let (mut got, mut ev, mut ln) = (Vec::new(), 0, 0);
+        if may {
+            for_each_batch(out_path, Some(meta.file_crc32c), |b| {
+                let (h, e, l) = trace_rows(&conv, b, id)?;
+                got.extend(h);
+                ev += e;
+                ln += l;
+                Ok(())
+            })?;
+        }
+        want.sort_unstable();
+        got.sort_unstable();
+        t.lookups.push(TraceLookup {
+            trace_id: id.clone(),
+            input_files: files as usize,
+            spans_in_inputs: spans,
+            filter_may_contain: may,
+            spans_returned: got.len() as u64,
+            rows_equal_inputs: got == want,
+            events_returned: ev,
+            links_returned: ln,
+            events_in_inputs: ev_in,
+            links_in_inputs: ln_in,
+        });
+    }
+    Ok(t)
+}
+
 #[derive(Serialize)]
 struct Phase {
     name: &'static str,
@@ -215,6 +362,7 @@ struct Report {
     stream_stats: Option<stream_merge::StreamStats>,
     phases: Vec<Phase>,
     checks: Checks,
+    trace_checks: Option<TraceChecks>,
     total_seconds: f64,
     peak_live_heap_mb: f64,
     peak_rss_mb: f64,
@@ -713,6 +861,29 @@ fn main() -> anyhow::Result<()> {
         checks.sort_keys_equal_to_reference_row_by_row,
         checks.rows_at_different_positions_than_reference,
     );
+    let trace_checks = if signal == Signal::Traces {
+        let t = check_traces(&out_path, &meta, &paths)?;
+        eprintln!(
+            "trace checks: {} input ids ({} distinct) all in filter {}; {} traces split across inputs; lookups {:?}",
+            t.input_trace_ids,
+            t.input_distinct_trace_ids,
+            t.trace_filter_has_all_input_ids,
+            t.traces_split_across_inputs,
+            t.lookups
+                .iter()
+                .map(|l| (
+                    l.input_files,
+                    l.spans_returned,
+                    l.rows_equal_inputs,
+                    l.events_returned,
+                    l.links_returned
+                ))
+                .collect::<Vec<_>>()
+        );
+        Some(t)
+    } else {
+        None
+    };
     let written_bytes = meta.file_bytes;
     let output_rows = meta.rows;
     done.store(true, Relaxed);
@@ -743,6 +914,7 @@ fn main() -> anyhow::Result<()> {
         arm: args.arm.clone(),
         stream_stats,
         checks,
+        trace_checks,
         peak_live_heap_mb: peak_live,
         peak_rss_mb: peak_rss_merge,
         phases,

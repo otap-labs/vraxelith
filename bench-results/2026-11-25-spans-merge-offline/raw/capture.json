@@ -1,0 +1,66 @@
+{
+  "bytes_in": 14514599,
+  "captured_monotonic_s": 37912.832385223,
+  "inputs": [
+    {
+      "crc32c": 854424009,
+      "file": "0000000000000802.parquet",
+      "file_bytes": 4212974,
+      "id": 802,
+      "level": 2,
+      "max_seq": 9692,
+      "max_time": 1795660332958372964,
+      "min_seq": 6839,
+      "min_time": 1795658543972752865,
+      "partition_start": 1795658400000000000,
+      "rows": 3706112,
+      "schema_version": 2
+    },
+    {
+      "crc32c": 4261314228,
+      "file": "0000000000000941.parquet",
+      "file_bytes": 3253371,
+      "id": 941,
+      "level": 2,
+      "max_seq": 11425,
+      "max_time": 1795660332958372964,
+      "min_seq": 9695,
+      "min_time": 1795658543972752865,
+      "partition_start": 1795658400000000000,
+      "rows": 2249856,
+      "schema_version": 2
+    },
+    {
+      "crc32c": 3154388859,
+      "file": "0000000000001086.parquet",
+      "file_bytes": 3253059,
+      "id": 1086,
+      "level": 2,
+      "max_seq": 13159,
+      "max_time": 1795660332958372964,
+      "min_seq": 11428,
+      "min_time": 1795658543972752865,
+      "partition_start": 1795658400000000000,
+      "rows": 2249360,
+      "schema_version": 2
+    },
+    {
+      "crc32c": 965125405,
+      "file": "0000000000001283.parquet",
+      "file_bytes": 3795195,
+      "id": 1283,
+      "level": 2,
+      "max_seq": 15505,
+      "max_time": 1795660332958372964,
+      "min_seq": 13162,
+      "min_time": 1795658543972752865,
+      "partition_start": 1795658400000000000,
+      "rows": 3043952,
+      "schema_version": 2
+    }
+  ],
+  "output_level": 3,
+  "partition_start": 1795658400000000000,
+  "signal": "spans",
+  "stream": "bench/spans"
+}

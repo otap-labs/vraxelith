@@ -1,0 +1,184 @@
+{
+  "args": {
+    "capture": "/home/labhas/personal/vraxelith/.tmp/spans/capture",
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-25-spans-merge-offline/raw/production-1.json",
+    "scratch": "/home/labhas/personal/vraxelith/.tmp/spans/scratch/production-1",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0,
+    "reference": null,
+    "arm": "production"
+  },
+  "git_commit": "a521bae",
+  "allocator": "glibc defaults",
+  "stream": "bench/spans",
+  "signal": "spans",
+  "output_level": 3,
+  "inputs": [
+    {
+      "file": "0000000000000802.parquet",
+      "id": 802,
+      "level": 2,
+      "rows": 3706112,
+      "file_bytes": 4212974,
+      "crc32c": 854424009
+    },
+    {
+      "file": "0000000000000941.parquet",
+      "id": 941,
+      "level": 2,
+      "rows": 2249856,
+      "file_bytes": 3253371,
+      "crc32c": 4261314228
+    },
+    {
+      "file": "0000000000001086.parquet",
+      "id": 1086,
+      "level": 2,
+      "rows": 2249360,
+      "file_bytes": 3253059,
+      "crc32c": 3154388859
+    },
+    {
+      "file": "0000000000001283.parquet",
+      "id": 1283,
+      "level": 2,
+      "rows": 3043952,
+      "file_bytes": 3795195,
+      "crc32c": 965125405
+    }
+  ],
+  "input_rows": 11249280,
+  "input_file_bytes": 14514599,
+  "output_rows": 11249280,
+  "output_file_bytes": 9416625,
+  "decoded_batches": 174,
+  "merge_function": "vraxelith_storage::merge_segment_files",
+  "arm": "production",
+  "stream_stats": null,
+  "phases": [
+    {
+      "name": "decode",
+      "seconds": 9.985916653,
+      "arrow_bytes_out": 5237092752,
+      "live_heap_mb_start": 0.002719,
+      "live_heap_mb_end": 5238.952551,
+      "live_heap_mb_peak": 5257.674556,
+      "rss_mb_end": 4814.0234375
+    },
+    {
+      "name": "concat",
+      "seconds": 7.7950623199999995,
+      "arrow_bytes_out": 5078255848,
+      "live_heap_mb_start": 5238.952807,
+      "live_heap_mb_end": 5078.28288,
+      "live_heap_mb_peak": 10317.232165,
+      "rss_mb_end": 8911.0
+    },
+    {
+      "name": "sort",
+      "seconds": 15.2514717,
+      "arrow_bytes_out": 5141340768,
+      "live_heap_mb_start": 5078.28288,
+      "live_heap_mb_end": 10219.637968,
+      "live_heap_mb_peak": 10264.63704,
+      "rss_mb_end": 12622.79296875
+    },
+    {
+      "name": "write",
+      "seconds": 10.157809155,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 10219.637968,
+      "live_heap_mb_end": 10219.638088,
+      "live_heap_mb_peak": 10283.903516,
+      "rss_mb_end": 12629.1171875
+    },
+    {
+      "name": "filter",
+      "seconds": 0.359046457,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 10219.638088,
+      "live_heap_mb_end": 10219.638488,
+      "live_heap_mb_peak": 10353.951458,
+      "rss_mb_end": 12633.12890625
+    }
+  ],
+  "checks": {
+    "output_path": "/home/labhas/personal/vraxelith/.tmp/spans/scratch/production-1/merged/0000000000000001.parquet",
+    "output_crc32c": 465561462,
+    "length_and_crc_match": true,
+    "decoded_rows": 11249280,
+    "rows_equal_input": true,
+    "sorted_by": [
+      "trace_id",
+      "start_time"
+    ],
+    "sort_order_holds": true,
+    "trace_ids_checked": 11249280,
+    "distinct_trace_ids": 3410,
+    "trace_filter_has_all_ids": true,
+    "trace_filter_bytes": 4640,
+    "full_rows_equal_inputs": true,
+    "duplicate_rows": 11222000,
+    "tie_groups": 27280,
+    "rows_in_tie_groups": 11249280,
+    "tie_groups_with_differing_rows": 0,
+    "reference": null,
+    "reference_crc32c": null,
+    "identical_to_reference": null,
+    "reference_rows": null,
+    "sort_keys_equal_to_reference_row_by_row": null,
+    "rows_at_different_positions_than_reference": null
+  },
+  "trace_checks": {
+    "input_trace_ids": 11249280,
+    "input_distinct_trace_ids": 3410,
+    "trace_filter_has_all_input_ids": true,
+    "traces_split_across_inputs": 3410,
+    "lookups": [
+      {
+        "trace_id": "fff2a1c14a51a116569de52389e23111",
+        "input_files": 4,
+        "spans_in_inputs": 3304,
+        "filter_may_contain": true,
+        "spans_returned": 3304,
+        "rows_equal_inputs": true,
+        "events_returned": 413,
+        "links_returned": 413,
+        "events_in_inputs": 413,
+        "links_in_inputs": 413
+      },
+      {
+        "trace_id": "fff1edddfcef2008a1427ecaa4686b18",
+        "input_files": 4,
+        "spans_in_inputs": 3304,
+        "filter_may_contain": true,
+        "spans_returned": 3304,
+        "rows_equal_inputs": true,
+        "events_returned": 413,
+        "links_returned": 413,
+        "events_in_inputs": 413,
+        "links_in_inputs": 413
+      },
+      {
+        "trace_id": "ffe98d79cddf30d36fbecddb5d135964",
+        "input_files": 4,
+        "spans_in_inputs": 3304,
+        "filter_may_contain": true,
+        "spans_returned": 3304,
+        "rows_equal_inputs": true,
+        "events_returned": 413,
+        "links_returned": 413,
+        "events_in_inputs": 413,
+        "links_in_inputs": 413
+      }
+    ]
+  },
+  "total_seconds": 44.301689499,
+  "peak_live_heap_mb": 10353.951458,
+  "peak_rss_mb": 12718.95703125,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 29.313251495361328
+  },
+  "safety_stop": null
+}

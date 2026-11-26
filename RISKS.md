@@ -551,6 +551,13 @@ Short form. Full description and mitigation for each risk are in
   - **Still open:** span merges (7.5-11.1 GB rises at 75k), streaming
     buffers that grow with the input count, and process-wide budgeting.
   - The 75k verdict is unchanged: not met.
+- **Offline level-3 spans merge (2026-11-25,
+  `bench-results/2026-11-25-spans-merge-offline/`).** A captured merge
+  comparable to the guard stops: 14.5 MB, 11.25 M rows.
+  - In memory: 10.35 GB of live heap and 12.7 GB of RSS, 44-46 s.
+  - The existing streaming merge, run only in the probe: 404 MB and 18 s,
+    with byte-identical output and every trace retrievable.
+  - Spans still merge in memory in production.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator

@@ -1,0 +1,353 @@
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index aa37a86..fbd2c61 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -199,6 +199,8 @@ struct Memtable {
+     bytes: usize,
+     rows: usize,
+     created: Option<Instant>,
++    /// DIAGNOSTIC: when the memtable became due for flush, and why.
++    due: Option<(Instant, &'static str)>,
+ }
+ 
+ impl Memtable {
+@@ -682,6 +684,7 @@ impl Engine {
+         let added = sm.active.push(seq, batch);
+         let freeze = sm.active.bytes >= self.cfg.memtable_flush_bytes;
+         if freeze {
++            sm.active.due = Some((Instant::now(), "size"));
+             sm.freeze();
+         }
+         st.mem_bytes += added;
+@@ -857,8 +860,18 @@ impl Engine {
+     /// frozen memtable. Returns the number of segments written.
+     pub async fn flush(&self, force: bool) -> Result<usize> {
+         self.run_owned(move |e| async move {
++            let w = Instant::now();
+             let mut manifest = e.manifest.lock().await;
+-            e.flush_locked(&mut manifest, force).await
++            crate::events::record(
++                "flush_pass_start",
++                serde_json::json!({"force": force, "lock_wait_s": w.elapsed().as_secs_f64()}),
++            );
++            let r = e.flush_locked(&mut manifest, force).await;
++            crate::events::record(
++                "flush_pass_end",
++                serde_json::json!({"written": r.as_ref().ok(), "pass_s": w.elapsed().as_secs_f64()}),
++            );
++            r
+         })
+         .await
+     }
+@@ -872,6 +885,21 @@ impl Engine {
+             let mut work = Vec::new();
+             for (k, sm) in st.mem.iter_mut() {
+                 if force || self.active_due(&sm.active) {
++                    if sm.active.due.is_none() && !sm.active.is_empty() {
++                        let now = Instant::now();
++                        let aged = sm
++                            .active
++                            .created
++                            .map(|c| c + self.cfg.memtable_max_age)
++                            .filter(|d| *d <= now);
++                        sm.active.due = Some(if sm.active.bytes >= self.cfg.memtable_flush_bytes {
++                            (now, "size_late")
++                        } else if let Some(d) = aged {
++                            (d, "age")
++                        } else {
++                            (now, "forced")
++                        });
++                    }
+                     sm.freeze();
+                 }
+                 work.extend(sm.frozen.iter().map(|m| (k.clone(), m.clone())));
+@@ -895,6 +923,26 @@ impl Engine {
+         let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else {
+             return Ok(0);
+         };
++        let diag_start = Instant::now();
++        if crate::events::enabled() {
++            let (mem_bytes, frozen) = {
++                let st = self.state.read();
++                (st.mem_bytes, st.mem.values().map(|m| m.frozen.len()).sum::<usize>())
++            };
++            crate::events::record(
++                "flush_start",
++                serde_json::json!({
++                    "stream": key.to_string(),
++                    "reason": mt.due.map(|d| d.1),
++                    "due_t": mt.due.map(|d| crate::events::monotonic_of(d.0)),
++                    "delay_s": mt.due.map(|d| diag_start.saturating_duration_since(d.0).as_secs_f64()),
++                    "bytes": mt.bytes,
++                    "rows": mt.rows,
++                    "mem_bytes": mem_bytes,
++                    "frozen": frozen,
++                }),
++            );
++        }
+         // Never persist rows whose WAL record is not durable.
+         self.wal
+             .wait_committed(max_seq)
+@@ -971,6 +1019,12 @@ impl Engine {
+             .flushed_bytes
+             .fetch_add(bytes, Ordering::Relaxed);
+         tracing::debug!(stream = %key, rows, bytes, max_seq, "flushed memtable");
++        crate::events::record(
++            "flush_end",
++            serde_json::json!({"stream": key.to_string(), "rows": rows, "file_bytes": bytes,
++                "duration_s": diag_start.elapsed().as_secs_f64()}),
++        );
++        self.diag_eligible("flush");
+         Ok(1)
+     }
+ 
+@@ -1036,7 +1090,12 @@ impl Engine {
+         if !self.cfg.compaction.enabled {
+             return Ok(round);
+         }
++        let w = Instant::now();
+         let mut manifest = self.manifest.lock().await;
++        crate::events::record(
++            "compaction_round_start",
++            serde_json::json!({"lock_wait_s": w.elapsed().as_secs_f64()}),
++        );
+         loop {
+             let Some((key, inputs)) = self.pick_compaction() else {
+                 break;
+@@ -1045,12 +1104,104 @@ impl Engine {
+                 round.yielded = true;
+                 break;
+             }
+-            self.merge(&mut manifest, &key, inputs).await?;
++            let ms = Instant::now();
++            let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
++            let level = inputs.iter().map(|s| s.meta.level).max().unwrap_or(0) + 1;
++            let n_in = inputs.len();
++            let partition = inputs[0].meta.partition_start;
++            *crate::events::MERGING.lock().unwrap() = inputs.iter().map(|s| s.meta.id).collect();
++            crate::events::record(
++                "merge_start",
++                serde_json::json!({"stream": key.to_string(), "level": level, "inputs": n_in,
++                    "bytes_in": bytes_in, "partition": partition}),
++            );
++            self.diag_eligible("merge_start");
++            let r = self.merge(&mut manifest, &key, inputs).await;
++            crate::events::MERGING.lock().unwrap().clear();
++            crate::events::record(
++                "merge_end",
++                serde_json::json!({"stream": key.to_string(), "level": level, "inputs": n_in,
++                    "bytes_in": bytes_in, "ok": r.is_ok(), "duration_s": ms.elapsed().as_secs_f64()}),
++            );
++            self.diag_eligible("merge_end");
++            r?;
+             round.merges += 1;
+         }
++        crate::events::record(
++            "compaction_round_end",
++            serde_json::json!({"merges": round.merges, "yielded": round.yielded,
++                "round_s": w.elapsed().as_secs_f64()}),
++        );
+         Ok(round)
+     }
+ 
++    /// DIAGNOSTIC: work eligible for compaction under `pick_compaction`'s
++    /// rules (same grouping by stream, partition and level, `min_segments`,
++    /// oldest first, `max_input_bytes` cap, at least 2 inputs), repeating
++    /// the pick within each group as the picker would if nothing else
++    /// changed. Inputs of the merge in progress are excluded and reported
++    /// separately. Reads state only.
++    fn diag_eligible(&self, after: &str) {
++        if !crate::events::enabled() {
++            return;
++        }
++        let merging: HashSet<u64> = crate::events::MERGING.lock().unwrap().iter().copied().collect();
++        let st = self.state.read();
++        let opts = &self.cfg.compaction;
++        let (mut groups, mut picks, mut segs, mut bytes, mut max_pick) = (0u64, 0u64, 0u64, 0u64, 0u64);
++        let (mut live, mut live_bytes, mut merging_bytes) = (0u64, 0u64, 0u64);
++        let mut by_level: BTreeMap<u32, u64> = BTreeMap::new();
++        for list in st.segments.values() {
++            let mut g: BTreeMap<(i64, u32), Vec<&Arc<SegmentHandle>>> = BTreeMap::new();
++            for s in list {
++                live += 1;
++                live_bytes += s.meta.file_bytes;
++                if merging.contains(&s.meta.id) {
++                    merging_bytes += s.meta.file_bytes;
++                    continue;
++                }
++                g.entry((s.meta.partition_start, s.meta.level)).or_default().push(s);
++            }
++            for ((_, level), mut v) in g {
++                v.sort_by_key(|s| s.meta.id);
++                let mut rest: &[&Arc<SegmentHandle>] = &v;
++                let mut counted = false;
++                while rest.len() >= opts.min_segments {
++                    let (mut n, mut b) = (0usize, 0u64);
++                    for s in rest {
++                        if n > 0 && b + s.meta.file_bytes > opts.max_input_bytes {
++                            break;
++                        }
++                        b += s.meta.file_bytes;
++                        n += 1;
++                    }
++                    if n < 2 {
++                        break;
++                    }
++                    picks += 1;
++                    segs += n as u64;
++                    bytes += b;
++                    max_pick = max_pick.max(b);
++                    *by_level.entry(level).or_default() += n as u64;
++                    counted = true;
++                    rest = &rest[n..];
++                }
++                if counted {
++                    groups += 1;
++                }
++            }
++        }
++        let mem_bytes = st.mem_bytes;
++        drop(st);
++        crate::events::record(
++            "eligible",
++            serde_json::json!({"after": after, "groups": groups, "picks": picks, "segments": segs,
++                "bytes": bytes, "max_pick_bytes": max_pick, "by_level": by_level,
++                "merging_segments": merging.len(), "merging_bytes": merging_bytes,
++                "live_segments": live, "live_bytes": live_bytes, "mem_bytes": mem_bytes}),
++        );
++    }
++
+     fn pick_compaction(&self) -> Option<(StreamKey, Vec<Arc<SegmentHandle>>)> {
+         let st = self.state.read();
+         let opts = &self.cfg.compaction;
+@@ -1106,6 +1257,44 @@ impl Engine {
+             .iter()
+             .map(|s| (s.path.clone(), s.meta.file_crc32c))
+             .collect();
++        // DIAGNOSTIC ONLY (capture): copy the inputs of the first merge of
++        // signal VRX_CAPTURE_SIGNAL at output level VRX_CAPTURE_LEVEL with at
++        // least VRX_CAPTURE_MERGE_BYTES of input into VRX_CAPTURE_DIR, with
++        // their manifest entries, then exit before merging.
++        if let (Ok(sig), Ok(lv), Ok(min), Ok(out)) = (
++            std::env::var("VRX_CAPTURE_SIGNAL"),
++            std::env::var("VRX_CAPTURE_LEVEL"),
++            std::env::var("VRX_CAPTURE_MERGE_BYTES"),
++            std::env::var("VRX_CAPTURE_DIR"),
++        ) && sig == signal.table_name()
++            && lv.parse::<u32>().ok() == Some(level)
++            && bytes_in >= min.parse::<u64>().unwrap_or(u64::MAX)
++        {
++            let out = PathBuf::from(out);
++            fs::create_dir_all(&out).expect("capture dir");
++            let mut entries = Vec::new();
++            for s in &inputs {
++                let name = s.path.file_name().unwrap().to_string_lossy().to_string();
++                fs::copy(&s.path, out.join(&name)).expect("copy input");
++                entries.push(serde_json::json!({
++                    "file": name, "id": s.meta.id, "level": s.meta.level, "rows": s.meta.rows,
++                    "file_bytes": s.meta.file_bytes, "crc32c": s.meta.file_crc32c,
++                    "partition_start": s.meta.partition_start, "min_time": s.meta.min_time,
++                    "max_time": s.meta.max_time, "min_seq": s.meta.min_seq, "max_seq": s.meta.max_seq,
++                    "schema_version": s.meta.schema_version,
++                }));
++            }
++            let cap = serde_json::json!({
++                "stream": key.to_string(), "signal": signal.table_name(), "bytes_in": bytes_in,
++                "output_level": level, "partition_start": partition_start,
++                "captured_monotonic_s": crate::events::monotonic_s(), "inputs": entries,
++            });
++            fs::write(out.join("capture.json"), serde_json::to_vec_pretty(&cap).unwrap())
++                .expect("capture.json");
++            crate::events::record("capture_exit", serde_json::json!({"bytes_in": bytes_in}));
++            eprintln!("CAPTURED {} merge of {} inputs, {bytes_in} bytes", signal.table_name(), inputs.len());
++            std::process::exit(0);
++        }
+         let mut meta = tokio::task::spawn_blocking(move || -> Result<SegmentMeta> {
+             merge_segment_files(
+                 &dir,
+diff --git a/crates/vraxelith-storage/src/events.rs b/crates/vraxelith-storage/src/events.rs
+new file mode 100644
+index 0000000..6926a54
+--- /dev/null
++++ b/crates/vraxelith-storage/src/events.rs
+@@ -0,0 +1,68 @@
++//! DIAGNOSTIC ONLY (compaction backlog at 75k): timestamped flush, merge
++//! and eligible-work events. Applied as a patch to a disposable build of
++//! fd9eadf; not production code. Nothing here changes what the engine
++//! does: it only reads state and appends to a file.
++//!
++//! `VRAXELITH_DIAG_EVENTS=PATH` appends one JSON line per event to PATH,
++//! `t` in CLOCK_MONOTONIC seconds (the generator's clock). Without the
++//! variable, nothing is recorded.
++
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++static OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
++
++fn out() -> &'static Option<Mutex<File>> {
++    OUT.get_or_init(|| {
++        std::env::var_os("VRAXELITH_DIAG_EVENTS").map(|p| {
++            Mutex::new(
++                OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(p)
++                    .expect("open VRAXELITH_DIAG_EVENTS"),
++            )
++        })
++    })
++}
++
++pub fn enabled() -> bool {
++    out().is_some()
++}
++
++pub fn monotonic_s() -> f64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: clock_gettime writes into the provided timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
++}
++
++/// Monotonic seconds of a past `Instant` (Instant uses CLOCK_MONOTONIC on
++/// Linux, so the two clocks agree).
++pub fn monotonic_of(i: Instant) -> f64 {
++    let now = Instant::now();
++    let t = monotonic_s();
++    if i <= now {
++        t - (now - i).as_secs_f64()
++    } else {
++        t + (i - now).as_secs_f64()
++    }
++}
++
++pub fn record(kind: &str, mut fields: serde_json::Value) {
++    if let Some(f) = out() {
++        if let Some(o) = fields.as_object_mut() {
++            o.insert("t".into(), monotonic_s().into());
++            o.insert("kind".into(), kind.into());
++        }
++        let _ = writeln!(f.lock().unwrap(), "{fields}");
++    }
++}
++
++/// Input segment ids of the merge in progress (excluded from eligible work).
++pub static MERGING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+diff --git a/crates/vraxelith-storage/src/lib.rs b/crates/vraxelith-storage/src/lib.rs
+index f18b657..17c8d88 100644
+--- a/crates/vraxelith-storage/src/lib.rs
++++ b/crates/vraxelith-storage/src/lib.rs
+@@ -15,6 +15,7 @@
+ 
+ mod engine;
+ mod error;
++pub mod events;
+ pub mod manifest;
+ pub mod payload;
+ pub mod segment;

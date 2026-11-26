@@ -220,6 +220,11 @@ In `PLAN.md` order:
        - Promoted: metrics compaction now streams by default, through
          `merge_segment_files`. Spans still merge in memory. R-28 and R-36
          stay open, and the 75k verdict stands.
+       - Offline level-3 spans merge (captured, comparable to the guard
+         stops, 14.5 MB): in memory 44-46 s and 10.35 GB of heap;
+         streaming (probe only) 18 s and 404 MB, with byte-identical
+         output (`bench-results/2026-11-25-spans-merge-offline/`). Spans
+         still merge in memory; a server A/B is not yet decided.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 
