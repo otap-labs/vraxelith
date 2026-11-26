@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.239391326904297}
+fixtures queryable 71 ms after acknowledgement
+load: offered 75000/s acked 74998/s retries 0 not_sent 0 req p99 3.6 ms trace p99 47.4 ms window p99 42.8 ms server CPU 19.1 s/M acked, generator 3.7 s/M; server RSS 128 -> 1188 MB (max 5295); idle end 513 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-26-spans-stream-ab/p2/raw/sab-stream-2.json

@@ -558,6 +558,14 @@ Short form. Full description and mitigation for each risk are in
   - The existing streaming merge, run only in the probe: 404 MB and 18 s,
     with byte-identical output and every trace retrievable.
   - Spans still merge in memory in production.
+- **Streaming spans, diagnostic A/B at 75k (2026-11-26,
+  `bench-results/2026-11-26-spans-stream-ab/`).**
+  - Large span merges raised RSS by at most 2.3 GB streaming, against
+    5.1-14.7 GB in memory. Peak server RSS was 5.3-7.6 GB, against 10.4
+    GB and one guard stop.
+  - Low-duplication offline checks passed.
+  - Default unchanged. R-28 stays open: there is still no process-wide
+    budget, and logs merges now cause the largest rises (up to 3.2 GB).
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -787,6 +795,11 @@ Short form. Full description and mitigation for each risk are in
   297 and 567 s to 126 and 72 s, and metrics merges took 6.9-16.6 s
   instead of 21-46 s. Waits behind spans and logs merges are unchanged,
   and memtables still reach their limit at 75k. Still open.
+- **Streaming spans, diagnostic A/B (2026-11-26,
+  `bench-results/2026-11-26-spans-stream-ab/`).** The flush wait behind
+  spans merges fell from 787 and 1,392 s to 354 and 258 s. Waits behind
+  logs merges are now the largest share, at 854-1,208 s. Memtables still
+  reach the limit at 75k. Still open.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

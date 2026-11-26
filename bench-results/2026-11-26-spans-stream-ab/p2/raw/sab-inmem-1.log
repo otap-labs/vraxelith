@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.209178924560547}
+fixtures queryable 71 ms after acknowledgement
+load: offered 75000/s acked 74999/s retries 0 not_sent 0 req p99 4.0 ms trace p99 62.5 ms window p99 56.2 ms server CPU 22.5 s/M acked, generator 3.8 s/M; server RSS 122 -> 1968 MB (max 10409); idle end 504 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-26-spans-stream-ab/p2/raw/sab-inmem-1.json

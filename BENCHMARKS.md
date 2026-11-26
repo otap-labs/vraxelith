@@ -705,6 +705,37 @@ Both outputs pass every check:
 The duplicated data hides tie order and filter scale; a low-duplication
 span fixture is untested.
 
+### Streaming spans compaction: low-duplication check and a 75k A/B (2026-11-26)
+
+Diagnostic env toggle; the production default (spans in memory) is
+unchanged:
+[`bench-results/2026-11-26-spans-stream-ab/`](bench-results/2026-11-26-spans-stream-ab/README.md).
+
+- **Offline, low-duplication spans** (2.4 M spans, 701,251 trace ids,
+  equal-key groups with differing payloads across inputs and batch
+  boundaries):
+  - in memory: 26.6-27.0 s, 3.65 GB heap;
+  - streaming: 18.3-18.9 s, 1.06 GB;
+  - same rows, values, duplicates, order and CRCs;
+  - every input trace id in the filter;
+  - exact spans, events and links for eight looked-up traces.
+- **75k A/B** (ABBA, 30 minutes; logs and metrics stream in both arms;
+  every attempt kept):
+
+| | in memory (2 runs) | streaming spans (2 runs) |
+|---|---|---|
+| Large span merge RSS rise / median duration | +5.1 to +14.7 GB / 21.4, 45.6 s | -0.2 to +2.3 GB / 16.4, 13.8 s |
+| Flush wait behind spans merges | 787, 1,392 s | 354, 258 s |
+| Flush wait behind logs merges | 753, 1,398 s | 1,208, 854 s |
+| Peak server RSS | 10.4 GB; 16.2 GB (guard stop in the drain) | 7.6, 5.3 GB |
+| Rejections / Collector retries | 52 / 10; 396 / 129 | 173 / 59; 92 / 20 |
+
+**Predeclared verdicts:**
+- Q1: waits reduced, spike not. One streaming merge rose 2.3 GB against a
+  2.0 GB bound.
+- Q2: 75k not met. Memtables reach the limit in every run, and logs merges
+  are now the largest source of flush waits.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

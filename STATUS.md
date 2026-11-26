@@ -224,7 +224,17 @@ In `PLAN.md` order:
          stops, 14.5 MB): in memory 44-46 s and 10.35 GB of heap;
          streaming (probe only) 18 s and 404 MB, with byte-identical
          output (`bench-results/2026-11-25-spans-merge-offline/`). Spans
-         still merge in memory; a server A/B is not yet decided.
+         still merge in memory.
+       - Streaming spans, diagnostic
+         (`bench-results/2026-11-26-spans-stream-ab/`):
+         - Correct on low-duplication spans.
+         - In a 75k A/B, large span merges rose at most 2.3 GB, against
+           5.1-14.7 GB in memory, and flush waits behind span merges
+           halved. Predeclared Q1 verdict: waits reduced, spike not (one
+           merge exceeded the 2.0 GB bound).
+         - 75k still not met: memtables reach the limit, and logs merges
+           now dominate flush waits.
+         - Default unchanged.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 
