@@ -209,6 +209,15 @@ In `PLAN.md` order:
        359 MB and took 17.4 s, with equivalent output
        (`bench-results/2026-11-25-metrics-merge-offline/`). Production
        still merges metrics in memory.
+     - Streaming metrics compaction, diagnostic toggle
+       (`bench-results/2026-11-25-stream-metrics-ab/`):
+       - Correct on low-duplication data: every documented answer holds
+         through compacted segments.
+       - In a 75k A/B it removed the metrics merge spike: +0.7 to +1.5 GB
+         against +6.0 to +14.5 GB.
+       - The server still fails 75k: level-3 spans merges add 7.5-11.1 GB
+         (one guard stop per arm), and memtables reach the limit.
+       - Default unchanged.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

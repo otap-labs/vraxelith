@@ -1,0 +1,5 @@
+headroom before start: {"mem_available_gib":29.27576446533203}
+fixtures queryable 72 ms after acknowledgement
+SAFETY STOP at 1100.2 s: server RSS 16.0 GiB above the 16 GiB ceiling; terminating the server
+load: offered 75000/s acked 74998/s retries 0 not_sent 0 req p99 4.7 ms trace p99 65.9 ms window p99 48.0 ms server CPU 22.4 s/M acked, generator 3.9 s/M; server RSS 139 -> 16386 MB (max 16386); idle end 0 MB; mismatches 2
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/p2/raw/ab-stream-1.json

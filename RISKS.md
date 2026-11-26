@@ -532,6 +532,15 @@ Short form. Full description and mitigation for each risk are in
     359 MB in 17.4 s, with equivalent output (same rows and values, same
     sort keys at every position).
   - Production still uses the in-memory path for metrics and spans.
+- **Streaming metrics compaction, diagnostic A/B (2026-11-25,
+  `bench-results/2026-11-25-stream-metrics-ab/`).** Production default
+  unchanged.
+  - With metrics merges streamed, level-3 metrics merges raised RSS by at
+    most 1.5 GB, against 6.0-14.5 GB in memory.
+  - Level-3 spans merges, still in memory, raised RSS by 7.5-11.1 GB in
+    20 s. That caused one guard stop in each arm.
+  - Correctness checks on low-duplication metrics passed. Spans remain the
+    unbounded merge.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator

@@ -653,6 +653,32 @@ Setup:
 The in-memory peak is the decoded inputs (5.2 GB) plus the concatenation
 (5.1 GB), then the concatenation plus the sorted copy (5.1 GB).
 
+### Streaming metrics compaction: low-duplication correctness and a 75k A/B (2026-11-25)
+
+Diagnostic env toggle; the production default is unchanged:
+[`bench-results/2026-11-25-stream-metrics-ab/`](bench-results/2026-11-25-stream-metrics-ab/README.md).
+
+- **Correctness (low-duplication fixture, 1.07 M rows, 11 inputs).**
+  - Every documented metric answer holds through actual compacted
+    segments with both paths.
+  - Same rows, values, duplicates, declared order and CRCs.
+  - Streaming 2.8-3.0 s and 839 MB; in memory 3.8-4.5 s and 1.24 GB.
+- **75k A/B** (ABBA, 30 minutes, everything identical but the metrics
+  merge path; every attempt kept):
+
+| | in memory (2 runs) | streaming metrics (2 runs) |
+|---|---|---|
+| Level-3 metrics merge RSS rise | +6.0 to +14.5 GB | +0.7 to +1.5 GB |
+| Flush wait behind metrics merges, first 1100 s | 297, 567 s | 126, 72 s |
+| Flush wait behind spans merges, first 1100 s | 450, 595 s | 552, 569 s |
+| Peak server RSS | 10.5 GB; 16.6 GB (guard stop at 1253 s) | 16.4 GB (guard stop at 1100 s, spans merge); 12.5 GB |
+| Memtable-budget rejections / Collector retries | 113 / 30; 191 / 49 | 136 / 27; 156 / 36 |
+| Delivery after drain (completed runs) | exact | exact |
+
+**Streaming removed the metrics merge memory spike. The full server still
+does not meet the 75k criteria.** Level-3 spans merges (in memory) add
+7.5-11.1 GB and remain the largest source of flush waiting.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It

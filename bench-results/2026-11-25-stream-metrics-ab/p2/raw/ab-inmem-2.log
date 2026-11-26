@@ -1,0 +1,5 @@
+headroom before start: {"mem_available_gib":29.30642318725586}
+fixtures queryable 71 ms after acknowledgement
+SAFETY STOP at 1253.1 s: server RSS 16.2 GiB above the 16 GiB ceiling; terminating the server
+load: offered 75000/s acked 75000/s retries 0 not_sent 0 req p99 4.6 ms trace p99 72.9 ms window p99 44.9 ms server CPU 23.2 s/M acked, generator 3.9 s/M; server RSS 127 -> 16591 MB (max 16591); idle end 0 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/p2/raw/ab-inmem-2.json

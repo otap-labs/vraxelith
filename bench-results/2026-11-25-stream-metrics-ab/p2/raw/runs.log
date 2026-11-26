@@ -1,0 +1,12 @@
+2026-11-25T14:46:26-08:00 start ab-inmem-1 rate=75000 arm=grpc load=1.95 9.02 10.90 mem_available_gib=29.4 disk_gib=55 server=7b8e3233be46bbed otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 metrics_merge=inmem
+2026-11-25T15:21:41-08:00 collector ab-inmem-1 exit=0 server exit=0
+2026-11-25T15:21:41-08:00 end ab-inmem-1 exit=0 load=0.25 1.32 3.28 mem_available_gib=29.3
+2026-11-25T15:21:41-08:00 start ab-stream-1 rate=75000 arm=grpc load=0.25 1.32 3.28 mem_available_gib=29.3 disk_gib=55 server=7b8e3233be46bbed otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 metrics_merge=stream
+2026-11-25T15:40:57-08:00 collector ab-stream-1 exit=137 server exit=137
+2026-11-25T15:40:57-08:00 end ab-stream-1 exit=0 load=1.38 2.98 3.25 mem_available_gib=29.4
+2026-11-25T15:40:57-08:00 start ab-stream-2 rate=75000 arm=grpc load=1.38 2.98 3.25 mem_available_gib=29.4 disk_gib=55 server=7b8e3233be46bbed otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 metrics_merge=stream
+2026-11-25T16:16:02-08:00 collector ab-stream-2 exit=0 server exit=0
+2026-11-25T16:16:02-08:00 end ab-stream-2 exit=0 load=0.48 1.40 2.34 mem_available_gib=29.3
+2026-11-25T16:16:02-08:00 start ab-inmem-2 rate=75000 arm=grpc load=0.48 1.40 2.34 mem_available_gib=29.3 disk_gib=55 server=7b8e3233be46bbed otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 metrics_merge=inmem
+2026-11-25T16:36:59-08:00 collector ab-inmem-2 exit=137 server exit=137
+2026-11-25T16:36:59-08:00 end ab-inmem-2 exit=0 load=4.17 3.96 3.27 mem_available_gib=29.3

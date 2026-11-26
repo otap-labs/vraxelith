@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.400131225585938}
+fixtures queryable 132 ms after acknowledgement
+load: offered 75000/s acked 74999/s retries 0 not_sent 0 req p99 4.2 ms trace p99 59.9 ms window p99 57.5 ms server CPU 22.9 s/M acked, generator 3.8 s/M; server RSS 125 -> 1689 MB (max 10461); idle end 719 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-25-stream-metrics-ab/p2/raw/ab-inmem-1.json
