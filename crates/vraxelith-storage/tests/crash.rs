@@ -2025,3 +2025,101 @@ fn owned_work_racing_shutdown_is_awaited_or_refused() {
     }
     eprintln!("racing backups: {admitted} admitted, {refused} refused");
 }
+
+/// Reusing a surviving `Arc<Engine>` after the runtime that ran its owned
+/// work is shut down. A compaction is paused in its blocking merge before
+/// the output write, on runtime A, while the test keeps an engine reference
+/// outside it. Shutting runtime A down drops the owned task (and with it
+/// the manifest lock) while the blocking writer can still write. A flush of
+/// the same stream on the retained engine from runtime B must then either
+/// be refused promptly or wait for the writer: it must not publish a segment
+/// the old writer could still overwrite. After the writer is released and
+/// has finished, reopening finds an intact manifest and exactly the
+/// acknowledged rows.
+#[test]
+fn retained_engine_after_runtime_shutdown_cannot_collide_with_an_orphaned_writer() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let mut model = Model::default();
+    let rt_b = rt();
+    let (engine, _) = rt_b.block_on(Engine::open(cfg.clone())).unwrap();
+    rt_b.block_on(async {
+        // Three flushed segments (eligible), then rows only a later flush
+        // persists.
+        for i in 1..=4 {
+            let r = synth::logs_request(i, 1, 50, BASE, 10_000_000_000);
+            model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            if i < 4 {
+                engine.flush(true).await.unwrap();
+            }
+        }
+    });
+
+    let pause = Pause::first_hit("compaction-before-write");
+    let rt_a = rt();
+    let e = engine.clone();
+    rt_a.spawn(async move {
+        let _ = e.compact().await;
+    });
+    pause.wait_reached();
+    // Runtime A goes away: its tasks are dropped, the paused blocking
+    // writer is not (bounded wait, then return).
+    rt_a.shutdown_timeout(Duration::from_millis(500));
+
+    // The retained engine, from runtime B.
+    let e = engine.clone();
+    let flush = rt_b.spawn(async move { e.flush(true).await });
+    let settled = rt_b.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !flush.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    });
+    let while_paused = if settled {
+        Some(rt_b.block_on(flush).unwrap())
+    } else {
+        None
+    };
+    pause.release();
+    fail::remove("compaction-before-write");
+    match &while_paused {
+        // Prompt refusal to mutate the affected engine.
+        Some(Err(e)) => eprintln!("flush refused while the orphaned writer ran: {e}"),
+        // Serialization: the flush is still waiting for the writer.
+        None => eprintln!("flush waited for the orphaned writer"),
+        Some(Ok(n)) => panic!(
+            "a flush published {n} segment(s) while an orphaned compaction writer \
+             could still write"
+        ),
+    }
+    let _ = rt_b.block_on(engine.shutdown());
+    drop(engine);
+
+    // The writer has finished once its directory lease is gone.
+    let t = Instant::now();
+    let (engine, _) = loop {
+        match rt_b.block_on(Engine::open(cfg.clone())) {
+            Ok(v) => break v,
+            Err(Error::Config(m)) if m.contains("in use") => {
+                assert!(t.elapsed() < Duration::from_secs(10), "still locked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("reopen failed: {e}"),
+        }
+    };
+    let m = Manifest::load(d.path()).unwrap().unwrap();
+    let ids: Vec<u64> = m.all_segments().map(|s| s.id).collect();
+    let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), unique.len(), "segment ids are unique");
+    assert!(ids.iter().all(|id| *id < m.next_segment_id));
+    let report = rt_b.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&engine);
+    rt_b.block_on(engine.shutdown()).unwrap();
+}

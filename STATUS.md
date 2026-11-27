@@ -248,8 +248,10 @@ In `PLAN.md` order:
          - owned work is either admitted and awaited by shutdown, or
            refused before it starts;
          - blocking writers and obsolete segment handles hold the
-           data-directory lock until they finish (storage-engine.md F33,
-           F34).
+           data-directory lock until they finish;
+         - an owned operation dropped with its runtime marks the engine
+           fatal before releasing its locks, so a retained engine cannot
+           publish over an orphaned writer (storage-engine.md F33-F35).
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

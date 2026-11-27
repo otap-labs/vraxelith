@@ -339,6 +339,20 @@ new one. The engine becomes fatal (read-only) as today.
      either.
   4. **Process death.** The OS releases the file lock. Startup orphan
      removal deletes any partial file.
+  5. **A surviving engine after its runtime is gone.** The lease protects
+     a *reopen*. A retained `Arc<Engine>` used from another runtime needs
+     a second guard. If an owned operation's future is dropped before
+     completing (its runtime shut down), its manifest lock is released
+     while its blocking worker may still write.
+     - The owned future (`OwnedRun`) therefore marks the engine fatal
+       before it releases its locks.
+     - Admission and every manifest-lock holder check the fatal flag, so
+       later work on that engine is refused promptly (storage-engine.md
+       F35).
+     - Caller cancellation does not drop the owned future: the task
+       continues, so nothing changes for it.
+     - In the overlap design, every worker future is an `OwnedRun` for the
+       same reason.
 - **After a normal `shutdown()`**, no owned operation is running, and
   dropping the engine releases its lease. `LOCK` is released as soon as
   the last obsolete handle still held by a reader is dropped.

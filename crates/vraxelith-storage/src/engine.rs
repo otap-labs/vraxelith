@@ -685,6 +685,14 @@ impl Engine {
         self.closing.load(Ordering::SeqCst) || self.fatal.lock().is_some()
     }
 
+    /// Refuse to mutate state after a fatal error (flush checks this too).
+    fn check_not_fatal(&self) -> Result<()> {
+        match self.fatal.lock().clone() {
+            Some(m) => Err(Error::Fatal(m)),
+            None => Ok(()),
+        }
+    }
+
     fn check_writable(&self) -> Result<()> {
         if let Some(m) = self.fatal.lock().clone() {
             return Err(Error::Fatal(m));
@@ -883,10 +891,11 @@ impl Engine {
             if g.closed {
                 return Err(Error::ShuttingDown);
             }
+            self.check_not_fatal()?;
             g.active += 1;
         }
         let admitted = Admitted(this.clone());
-        let work = op(this);
+        let work = OwnedRun::new(this.clone(), op(this));
         tokio::spawn(async move {
             let _admitted = admitted;
             work.await
@@ -1098,6 +1107,7 @@ impl Engine {
             return Ok(round);
         }
         let mut manifest = self.manifest.lock().await;
+        self.check_not_fatal()?;
         loop {
             let Some((key, inputs)) = self.pick_compaction() else {
                 break;
@@ -1226,6 +1236,7 @@ impl Engine {
 
     async fn apply_retention_owned(&self, now_ns: i64) -> Result<usize> {
         let mut manifest = self.manifest.lock().await;
+        self.check_not_fatal()?;
         let expired: Vec<(StreamKey, Arc<SegmentHandle>)> = {
             let st = self.state.read();
             st.segments
@@ -1572,10 +1583,11 @@ impl Engine {
                 .this
                 .upgrade()
                 .ok_or_else(|| Error::Fatal("storage engine dropped".into()))?;
-            tokio::spawn(async move {
-                let mut manifest = this.manifest.lock().await;
-                this.flush_locked(&mut manifest, true).await
-            })
+            let e = this.clone();
+            tokio::spawn(OwnedRun::new(this, async move {
+                let mut manifest = e.manifest.lock().await;
+                e.flush_locked(&mut manifest, true).await
+            }))
             .await
             .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
             .map(|_| ())
@@ -1585,6 +1597,60 @@ impl Engine {
         let wal = &self.wal;
         tokio::task::block_in_place(|| wal.close())?;
         flush_result
+    }
+}
+
+/// The future of an owned operation (`run_owned`, and shutdown's final
+/// flush). Its task can be dropped before it completes only if its runtime
+/// shuts down (callers never abort it: a cancelled caller detaches). Then a
+/// blocking worker it started may still be writing segment or manifest
+/// files, and the manifest lock it holds is released with it. So, before
+/// that happens, the engine is marked fatal: every later flush, compaction,
+/// retention, backup or ingest on this engine is refused, and nothing can
+/// publish a file the orphaned worker could still overwrite. The directory
+/// lease keeps a new engine from opening until the worker has finished.
+struct OwnedRun<F> {
+    engine: Arc<Engine>,
+    work: Option<std::pin::Pin<Box<F>>>,
+}
+
+impl<F> OwnedRun<F> {
+    fn new(engine: Arc<Engine>, work: F) -> Self {
+        Self {
+            engine,
+            work: Some(Box::pin(work)),
+        }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for OwnedRun<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let work = self
+            .work
+            .as_mut()
+            .expect("owned work polled after completion");
+        let out = std::task::ready!(work.as_mut().poll(cx));
+        self.work = None;
+        std::task::Poll::Ready(out)
+    }
+}
+
+impl<F> Drop for OwnedRun<F> {
+    fn drop(&mut self) {
+        if self.work.is_some() {
+            self.engine.set_fatal(
+                "an owned storage operation was dropped before it completed (its runtime \
+                 shut down); a blocking writer it started may still be running"
+                    .into(),
+            );
+            // Only now release the locks the work holds.
+            self.work = None;
+        }
     }
 }
 
