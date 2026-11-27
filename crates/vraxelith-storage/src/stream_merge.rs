@@ -1,5 +1,4 @@
-//! Streaming compaction merge (used for logs and metrics; spans merge in
-//! memory).
+//! Streaming compaction merge, used for every signal.
 //!
 //! Segment files are sorted by their signal's sort key, so a merge can stream
 //! them instead of decoding, concatenating and sorting everything at once
@@ -451,7 +450,7 @@ mod tests {
     use super::*;
     use crate::engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};
     use arrow::array::Array;
-    use vraxelith_model::{convert_logs, convert_metrics, synth};
+    use vraxelith_model::{convert_logs, convert_metrics, convert_spans, synth};
 
     const BASE: u64 = 1_700_000_000_000_000_000;
 
@@ -803,6 +802,148 @@ mod tests {
             (1..out.num_rows()).any(|i| k[i] == k[i - 1] && full[i] != full[i - 1]),
             "some equal-key rows differ"
         );
+    }
+
+    /// Spans through `merge_segment_files` (the engine's entry point). Every
+    /// trace is split across inputs; the second input holds, for every span
+    /// of the first, a span with the same sort key `(trace_id, start_time)`
+    /// but a different span id, attributes, events and links; exact
+    /// duplicates repeat within and across inputs. The merge streams, keeps
+    /// every row with its multiplicity, orders ties by input then row, and
+    /// writes a trace filter containing every input trace id; looking a
+    /// trace up (filter, then scan) returns exactly its input spans, events
+    /// and links. The same holds with batches small enough to split ties.
+    #[test]
+    fn spans_split_traces_equal_keys_and_duplicates_through_merge_segment_files() {
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::trace::v1::span;
+        let d = scratch();
+        let (base, ids) = synth::traces_request(11, 6, 4, BASE, 1_000_000_000);
+        // Same trace ids and start times, different payloads.
+        let mut variant = base.clone();
+        let mut n = 0u8;
+        for rs in &mut variant.resource_spans {
+            for ss in &mut rs.scope_spans {
+                for sp in &mut ss.spans {
+                    n = n.wrapping_add(1);
+                    sp.span_id = vec![0xee, n, 0, 0, 0, 0, 0, 1];
+                    sp.attributes.push(KeyValue {
+                        key: "variant".into(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::IntValue(i64::from(n))),
+                        }),
+                        ..Default::default()
+                    });
+                    sp.events.push(span::Event {
+                        time_unix_nano: sp.start_time_unix_nano + 5,
+                        name: format!("variant-{n}"),
+                        ..Default::default()
+                    });
+                    sp.links.push(span::Link {
+                        trace_id: vec![n; 16],
+                        span_id: vec![n; 8],
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let a = convert_spans(&base, 0).unwrap().batch;
+        let b = convert_spans(&variant, 0).unwrap().batch;
+        let schema = Signal::Traces.schema();
+        let cat = |p: &[RecordBatch]| arrow::compute::concat_batches(&schema, p).unwrap();
+        let opts = SegmentOptions::default();
+        let parts = [cat(&[a.clone(), a.slice(0, 5)]), b.clone(), a.clone()];
+        let inputs: Vec<(PathBuf, u32)> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let sorted = segment::sort_batch(Signal::Traces, part).unwrap();
+                let p = d.path().join(format!("in/{i}.parquet"));
+                let w = segment::write_parquet(Signal::Traces, &sorted, &p, &opts).unwrap();
+                (p, w.crc32c)
+            })
+            .collect();
+        let read = |p: &Path| cat(&segment::read_parquet(p).unwrap());
+        let all = cat(&inputs.iter().map(|(p, _)| read(p)).collect::<Vec<_>>());
+        let conv = sort_converter(Signal::Traces).unwrap();
+        let keys = sort_keys(&conv, Signal::Traces, &all).unwrap();
+        let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
+        order.sort_by(|x, y| keys.row(*x as usize).cmp(&keys.row(*y as usize)));
+        let want = arrow::compute::take_record_batch(&all, &arrow::array::UInt32Array::from(order))
+            .unwrap();
+        // Rows of one trace: full-row encodings, events, links.
+        let trace = |batch: &RecordBatch, id: &str| -> (Vec<Vec<u8>>, usize, usize) {
+            let col = batch.column_by_name("trace_id").unwrap().as_string::<i32>();
+            let mask: arrow::array::BooleanArray =
+                col.iter().map(|v| Some(v == Some(id))).collect();
+            let sel = arrow::compute::filter_record_batch(batch, &mask).unwrap();
+            let len = |name: &str| {
+                let l = sel.column_by_name(name).unwrap().as_list::<i32>();
+                (0..l.len()).map(|i| l.value_length(i) as usize).sum()
+            };
+            (multiset(&sel), len("events"), len("links"))
+        };
+
+        let mut streamed = false;
+        let me = merge_segment_files(
+            d.path(),
+            "b",
+            1,
+            Signal::Traces,
+            0,
+            &inputs,
+            &opts,
+            1,
+            0,
+            0,
+            &mut |p: MergePhase<'_>| streamed |= matches!(p, MergePhase::Streamed(_)),
+        )
+        .unwrap();
+        assert!(streamed, "spans merges stream");
+        let small = merge_streaming(
+            d.path(),
+            "a",
+            1,
+            Signal::Traces,
+            0,
+            &inputs,
+            &opts,
+            1,
+            0,
+            0,
+            3,
+            &mut StreamStats::default(),
+        )
+        .unwrap();
+        for meta in [&me, &small] {
+            let out = read(&d.path().join(&meta.path));
+            assert_eq!(meta.rows, all.num_rows() as u64);
+            assert_eq!(multiset(&out), multiset(&all), "every row and duplicate");
+            assert_eq!(out, want, "sorted; ties in input order");
+            let f = segment::TraceFilter::load(
+                &d.path().join(meta.trace_filter_path.as_ref().unwrap()),
+                meta.trace_filter_crc32c,
+            )
+            .unwrap();
+            let in_ids = all.column_by_name("trace_id").unwrap().as_string::<i32>();
+            assert!(in_ids.iter().flatten().all(|id| f.may_contain(id)));
+            for raw in &ids {
+                let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+                assert!(f.may_contain(&id));
+                let (got, ev, ln) = trace(&out, &id);
+                let (exp, ev_in, ln_in) = trace(&all, &id);
+                // 4 spans in each of the three inputs, plus any duplicated.
+                assert!(exp.len() >= 12, "{id}: split across all inputs");
+                assert_eq!(got, exp, "the trace's spans, events and links");
+                assert_eq!((ev, ln), (ev_in, ln_in));
+                assert!(ev >= 4 && ln >= 4, "variant spans carry events and links");
+            }
+        }
+        // Equal-key groups really hold different spans.
+        let out = read(&d.path().join(&me.path));
+        let k = sort_keys(&conv, Signal::Traces, &out).unwrap();
+        let full = multiset_rows(&out);
+        assert!((1..out.num_rows()).any(|i| k.row(i) == k.row(i - 1) && full[i] != full[i - 1]));
     }
 
     /// Full-row encodings in row order (not sorted).

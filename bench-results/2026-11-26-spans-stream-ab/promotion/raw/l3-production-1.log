@@ -1,0 +1,7 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.331932067871094}
+stream_merge: 18.09 s, arrow out 0 MB, live heap 0 -> 0 MB (peak 404 MB), RSS 344 MB
+stream stats: StreamStats { crc_read_s: 0.053317448, decode_s: 4.307791628, key_convert_s: 0.170068136, order_check_s: 0.046096183, select_s: 0.5730762229999975, interleave_s: 2.962413417, parquet_write_s: 9.745226863999997, parquet_close_s: 0.030618959, filter_hash_s: 0.16135705900000002, filter_build_write_s: 0.032936279, input_batches: 174, output_batches: 172, rows: 11249280, input_file_bytes_held: 14514599, max_held_input_arrow_bytes: 214057800, max_output_batch_arrow_bytes: 28638338, max_writer_in_progress_bytes: 48209, max_pending_hashes: 4130040, distinct_trace_ids: 3410 }
+merge 18.09 s, peak live heap 404 MB
+checks: length+crc true rows 11249280 (equal true) sorted true full rows equal inputs true ties 27280 groups (11249280 rows, 0 differing) filter has all Some(true) (11249280 ids, 3410 distinct) identical to reference Some(true) keys equal None moved None
+trace checks: 11249280 input ids (3410 distinct) all in filter true; 3410 traces split across inputs; lookups [(4, 3304, true, 413, 413), (4, 3304, true, 413, 413), (4, 3304, true, 413, 413)]
+total 18.09 s; wrote /home/labhas/personal/vraxelith/bench-results/2026-11-26-spans-stream-ab/promotion/raw/l3-production-1.json

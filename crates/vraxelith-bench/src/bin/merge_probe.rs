@@ -5,14 +5,13 @@
 //!
 //! - `production` (default): the engine's own merge function
 //!   (`vraxelith_storage::merge_segment_files`, which `Engine::merge` runs
-//!   on a blocking thread). Logs and metrics merges stream their inputs
-//!   (`vraxelith_storage::stream_merge`); spans use the in-memory merge;
+//!   on a blocking thread). Every signal streams its inputs
+//!   (`vraxelith_storage::stream_merge`);
 //! - `in-memory`: `vraxelith_storage::merge_segment_files_in_memory`, the
-//!   merge logs and metrics used before streaming (baseline);
+//!   merge every signal used before streaming (reference);
 //! - `stream-diag`: `vraxelith_storage::stream_merge::merge_streaming`
 //!   called directly for the captured signal (keyed by
-//!   `Signal::sort_columns`). For logs and metrics this is what production
-//!   runs; for spans it is DIAGNOSTIC (production merges spans in memory).
+//!   `Signal::sort_columns`), the same merge production runs.
 //!
 //! In the in-memory merge, the phase callbacks (`MergePhase`) delimit the
 //! measured phases:

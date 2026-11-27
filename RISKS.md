@@ -566,6 +566,17 @@ Short form. Full description and mitigation for each risk are in
   - Low-duplication offline checks passed.
   - Default unchanged. R-28 stays open: there is still no process-wide
     budget, and logs merges now cause the largest rises (up to 3.2 GB).
+- **Spans compaction streams (2026-11-26; promotion evidence in
+  `bench-results/2026-11-26-spans-stream-ab/promotion/`).** Every signal
+  now merges through `stream_merge::merge_streaming`; the in-memory merge
+  remains only as a benchmark reference.
+  - **Decision:** span streaming is the default.
+  - **Recorded as is:** the predeclared 2.0 GB server-RSS criterion for
+    large span merges failed. One merge rose 2.3 GB, against 5.1-14.7 GB
+    in memory.
+  - **Recorded as is:** sustained 75k was not met.
+  - **Still open:** R-28 (no process-wide budget; compressed inputs held
+    whole; logs merges raise RSS by up to 3.2 GB) and R-36.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
@@ -799,7 +810,7 @@ Short form. Full description and mitigation for each risk are in
   `bench-results/2026-11-26-spans-stream-ab/`).** The flush wait behind
   spans merges fell from 787 and 1,392 s to 354 and 258 s. Waits behind
   logs merges are now the largest share, at 854-1,208 s. Memtables still
-  reach the limit at 75k. Still open.
+  reach the limit at 75k. Spans streaming is now the default (2026-11-26); still open.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
   size), parallelize flush, and admit or reject before converting. Done

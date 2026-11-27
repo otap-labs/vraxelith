@@ -707,8 +707,10 @@ span fixture is untested.
 
 ### Streaming spans compaction: low-duplication check and a 75k A/B (2026-11-26)
 
-Diagnostic env toggle; the production default (spans in memory) is
-unchanged:
+Measured with a diagnostic env toggle. Span streaming was then promoted
+to the default; the production route reproduces these outputs byte for
+byte (`promotion/` in the same directory). Decisions as recorded: the
+2.0 GB server-RSS criterion failed and sustained 75k was not met:
 [`bench-results/2026-11-26-spans-stream-ab/`](bench-results/2026-11-26-spans-stream-ab/README.md).
 
 - **Offline, low-duplication spans** (2.4 M spans, 701,251 trace ids,

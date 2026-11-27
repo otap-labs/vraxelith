@@ -482,7 +482,7 @@ fn compaction_refuses_an_input_that_does_not_match_its_checksum() {
     });
 }
 
-/// Logs and metrics compaction stream their inputs and rely on each being
+/// Compaction streams its inputs (every signal) and relies on each being
 /// sorted. A segment whose CRC matches the manifest but whose rows are out
 /// of order exactly at the merge's batch boundary (row 65,536) must fail
 /// the compaction before anything is published; the inputs stay live and
@@ -497,8 +497,14 @@ fn compaction_refuses_a_metrics_input_out_of_sort_order_at_a_batch_boundary() {
     refuses_input_out_of_sort_order_at_a_batch_boundary(Signal::Metrics);
 }
 
+#[test]
+fn compaction_refuses_a_spans_input_out_of_sort_order_at_a_batch_boundary() {
+    refuses_input_out_of_sort_order_at_a_batch_boundary(Signal::Traces);
+}
+
 /// A request of `signal` with `rows` rows (logs: one resource; metrics: five
-/// point types x series x points) and its converted batch.
+/// point types x series x points; spans: traces of 5 spans) and its
+/// converted batch.
 fn ordered_request(
     signal: Signal,
     seed: u64,
@@ -522,7 +528,13 @@ fn ordered_request(
             assert_eq!(b.num_rows(), rows);
             (OtlpRequest::Metrics(r), b)
         }
-        Signal::Traces => unreachable!("spans merge in memory"),
+        Signal::Traces => {
+            // Start times within 10 s: one 60 s test partition.
+            let (r, _) = synth::traces_request(seed, rows / 5, 5, BASE, 10_000_000_000);
+            let b = convert_spans(&r, 0).unwrap().batch;
+            assert_eq!(b.num_rows(), rows);
+            (OtlpRequest::Traces(r), b)
+        }
     }
 }
 

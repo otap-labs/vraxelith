@@ -234,7 +234,11 @@ In `PLAN.md` order:
            merge exceeded the 2.0 GB bound).
          - 75k still not met: memtables reach the limit, and logs merges
            now dominate flush waits.
-         - Default unchanged.
+         - Promoted (2026-11-26): span streaming is the default, so every
+           signal now compacts through the streaming merge.
+         - Recorded as is: the predeclared 2.0 GB server-RSS criterion
+           failed (one merge rose 2.3 GB), and sustained 75k was not met.
+         - R-28 and R-36 stay open.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

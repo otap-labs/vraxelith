@@ -1,0 +1,169 @@
+{
+  "args": {
+    "capture": "/home/labhas/personal/vraxelith/.tmp/spans/capture",
+    "out": "/home/labhas/personal/vraxelith/bench-results/2026-11-26-spans-stream-ab/promotion/raw/l3-production-3.json",
+    "scratch": "/home/labhas/personal/vraxelith/.tmp/promote2/scratch/l3-production-3",
+    "rss_limit_gib": 16.0,
+    "reserve_gib": 6.0,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/spans/reference.parquet",
+    "arm": "production"
+  },
+  "git_commit": "fd11478",
+  "allocator": "glibc defaults",
+  "stream": "bench/spans",
+  "signal": "spans",
+  "output_level": 3,
+  "inputs": [
+    {
+      "file": "0000000000000802.parquet",
+      "id": 802,
+      "level": 2,
+      "rows": 3706112,
+      "file_bytes": 4212974,
+      "crc32c": 854424009
+    },
+    {
+      "file": "0000000000000941.parquet",
+      "id": 941,
+      "level": 2,
+      "rows": 2249856,
+      "file_bytes": 3253371,
+      "crc32c": 4261314228
+    },
+    {
+      "file": "0000000000001086.parquet",
+      "id": 1086,
+      "level": 2,
+      "rows": 2249360,
+      "file_bytes": 3253059,
+      "crc32c": 3154388859
+    },
+    {
+      "file": "0000000000001283.parquet",
+      "id": 1283,
+      "level": 2,
+      "rows": 3043952,
+      "file_bytes": 3795195,
+      "crc32c": 965125405
+    }
+  ],
+  "input_rows": 11249280,
+  "input_file_bytes": 14514599,
+  "output_rows": 11249280,
+  "output_file_bytes": 9416625,
+  "decoded_batches": 174,
+  "merge_function": "vraxelith_storage::merge_segment_files",
+  "arm": "production",
+  "stream_stats": {
+    "crc_read_s": 0.025699617,
+    "decode_s": 4.24721099,
+    "key_convert_s": 0.16629601800000007,
+    "order_check_s": 0.045841484,
+    "select_s": 0.5759692950000073,
+    "interleave_s": 2.953730939000001,
+    "parquet_write_s": 9.733029516999999,
+    "parquet_close_s": 0.03423089,
+    "filter_hash_s": 0.15915055,
+    "filter_build_write_s": 0.032819079,
+    "input_batches": 174,
+    "output_batches": 172,
+    "rows": 11249280,
+    "input_file_bytes_held": 14514599,
+    "max_held_input_arrow_bytes": 214057800,
+    "max_output_batch_arrow_bytes": 28638338,
+    "max_writer_in_progress_bytes": 48209,
+    "max_pending_hashes": 4130040,
+    "distinct_trace_ids": 3410
+  },
+  "phases": [
+    {
+      "name": "stream_merge",
+      "seconds": 17.978349816,
+      "arrow_bytes_out": 0,
+      "live_heap_mb_start": 0.002803,
+      "live_heap_mb_end": 0.014385,
+      "live_heap_mb_peak": 404.101795,
+      "rss_mb_end": 343.83203125
+    }
+  ],
+  "checks": {
+    "output_path": "/home/labhas/personal/vraxelith/.tmp/promote2/scratch/l3-production-3/merged/0000000000000001.parquet",
+    "output_crc32c": 465561462,
+    "length_and_crc_match": true,
+    "decoded_rows": 11249280,
+    "rows_equal_input": true,
+    "sorted_by": [
+      "trace_id",
+      "start_time"
+    ],
+    "sort_order_holds": true,
+    "trace_ids_checked": 11249280,
+    "distinct_trace_ids": 3410,
+    "trace_filter_has_all_ids": true,
+    "trace_filter_bytes": 4640,
+    "full_rows_equal_inputs": true,
+    "duplicate_rows": 11222000,
+    "tie_groups": 27280,
+    "rows_in_tie_groups": 11249280,
+    "tie_groups_with_differing_rows": 0,
+    "tie_groups_across_output_batches": 169,
+    "reference": "/home/labhas/personal/vraxelith/.tmp/spans/reference.parquet",
+    "reference_crc32c": 465561462,
+    "identical_to_reference": true,
+    "reference_rows": null,
+    "sort_keys_equal_to_reference_row_by_row": null,
+    "rows_at_different_positions_than_reference": null
+  },
+  "trace_checks": {
+    "input_trace_ids": 11249280,
+    "input_distinct_trace_ids": 3410,
+    "trace_filter_has_all_input_ids": true,
+    "traces_split_across_inputs": 3410,
+    "lookups": [
+      {
+        "trace_id": "fff2a1c14a51a116569de52389e23111",
+        "input_files": 4,
+        "spans_in_inputs": 3304,
+        "filter_may_contain": true,
+        "spans_returned": 3304,
+        "rows_equal_inputs": true,
+        "events_returned": 413,
+        "links_returned": 413,
+        "events_in_inputs": 413,
+        "links_in_inputs": 413
+      },
+      {
+        "trace_id": "fff1edddfcef2008a1427ecaa4686b18",
+        "input_files": 4,
+        "spans_in_inputs": 3304,
+        "filter_may_contain": true,
+        "spans_returned": 3304,
+        "rows_equal_inputs": true,
+        "events_returned": 413,
+        "links_returned": 413,
+        "events_in_inputs": 413,
+        "links_in_inputs": 413
+      },
+      {
+        "trace_id": "ffe98d79cddf30d36fbecddb5d135964",
+        "input_files": 4,
+        "spans_in_inputs": 3304,
+        "filter_may_contain": true,
+        "spans_returned": 3304,
+        "rows_equal_inputs": true,
+        "events_returned": 413,
+        "links_returned": 413,
+        "events_in_inputs": 413,
+        "links_in_inputs": 413
+      }
+    ]
+  },
+  "total_seconds": 17.979291524,
+  "peak_live_heap_mb": 404.101795,
+  "peak_rss_mb": 414.48046875,
+  "headroom_before_start": {
+    "cgroup_headroom_gib": null,
+    "mem_available_gib": 29.334442138671875
+  },
+  "safety_stop": null
+}
