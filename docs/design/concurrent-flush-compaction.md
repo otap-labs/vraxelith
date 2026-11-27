@@ -1,14 +1,48 @@
 # Design: concurrent flush and compaction preparation, one serialized publication path
 
-Status: **proposed, for review** (2026-11-26, on `d4fc6ad`). Nothing here
-is implemented. Production code, benchmarks and the scheduler are
-unchanged.
+Status: **proposed, for review**. Revision 2 (2026-11-26, on `0c735f2`;
+code at `d4fc6ad`). Nothing here is implemented. Production code,
+benchmarks and the scheduler are unchanged.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**
 - **The predeclared 2.0 GB span-RSS criterion failed** (one streaming span
   merge rose 2.3 GB; `bench-results/2026-11-26-spans-stream-ab/`).
 - **R-28 and R-36 stay open.**
+
+## Changes in revision 2
+
+1. **Liveness of memory permits against locks.**
+   - Revision 1 let a backup hold `publish` while its forced flush waited
+     for memory that a prepared merge held. The merge, in turn, waited for
+     `publish` to release that memory: a deadlock.
+   - Now no operation waits for memory while it holds `publish`.
+   - Permits are released when preparation ends, before queuing for
+     `publish`.
+   - A backup prepares its flush before it takes `publish` (section 7.4,
+     walkthrough A).
+2. **Fatal publication.**
+   - Defined what a prepared operation queued behind a failed manifest
+     store does.
+   - Which locks and permits it holds, and who releases them
+     (section 4.7, walkthrough B).
+3. **Estimates versus enforceable bounds.**
+   - Revision 1 claimed a merge never exceeds its reservation by more
+     than one output batch. That is not enforceable: Arrow and Parquet
+     allocate inside library code.
+   - Section 7.2 now separates admission estimates, exact quantities, and
+     check-after-allocate limits.
+   - Input CRCs are verified before any Parquet metadata is parsed. Revision
+     1 read footers of unverified files.
+4. **Shutdown and directory ownership.**
+   - Revision 1 claimed shutdown ends within one output batch. That is
+     corrected: no fixed time bound exists (section 4.6).
+   - Section 4.8 states how worker ownership of the data directory ends
+     before another engine can open it.
+
+Also added:
+- an acceptance test that drives the real background loop (section 9.2);
+- a due-to-publication measure for the A/B (section 10).
 
 ## 1. Problem
 
@@ -22,421 +56,585 @@ still cannot start while a merge runs. In the two all-streaming runs at
 | sab-stream-2 | 47.9 s | 854 / 258 / 163 s | 464 s | 14 s | 92 / 20 |
 
 - **Waits inside merges.** 70-73% of the flush waiting fell inside a
-  merge: 1,775 and 1,275 s.
+  merge.
 - **The cause** is the manifest lock. `compact_round` holds it for each
-  whole merge (decode, interleave, Parquet write, filter, publication).
-  `flush_locked` needs the same lock before writing its file, so a flush
-  becomes due, waits for the merge to finish, then writes.
-- **Not addressed here.** The waits outside merges (flushes within one
-  pass run one after another, WAL commit waits) are a separate problem.
+  whole merge, and `flush_locked` needs it before writing its file.
+- **Not addressed here.** The waits outside merges: flushes within one
+  pass run one after another, and WAL commit waits.
 
 ## 2. Goal and non-goals
 
-**Goal.** One background compaction and one flush may *prepare* their
-output files at the same time. Every manifest change still goes through
-one serialized publication path.
+**Goal.** One background compaction and one flush may *prepare* output
+files at the same time. Every manifest change still goes through one
+serialized publication path.
 
 **Unchanged:**
 - the manifest format;
-- the durable publication order (file, file sync, directory sync,
-  manifest tmp, sync, rename, directory sync);
+- the durable publication order;
 - the WAL reclamation rule (section 6);
 - reader snapshot semantics;
 - backup consistency;
-- the per-stream order of flushed memtables.
+- per-stream flush order;
+- CRC verification of every input before it is decoded or parsed.
 
 **Not in scope:**
-- parallel flushes of different streams;
+- parallel flushes;
 - more than one concurrent merge;
-- splitting merges by time;
 - a process-wide memory budget (R-28).
 
-## 3. Today
+## 3. Today (`d4fc6ad`)
 
 ```
 maintenance loop (one task):
   flush(false)                     -- manifest lock: prepare + publish each memtable
-  compact_round(yield_to_flush)    -- manifest lock held across every merge:
-       pick -> merge (prepare 10-50 s) -> publish -> pick -> ...
-  (yield between merges only; never inside one)
-explicit compact(), apply_retention(), backup(): manifest lock for their whole duration
+  compact_round(yield_to_flush)    -- manifest lock held across every merge
+compact(), apply_retention(), backup(): manifest lock for their whole duration
 ```
 
-- **Ids.** `next_segment_id` is read from the in-memory manifest under the
-  lock.
+- **Ids.** Segment ids come from `next_segment_id` under the lock.
 - **Run ownership.** Every lock holder runs on its own task (`run_owned`,
-  R-38). A cancelled caller therefore never releases the lock while a
-  worker still writes.
+  R-38), so a cancelled caller cannot release the lock while a worker
+  writes.
+- **The directory lock** (`Engine::_lock`, an exclusive file lock on
+  `LOCK`) is released when the `Engine` is dropped.
 
 ## 4. Proposal
 
-### 4.1 Locks and their order
+### 4.1 Locks, permits and their order
 
-| Lock | Held for | Holders |
-|---|---|---|
-| `flush_slot` (mutex) | one flush pass, prepare and publish | maintenance flush worker, explicit `flush()`, `backup()`, `shutdown()` |
-| `compaction_slot` (mutex) | one compaction round | maintenance compaction worker, explicit `compact()` |
-| `publish` (the existing manifest mutex) | applying one change to the latest manifest: validate, store, update in-memory state | flush publication, merge publication, retention, backup (whole copy) |
+| Resource | Kind | Held for | Holders |
+|---|---|---|---|
+| `flush_slot` | async mutex | one flush pass, from preparation to publication | flush worker, explicit `flush()`, `backup()`, `shutdown()` |
+| `compaction_slot` | async mutex | one compaction round | compaction worker, explicit `compact()` |
+| `publish` | the existing manifest mutex | applying one change to the latest manifest | flush and merge publication, retention, backup (copy phase) |
+| memory permits | byte semaphore (section 7) | **preparation only** | flush and merge preparation |
 
-- **Lock order.** Take `flush_slot`, then `compaction_slot`, then
-  `publish`. Nothing waits for a slot while holding `publish`, and nothing
-  holds `compaction_slot` while waiting for `flush_slot`. Only backup and
-  shutdown take more than one slot.
-- **Flush order.** One flush at a time keeps the existing per-stream rule:
-  frozen memtables flush oldest first, so a stream's flushed rows are a
-  sequence-number prefix.
-- **Merges.** One merge at a time (the compaction slot) keeps the picker's
-  view simple. Two merges can never claim the same input.
+**Rules:**
+
+- **R1. Lock order.** Take `flush_slot`, then `compaction_slot`, then
+  `publish`. Nothing takes a slot while holding `publish`.
+- **R2. No memory wait under `publish`.** No task waits for memory permits
+  while it holds `publish`. A task that holds `publish` never needs new
+  memory permits.
+- **R3. Permits end with preparation.** Permits are released when
+  preparation ends, after the output files are written and synced, or
+  when preparation is abandoned. They are never held while waiting for
+  `publish`.
+- **R4. Every holder finishes and releases.** Each holder of `publish`
+  completes in bounded work: one manifest store and an in-memory swap, or
+  a backup copy. It then releases `publish` whether it succeeded or
+  failed.
+
+**Why there is no wait cycle.**
+- **Permits.** A task waiting for permits holds at most a slot (R2). A
+  task that holds permits is preparing, and preparation needs no lock it
+  does not already hold (R3). Slot holders never wait on each other
+  except in R1 order.
+- **`publish`.** A task waiting for `publish` holds no permits (R3), and
+  `publish` holders do not wait for anything (R4).
 
 ### 4.2 Scheduling: two workers instead of one loop
 
-`run_maintenance` starts two owned tasks.
+`run_maintenance` starts two owned tasks, tracked by the engine
+(section 4.8).
 
-- **Flush worker.** It waits on `flush_needed` (already notified when
-  `insert_mem` freezes a memtable and on a memtable-budget rejection) or
-  on the tick. When `flush_due()` is true, it takes `flush_slot` and runs
-  one pass. The pass never takes `compaction_slot`, so a running merge
-  cannot delay it beyond its short `publish` sections.
-- **Compaction worker.** It waits on the tick or on a "segments published"
-  notification. It takes `compaction_slot` and runs a round of merges. It
-  no longer needs to yield to flushes (`yield_to_flush`), because flushes
-  no longer wait for it. Trim-after-compaction moves to this worker
-  unchanged. A trim still takes no engine lock.
-- **Retention** stays on the tick. It takes only `publish`.
+- **Flush worker.** It wakes on `flush_needed` or on the tick. When
+  `flush_due()` is true, it takes `flush_slot` and runs one pass. It never
+  takes `compaction_slot`.
+- **Compaction worker.** It wakes on the tick or on a "segments published"
+  notification. It takes `compaction_slot` and runs a round. The
+  `yield_to_flush` rule is no longer needed. Trim-after-compaction stays
+  in this worker and takes no engine lock.
+- **Retention** runs from the compaction worker's tick. It takes only
+  `publish`.
 
 ### 4.3 Sequence: one overlapping flush and merge
 
 ```
-t   compaction worker (holds compaction_slot)        flush worker                          publish lock
-0   pick inputs {L0:a,b,c,d} from state snapshot
-    reserve merge memory (5)
-    id = alloc_id() -> 1001
-1   prepare: stream-merge a..d into
-      segments/t/logs/0000000000001001.parquet.tmp
-2                                                     memtable M (stream t/logs) becomes due;
-                                                      flush_needed notified
-3                                                     take flush_slot; reserve flush memory
-                                                      ids = alloc_id() -> 1002 (and 1003 if
-                                                        M spans two partitions)
-4                                                     prepare: concat, split, sort, write
-                                                        0000000000001002.parquet(.tmp -> rename),
-                                                        sync file and directory
-5                                                     take publish ----------------------->  held
-                                                      next = latest.clone(); append 1002;
-                                                      flushed_seq, max_seq; store; swap state
-                                                      (add handle, pop M); release publish <-- released
-6                                                     truncate_wal() (rule unchanged, section 6)
-7   ... still writing 1001 ...
-8   prepare done: rename 1001.tmp -> 1001.parquet,
-      write 1001.tfilter, sync, directory sync
-9   take publish --------------------------------------------------------------------------->  held
-    validate: a,b,c,d still in latest manifest for t/logs (section 4.5)
-    next = latest.clone(); remove a..d; add 1001; store; swap state;
-    mark a..d obsolete; release publish <-------------------------------------------------------  released
-10  release reservation; pick again or end round
+compaction worker [holds compaction_slot]        flush worker                        publish
+pick {a,b,c,d}; take merge permits (7.3)
+id 1001; prepare 1001.parquet.tmp ...
+                                                 M due -> flush_needed
+                                                 take flush_slot; take flush permits
+                                                 ids 1002(,1003); write+sync 1002.parquet
+                                                 release flush permits (R3)
+                                                 take publish --------------------->  held
+                                                 apply to latest manifest; store;
+                                                 swap state (add 1002, pop M)
+                                                 release publish <-------------------  free
+                                                 truncate_wal(); release flush_slot
+... write+sync 1001.parquet, 1001.tfilter
+release merge permits (R3)
+take publish ----------------------------------------------------------------------->  held
+validate a..d live in latest manifest (4.5); store; swap; mark a..d obsolete
+release publish <--------------------------------------------------------------------  free
 ```
-
-The flush published at step 5, while the merge was still preparing.
-Before this design it would have started only after step 9.
 
 ### 4.4 Collision-free output paths
 
-- **One allocator.** Segment ids come from a single in-memory allocator
-  (`AtomicU64`). At open it is set to `manifest.next_segment_id`, after
-  orphan removal. `alloc_id()` returns a fresh id that no other operation
-  holds.
-- **File names.** A file path is `segments/<tenant>/<signal>/<id:016>.parquet`
-  (and `.tfilter`), so ids that differ give paths that differ, even when
-  a flush and a merge target the same stream and partition.
-- **Publication.** It sets
-  `next.next_segment_id = max(latest.next_segment_id, highest id it publishes + 1)`.
-  An id allocated and then abandoned leaves a gap. Gaps are valid: ids
-  only need to be unique and increasing.
-- **After a restart.** The allocator starts again from the manifest. An
-  id that was allocated but never published can be handed out again. This
-  is safe because `Engine::open` deletes every file not referenced by the
-  manifest (`remove_orphans`, `.tmp` files included) before any new file
-  is written.
-- **Why the allocator is needed.** Today the id comes from the manifest
-  under the lock, so the lock is what prevents collisions. Once
-  preparation runs outside the lock, a separate allocator is required.
+- **One allocator.** Segment ids come from an in-memory `AtomicU64`. At
+  open, after orphan removal, it is set to `manifest.next_segment_id`.
+- **Unique paths.** Each prepared file is named
+  `segments/<tenant>/<signal>/<id:016>.parquet` (and `.tfilter`) with a
+  fresh id, so a concurrent flush and merge never share a path.
+- **Publication** sets `next_segment_id = max(latest.next_segment_id,
+  highest published id + 1)`. Abandoned ids are gaps.
+- **After a restart** the allocator starts from the manifest again. That
+  is safe because `Engine::open` removes every unreferenced file
+  (`.tmp` files included) before writing anything.
 
 ### 4.5 Merge input validation before publication
 
-The merge prepared against a snapshot of state taken when it picked its
-inputs. Under `publish` it applies its change to the **latest** manifest,
-not to that snapshot:
+Under `publish`, the merge applies its change to the **latest** manifest:
 
-1. Its stream entry must still list every input id. Retention, or an
-   explicit operation that removed one, invalidates the merge.
-2. Input ids are unique and never reused while published, so presence by
-   id is sufficient. Partition and level cannot change for a published
-   id.
-3. On success: `next = latest.clone()`; remove the input ids from that
-   stream's entry; add the output's metadata; bump `version` and
-   `next_segment_id`; `publish(next)` (store, then swap). In-memory state
-   is updated under the state write lock as today: inputs out, output in,
-   in one step. Then the inputs are marked obsolete.
-4. On failure (an input is gone): nothing is published. The output files
-   are deleted before `publish` is released. Their ids were never
-   published, so no reader or manifest can reference them. The round
-   continues with a new pick, and a counter records the stale merge.
+1. If the engine is fatal, stop (section 4.7).
+2. The stream entry must still list every input id. Ids are unique and
+   never reused while published, so presence by id is sufficient.
+3. On success: clone the latest manifest, remove the inputs, add the
+   output, bump `version` and `next_segment_id`, then store. Swap
+   in-memory state under the state write lock: inputs out and output in,
+   in one step. Then mark the inputs obsolete.
+4. If an input is gone (retention removed it): publish nothing. Delete the
+   prepared files while still holding `publish`; they were never
+   referenced. Then pick again.
 
-A flush publication validates nothing about other segments. It only
-appends its outputs and advances `flushed_seq` and `max_seq` of its own
-stream on the latest manifest. Because only one flush runs at a time, its
-memtable is still the oldest frozen one of its stream.
+A flush publication appends its outputs and advances its stream's
+`flushed_seq` and `max_seq` on the latest manifest. Only one flush runs at
+a time, so its memtable is still the oldest frozen one of its stream.
 
-### 4.6 Prepared output on cancellation, shutdown or crash
+### 4.6 Cancellation and shutdown (corrected)
 
-| Event | Flush | Merge |
-|---|---|---|
-| Caller cancelled (dropped future) | The work runs on its own task (`run_owned`) and completes or fails; nothing is half-published | Same |
-| Shutdown | `shutdown()` sets `closing`; takes `flush_slot`; waits for the compaction worker to finish or abandon; then runs the final forced flush and closes the WAL. A flush in progress completes | The streaming merge checks `stopping()` between output batches. If set, it stops before publication, deletes its `.tmp` output and returns `Abandoned`; the compaction slot is released |
-| Publication fails (manifest store) | Fatal, as today; later publications fail with the fatal error | Same |
-| Crash before publication | Output files (`.tmp` or final name) are not in the manifest: removed as orphans at the next open | Same |
-| Crash after `MANIFEST` rename, before state swap or input deletion | The manifest is authoritative on reopen; the output is live; the memtable rows are covered and WAL replay skips them by `flushed_seq` | The output is live; the inputs are no longer in the manifest and are removed as orphans |
+- **Caller cancelled.** The work runs on an owned task and completes or
+  fails. Nothing is half-published.
+- **Shutdown**, in order:
+  1. Set `closing`. From then on, `run_owned` refuses new operations with
+     `ShuttingDown`, and the workers stop starting new work.
+  2. **Compaction worker.** At its next abandon point it deletes its
+     `.tmp` output, releases its permits and `compaction_slot`, and exits.
+     The abandon points are:
+     - before reading inputs;
+     - after the CRC checks;
+     - between output batches;
+     - before the filter build;
+     - before taking `publish`.
+     A merge that already holds `publish` completes its publication (R4).
+  3. **Flush worker.** It finishes its current pass and exits. A flush is
+     never abandoned: its rows are only in the memtable and the WAL.
+  4. **Backup.** A backup in progress finishes its copy.
+  5. Take `flush_slot`, run the final forced flush (skipped if fatal, as
+     today), close the WAL, and await both worker tasks (section 4.8).
+- **No fixed time bound** (correcting revision 1). Shutdown waits for the
+  longest step that cannot be interrupted. Each step's duration depends
+  on its data:
+  - one output batch of up to 64K rows: interleave and Parquet encode;
+  - reading and verifying the input files;
+  - building one trace filter;
+  - one flush pass over every frozen memtable;
+  - one backup copy.
 
-There is no new on-disk state, so recovery needs no change. Bounded
-shutdown time follows from the per-batch abandon check: at most one
-64K-row output batch after `closing` is set.
+  The guarantee is that shutdown ends after the current step of each
+  operation, not within a stated time.
+
+### 4.7 Fatal publication
+
+A manifest store that fails (rename, file sync or directory sync) leaves
+the durable manifest unknown. It is either the previous manifest or the
+new one. The engine becomes fatal (read-only) as today.
+
+- **Holder of `publish` when the store fails.** It sets fatal and returns
+  the error. Releasing its guard releases `publish`; returning from its
+  owned task releases its slot.
+- **Every other task, at its next `publish` acquisition or abandon
+  point:**
+  - sees fatal;
+  - does **not** store, swap or delete anything in the data directory.
+    A prepared output is referenced by neither candidate manifest, so the
+    next open removes it as an orphan;
+  - releases what it holds, ends its operation with the fatal error, and
+    exits.
+- **Effect on the engine.** Ingest is refused. Queries continue on the
+  in-memory state, as today. `shutdown()` skips the final flush and closes
+  the WAL.
+- **On reopen:**
+  - the loaded manifest decides which publication survived;
+  - orphan removal deletes unreferenced prepared files;
+  - WAL replay restores every acknowledged row that no published segment
+    holds.
+
+### 4.8 Worker ownership and the directory lock
+
+- **Today.** `run_owned` tasks hold an `Arc<Engine>`, which keeps the
+  engine and its `LOCK` file lock alive while they run. But the
+  `spawn_blocking` closures that write segment and manifest files hold
+  only paths.
+  - If the async side of an operation were dropped (for example the
+    runtime shuts down without `shutdown()`), the last `Arc<Engine>`
+    could drop.
+  - That would release `LOCK` while a blocking thread still writes or
+    renames a file.
+  - A new engine in the same process could then open the directory and
+    run orphan removal while the old thread writes.
+- **Proposed:**
+  1. **Tracked tasks.** The engine owns a task tracker. Both workers and
+     every `run_owned` operation are spawned through it. `shutdown()`
+     closes the tracker and awaits every tracked task.
+  2. **Leases.** The directory lock becomes a `DirLease`
+     (`Arc<fs::File>`). Every blocking closure that writes into the data
+     directory captures a clone. The engine holds one as well.
+
+     `LOCK` is released only when the engine **and** every lease are
+     dropped, which is after the last writer returns. A writer that
+     outlives its async task therefore keeps the directory locked until
+     it finishes. Another `Engine::open`, in any process, keeps failing
+     with the existing "locked" error until then.
+  3. **Process death.** The OS releases the file lock. Startup orphan
+     removal deletes any prepared file.
+- **After a normal `shutdown()`**, all tracked tasks have returned and no
+  lease remains except the engine's own. Dropping the engine releases
+  `LOCK` at once.
 
 ## 5. Readers, backup, retention
 
 - **Reader snapshots** are unchanged.
-  - A snapshot is taken under the state read lock: committed memtable
-    rows plus the published segment handles.
-  - Prepared outputs are not in state and are invisible until their
-    publication swaps them in. That swap is atomic under the state write
-    lock: for a flush, add the segments and pop the memtable; for a merge,
-    remove the inputs and add the output.
-  - A snapshot therefore sees each row exactly once, either before or
-    after a swap.
-  - The handles a reader holds keep obsolete input files on disk until it
-    drops them, as today.
-- **Backup** takes `flush_slot` and then `publish`, and holds `publish`
-  for the forced flush and the whole copy, as today.
-  - A merge preparing during a backup can finish preparing, but cannot
-    publish until the backup releases `publish`.
-  - The backup's manifest copy lists only published segments, whose files
-    it pins, so the copy is consistent. Prepared, unpublished outputs are
-    never copied.
-- **Retention** takes `publish` only.
-  - It may remove a segment that a preparing merge uses as input. That
-    merge then fails validation (section 4.5) and discards its output, so
-    expired data is never resurrected.
+  - Prepared outputs are invisible until publication swaps them in. That
+    swap is atomic under the state write lock.
+  - A reader sees each row exactly once.
+  - Held handles keep obsolete input files on disk until dropped.
+- **Backup** takes `flush_slot`, prepares its forced flush **without**
+  `publish` (permits as any flush, R2), and publishes it. It then holds
+  `publish` for the copy, as today.
+  - A merge prepared meanwhile waits for `publish`, holding no permits
+    (R3), and publishes after the copy.
+  - The copy lists only published segments, pinned by their handles, so
+    it is consistent. Prepared, unpublished outputs are never copied.
+- **Retention** takes `publish`. A merge whose input it removed fails
+  validation (4.5) and discards its output, so expired data is never
+  resurrected.
 
 ## 6. WAL reclamation rule (unchanged)
 
-- **The rule.** WAL records through sequence `s` are reclaimed only when
-  every row with a sequence `<= s` is in a durably published segment.
-  `truncate_wal` computes `s` as the minimum sequence still in any
-  memtable, under `ingest_order`, minus one.
-- **Why concurrency keeps it.** A memtable leaves state only in its
-  flush's publication, after the manifest naming its segment is durable.
-  `truncate_wal` still runs after a flush publication, outside `publish`.
-- **Merges never move the floor.** A merge never reclaims WAL. Its output
-  carries the union of its inputs' sequence ranges.
-- **Persist before unlink.** The writer-serialized `reclaim_through`
-  (persist the new start, then unlink, then sync the directory) is
+- **The rule.** WAL records through `s` are reclaimed only when every row
+  with a sequence `<= s` is in a durably published segment. `s` is the
+  minimum sequence still in any memtable, under `ingest_order`, minus
+  one.
+- **Why concurrency keeps it.**
+  - A memtable leaves state only in its flush's publication, after the
+    manifest naming its segment is durable. `truncate_wal` runs after that
+    publication, outside `publish`.
+  - Merges never reclaim WAL.
+- **Persist before unlink.** The writer-serialized `reclaim_through` is
   untouched.
 
-## 7. Memory: what each operation may use, and the flush reservation
+## 7. Memory
 
-A worker-count limit (one flush, one merge) bounds how many operations
-run, not how many bytes they use. This design therefore adds a byte
-budget for maintenance work.
+A worker-count limit bounds operations, not bytes, so this design adds a
+byte budget.
 
-- **`maintenance_memory_bytes`** (new, default 1.5 GiB): a byte semaphore
-  shared by the flush and compaction workers.
-- **`flush_reserve_bytes`** (derived): a part of the budget that only a
-  flush can take. Compaction may hold at most
-  `maintenance_memory_bytes - flush_reserve_bytes`.
-- **Config validation** refuses a budget smaller than
-  `flush_reserve_bytes` plus the minimum merge reservation (two inputs,
-  4K-row batches). The engine therefore cannot start in a state where
-  either worker can never run.
+- **`maintenance_memory_bytes`** (new; default 1.5 GiB): a byte semaphore
+  for flush and merge preparation.
+- **`flush_reserve_bytes`**: a share only flushes may take. Merges may
+  hold at most `budget - flush_reserve_bytes`.
+- **Config validation** refuses a budget that cannot fit the flush
+  reserve plus a minimum merge (section 7.3).
 
-### 7.1 Flush
+### 7.1 What is counted, and what kind of number it is
 
-- **Estimate.** `reserve = 3 x memtable accounted bytes + writer_bound`.
-  - The 3x covers the three copies a flush makes today: concatenation,
-    partition split, and the sorted copy in `write_segment`.
-  - `writer_bound` covers the Parquet writer's in-progress row group (at
-    most `max_row_group_rows` rows) plus the trace-id strings for the
-    filter.
-- **The flush reserve** is the estimate for the largest frozen memtable
-  allowed: `memtable_flush_bytes + max_request_bytes`, because a memtable
-  freezes once it reaches `memtable_flush_bytes` and one more request can
-  overshoot it. With the defaults (64 MiB + 32 MiB) that is about
-  300 MiB.
-- **A flush within the reserve never waits.** Because only one flush runs
-  at a time, it obtains the reserve immediately, whatever compaction
-  holds.
-- **A larger flush** (a memtable grown past the reserve) takes the excess
-  from the shared part of the budget. If that part is held by a merge, it
-  waits for the merge's next release point (7.2) and never blocks on the
-  whole merge.
+| Quantity | Kind | How it is known |
+|---|---|---|
+| Compressed input bytes held for the merge (files read whole for the CRC check) | **Exact, enforceable** | Manifest `file_bytes`, summed before reading |
+| Number of inputs; rows per decoded batch; rows per output batch; rows per Parquet row group | **Exact, enforceable** | Configuration and the merge's own choice |
+| Trace-id hashes | **Exact, enforceable** | Entry count x 8 bytes, deduplicated at the threshold |
+| Decoded bytes of the current input batches | Estimate before decoding; **measured after** | Footer uncompressed sizes, parsed only after the CRC check; then `get_array_memory_size` |
+| Output batch; sort keys; interleave indices | Estimate before; **measured after** | Rows x measured bytes per row |
+| Parquet writer in-progress buffers | Estimate before; **measured after each write** | `ArrowWriter::in_progress_size` |
+| Flush copies (concatenation, partition split, sorted copy) | **Estimate** | 3 x accounted memtable bytes. Accounted bytes run 1.3-1.6x below real allocations (R-28) |
+| Allocator overhead, fragmentation, retention | **Not counted, not bounded** | RSS can exceed counted bytes |
 
-### 7.2 Merge
+**Enforceable bounds** are those on exact quantities: they are checked
+before the allocation happens.
 
-- **Estimate, before preparation**, from data already known or cheap to
-  read (the Parquet footers, without decoding):
-  - the compressed input bytes, held whole for the CRC check, as today;
-  - `inputs x batch_rows x decoded bytes per row`, from the footers'
-    uncompressed row-group sizes;
-  - one output batch: `batch_rows x the widest input's bytes per row`;
-  - the writer's row group;
-  - the trace-id hashes: `min(rows, HASH_COMPACT_AT) x 8` plus
-    `distinct_estimate x 8`;
-  - the filter build.
-- **If the reservation cannot be obtained**, the worker shrinks the merge
-  before it waits:
-  1. it halves `batch_rows` down to 4K rows;
-  2. it then takes fewer inputs (oldest first, at least 2);
-  3. only then does it wait for budget, holding nothing.
+Decoded and encoded sizes can only be **estimated** before allocation and
+**checked after** it. A single row can be arbitrarily wide within the
+request size limit. So the budget is:
+- **admission by estimate**, enforced exactly for the exact quantities;
+- **check-after-allocate** for the measured ones.
 
-  A flush is never blocked by that wait.
-- **Growth beyond the estimate.** A merge that finds itself growing (a row
-  wider than the footer average) tries to top up between output batches.
-  If it cannot, it abandons, deletes its `.tmp` output and retries with
-  half the batch rows. A counter records it. A merge therefore never
-  exceeds its reservation by more than one output batch.
+When a measured value exceeds what the operation holds:
+- **A merge** tries to take the difference. If it cannot, it abandons at
+  that point, deletes its `.tmp` output and releases its permits. It
+  retries later with half the batch rows (down to 4K) or fewer inputs.
+- **A flush** takes the difference from the shared part, never waiting
+  under `publish` (R2). If the shared part is held by a merge, the merge
+  is signalled to abandon at its next abandon point (flush priority,
+  section 7.4).
 
-### 7.3 Covered and not covered
+**The overshoot is not a fixed number of bytes.** Between two checks a
+merge can exceed its permits by at most the measured size of one set of
+current input batches plus one output batch. A flush can exceed its
+estimate until its next check. Both overshoots are recorded as counters.
 
-- **Covered** (live heap, counted against the budget): all flush and merge
-  allocations listed above. That is input file bytes, decoded batches,
-  sort keys, interleave indices, output batches, Parquet writer buffers,
-  trace-id hashes and filters.
-- **Not covered:**
-  - memtables (their own hard limit and admission check);
-  - query memory (its own pools);
-  - ingest decoding and conversion;
-  - network buffers;
-  - allocator retention and fragmentation, so RSS can exceed live heap.
+This is a bound on maintenance live heap, enforced at check points. It is
+not an RSS bound, and R-28 stays open.
 
-  This is a bound on maintenance live heap, not on process RSS. R-28
-  stays open.
+### 7.2 CRC before metadata
 
-### 7.4 Progress
+Merge preparation order:
+1. Take permits for the exact compressed input bytes (manifest
+   `file_bytes`).
+2. Read each input whole and verify its CRC32C against the manifest
+   (`open_verified`, as today).
+3. **Only after the CRC passes**, parse each file's Parquet footer from
+   the verified bytes. Compute the decoded estimate for the first batches,
+   the output batch and the writer, and take those permits.
+4. Decode, merge and write, checking measured sizes against held permits
+   at each output batch.
 
-- **Compaction is never starved forever.** Its own share of the budget
-  (`budget - flush_reserve`) is never taken by flushes within their
-  reserve. Flushes that overflow the reserve release their excess as soon
-  as they publish. The minimum merge always fits that share, by config
-  validation.
-- **Merges move forward.** Once a merge is prepared, publication needs
-  only `publish`, which no holder keeps across a long operation (backup
-  excepted, as today). A stale merge (an input expired) is discarded and
-  re-picked, so the next pick can only see live segments.
+If step 3 cannot obtain its permits, the merge releases everything and
+first shrinks (fewer batch rows, then fewer inputs). If that does not
+help, it waits holding nothing and re-reads the inputs later. No Parquet
+metadata of an unverified file is ever parsed.
+
+A flush writes from memtables only; it reads no files.
+
+### 7.3 Sizes
+
+- **Flush reserve:** `3 x (memtable_flush_bytes + max_request_bytes) +
+  writer_bound`.
+  - A memtable freezes at `memtable_flush_bytes`, and one more request
+    can overshoot it.
+  - With the defaults (64 MiB + 32 MiB, accounted), about 300 MiB.
+- **Minimum merge:** compressed bytes of two inputs plus two inputs x 4K
+  decoded rows plus a 4K-row output batch, using the largest
+  bytes-per-row the engine has measured for the signal.
+  - Before any measurement, a configured default is used (1 KiB per
+    row).
+- **Config validation:** `budget >= flush_reserve + minimum merge` for
+  the largest `max_input_bytes`.
+
+### 7.4 Flush priority and compaction progress
+
+- **A flush within the reserve never waits for memory.** Only one flush
+  runs, and the reserve is its own.
+- **An oversized flush** (memtable above the reserve estimate, or a
+  measured overshoot) takes the excess from the shared part.
+  - If a merge holds it, the flush raises `flush_needs_memory`.
+  - The merge abandons at its next abandon point and releases its permits
+    (R3).
+  - The flush waits holding `flush_slot` and its reserve, but never
+    `publish` (R2).
+- **Compaction progress.** Merges lose their permits only to oversized
+  flushes. Each abandon lowers the retry's batch rows, down to the
+  minimum merge, which fits the compaction share by config validation.
+  Once prepared, a merge needs only `publish`, which every holder releases
+  after bounded work (R4). An input removed meanwhile makes the merge
+  stale; it is discarded and re-picked.
+
+### Walkthrough A: an oversized flush during a backup
+
+**Start.**
+- The compaction worker holds `compaction_slot` and merge permits of
+  900 MiB. It is preparing merge 1001.
+- `backup()` starts.
+
+| Step | Backup (flush part) | Merge 1001 | `publish` |
+|---|---|---|---|
+| 1 | Takes `flush_slot` (free: no flush running). Needs 450 MiB for a 150 MiB frozen memtable: its 300 MiB reserve plus 150 MiB shared. The shared part is held by the merge, so it raises `flush_needs_memory` and waits, holding `flush_slot` and its reserve | Preparing; holds `compaction_slot` and 900 MiB | free |
+| 2 | Waiting | At its next abandon point (after the current output batch) it sees the flag. It deletes `1001.parquet.tmp`, releases its 900 MiB and keeps `compaction_slot` | free |
+| 3 | Takes 150 MiB, prepares and syncs the flush output, then releases its permits (R3) | Waits for memory to retry with half the batch rows; holds only `compaction_slot` | free |
+| 4 | Takes `publish`; publishes the flush; keeps `publish` and copies the pinned segments; releases `publish` and `flush_slot` | Takes smaller permits from the compaction share; prepares the retry | held by backup, then free |
+| 5 | Done | Prepared; releases permits; takes `publish`; validates inputs; publishes | held by merge, then free |
+
+**Who releases what:**
+- the merge releases its own permits at an abandon point;
+- the backup releases `publish` after its copy, and its permits after
+  preparation.
+
+No step waits for a resource held by a task that is waiting. Revision 1
+deadlocked at step 1, because the backup held `publish` there.
+
+### Walkthrough B: a prepared merge queued behind a fatal manifest publication
+
+**Start.**
+- The flush worker holds `flush_slot` and `publish` and is storing the
+  manifest for flush 1002.
+- Merge 1001 is prepared, has released its permits (R3), holds
+  `compaction_slot`, and waits for `publish`.
+
+| Step | Flush 1002 | Merge 1001 | State |
+|---|---|---|---|
+| 1 | Manifest rename or directory sync fails. Sets fatal. Its memtable stays in memory (not popped) | Waiting for `publish`; holds `compaction_slot` only | Durable manifest is either the previous one or the one with 1002 |
+| 2 | Returns the error: its `publish` guard drops, then the owned task returns and `flush_slot` is released. The flush worker sees fatal and exits | Acquires `publish`; sees fatal (4.5, step 1). Stores nothing, swaps nothing, deletes nothing | Read-only; queries continue |
+| 3 | - | Releases `publish` and `compaction_slot`, returns the fatal error; the compaction worker exits | `1001.parquet` and `.tfilter` remain on disk, unreferenced by either candidate manifest |
+| 4 | `shutdown()` skips the final flush, closes the WAL, awaits both tracked tasks (already exited); the engine drops; leases are gone, so `LOCK` is released | - | - |
+| 5 | **Reopen:** the loaded manifest decides whether 1002 is live. Orphan removal deletes `1001.*`, and `1002.*` too if the old manifest survived. WAL replay restores every acknowledged row not in a published segment | - | No row lost, no file collision |
+
+**Who releases what.** Each holder releases its own lock or slot when its
+operation returns. No other task forcibly releases anything, and nothing
+waits on a task that has exited.
 
 ## 8. Invariants (checked by tests)
 
-1. No two operations write the same path. Allocated ids are unique, and a
-   published id is never reused.
-2. The manifest changes only under `publish`. Every change is computed
-   from the latest manifest, and the store is durable before the
-   in-memory swap.
-3. A merge publishes only if all of its inputs are live in the latest
-   manifest. Otherwise nothing it wrote survives.
+1. No two operations write the same path. A published id is never
+   reused.
+2. The manifest changes only under `publish`, computed from the latest
+   manifest, with the store durable before the in-memory swap.
+3. A merge publishes only if every input is live in the latest manifest.
 4. Readers see each acknowledged row exactly once.
 5. WAL records are reclaimed only after their rows are in a durably
    published segment.
-6. Per stream, flushed rows remain a sequence-number prefix.
-7. Maintenance live heap stays within `maintenance_memory_bytes`, plus at
-   most one output batch per running merge.
+6. Per stream, flushed rows are a sequence-number prefix.
+7. **Locks and memory:**
+   - no task waits for memory while holding `publish`;
+   - no task holds permits while waiting for `publish`;
+   - no task takes a slot while holding `publish`.
+8. Every input is CRC-verified before its Parquet metadata is parsed or
+   it is decoded.
+9. `LOCK` stays held while any engine-owned writer can touch the data
+   directory.
+10. After a fatal error, no task stores, swaps or deletes in the data
+    directory.
 
-## 9. Acceptance test (deterministic)
+## 9. Acceptance tests
+
+### 9.1 Deterministic, explicit operations
 
 File: `crates/vraxelith-storage/tests/crash.rs` (failpoints feature).
 
 1. **Setup.**
-   - Open with `min_segments = 3` and `memtable_flush_bytes` small enough
-     that a few requests make a memtable due.
-   - Ingest into `t/logs` and force 3 flushes, giving 3 level-0 segments
-     `a, b, c`.
-   - Ingest into `t/spans` rows that are acknowledged but not flushed.
+   - Open with `min_segments = 3`.
+   - Ingest into `t/logs` and force 3 flushes, giving segments `a, b, c`.
+   - Ingest acknowledged, unflushed rows into `t/spans`.
    - Record every acknowledged row in the reference `Model`.
 2. **Pause the merge.** A new failpoint `compaction-prepared`, after the
-   merge output is written and before `publish` is taken, blocks on a
-   `std::sync::Barrier` through a `fail::cfg_callback`. A second barrier
-   signals "reached".
+   output is synced and the permits are released, before `publish`, blocks
+   on a barrier through `fail::cfg_callback`.
    - Spawn `engine.compact()`.
-   - Wait, with a 10 s bound, until the failpoint is reached.
-   - Assert that the merge output file `<id>.parquet` exists and that
-     `MANIFEST` does not reference it.
+   - Wait, with a 10 s bound, for the failpoint.
+   - Assert that the output file exists and that `MANIFEST` does not
+     reference it.
 3. **Make a flush due and observe it publish.**
-   - Ingest into `t/spans` until `flush_due()`. Record the acknowledged
-     rows.
-   - Call `engine.flush(false)` with a 10 s timeout. It must return
-     `Ok(n >= 1)` while the merge is still paused.
-   - Assert that `Manifest::load` now lists the new spans segment, that
-     its version is higher, and that `a, b, c` are still listed.
-   - **On `d4fc6ad` this step times out: the flush waits for the
-     manifest lock.** That is the regression this test pins.
+   - Ingest into `t/spans` until `flush_due()`.
+   - `engine.flush(false)` must return `Ok(n >= 1)` within 10 s while the
+     merge is paused.
+   - `Manifest::load` then lists the new spans segment, at a higher
+     version, with `a, b, c` still listed.
+   - **On `d4fc6ad` this times out.**
 4. **Release and finish both.**
    - Release the barrier. `compact()` returns `Ok(1)`.
-   - Assert that the latest manifest lists the merge output and the flush
-     output, and not `a, b, c`.
-   - Assert that `next_segment_id` is greater than every id, and that ids
-     are unique.
-   - Assert that the merge was applied to the manifest containing the
-     flush. The flush segment survives the merge publication.
+   - The manifest holds both outputs and not `a, b, c`. Ids are unique,
+     and `next_segment_id` exceeds them all.
 5. **Reopen and verify.**
    - `shutdown()`, then reopen.
-   - `Manifest::load` succeeds: CRC and versions agree.
-   - `verify()` reports every segment's length and CRC as matching.
+   - `Manifest::load` succeeds.
+   - `verify()` reports all segment CRCs as matching.
    - `orphan_files_removed == 0`.
-   - `model.check(&engine)`: exactly the acknowledged rows, including
-     duplicates, in every stream.
-6. **Variants in the same file.**
-   - **Retention during the pause** removes `a`. The merge fails
-     validation and publishes nothing; its output is gone. After reopen,
-     `orphan_files_removed == 0`, and the rows equal the model minus the
-     expired ones.
+   - `model.check()`: exactly the acknowledged rows, including duplicates.
+6. **Variants:**
+   - **Retention during the pause.** The merge goes stale, and its output
+     is deleted. After reopen there are no orphans, and the rows equal the
+     model minus the expired ones.
    - **Shutdown during the pause.** The merge abandons and shutdown
-     completes within 10 s. After reopen, there are no orphans and the
-     rows are exact.
-   - **Crash during the pause**, as a child process exit at the failpoint.
-     The reopen removes the prepared output as an orphan. `a, b, c` and
-     every acknowledged row remain.
+     returns. A second `Engine::open` on the directory succeeds only after
+     the engine is dropped.
+   - **Fatal during the pause (walkthrough B).** A failpoint on
+     `manifest-before-rename` makes the flush publication fail. The paused
+     merge is released: it must return fatal and leave its files
+     untouched. On reopen they are removed as orphans, and every
+     acknowledged row is present.
+   - **Oversized flush during backup (walkthrough A).** A small budget and
+     a paused merge are set up. `backup()` with a memtable above the
+     reserve must complete within 10 s. The merge's abandon counter must
+     increase, and the backup must open with every row it contained.
+   - **Crash during the pause**, as a child process exit. On reopen, the
+     prepared output is an orphan, and `a, b, c` and every acknowledged
+     row remain.
 
-Unit tests:
-- the allocator never repeats an id, under concurrent allocation;
-- a reservation that cannot be met shrinks the merge before it waits;
-- a flush within the reserve never waits while a merge holds the rest of
-  the budget.
+### 9.2 The real background loop
+
+Same file. This test exercises the two workers as the server runs them,
+without explicit `flush()` or `compact()` calls.
+
+1. **Start.**
+   - Open with `min_segments = 3`, a small `memtable_flush_bytes`, and the
+     memtable hard limit well above it.
+   - Spawn `run_maintenance(tick = 50 ms)`.
+   - Configure `compaction-prepared` to pause (barrier).
+2. **Build the merge input.**
+   - Ingest into `t/logs` until the flush worker has published 3 level-0
+     segments, by polling `Manifest::load`.
+   - The compaction worker picks them and reaches the failpoint. Wait for
+     it within 10 s.
+   - Record every acknowledged row.
+3. **Make another memtable due.** Ingest into `t/spans` until a memtable
+   freezes; note the time.
+   - Poll `Manifest::load` until a new `t/spans` segment appears. This
+     must happen within 10 s while the merge is still paused.
+   - The failpoint hit count is unchanged, and `a, b, c` are still listed.
+   - **On `d4fc6ad` this times out:** the flush and the compaction round
+     share one loop.
+4. **Release.**
+   - Release the barrier.
+   - Poll until the merge output replaces `a, b, c` in the manifest
+     (bounded).
+   - Ingest more rows, and wait until the flush worker publishes them.
+5. **Shut down and verify.**
+   - `shutdown()`: both tracked tasks must have returned when it returns.
+   - Drop the engine and reopen.
+   - Check manifest integrity, `verify()`, `orphan_files_removed == 0`,
+     and `model.check()` for exactly the acknowledged rows.
+
+### 9.3 Unit tests
+
+- **Allocator:** no repeated id under concurrent allocation.
+- **Permits:**
+  - a merge that cannot obtain decoded-size permits shrinks before it
+    waits;
+  - a flush within the reserve never waits while a merge holds the rest;
+  - an oversized flush makes a merge abandon at its next abandon point.
+- **CRC first:** a corrupt input whose footer would mislead the estimate
+  fails with a corruption error before any footer is parsed.
+- **Lock discipline:** taking memory permits while holding `publish` is a
+  debug assertion.
 
 ## 10. Follow-up 75k A/B (after implementation; criteria fixed before the runs)
 
-- **Arms.** `d4fc6ad` (serialized) against the concurrent build, with
-  everything else identical:
-  - the pinned Collector, the gRPC workload at 75,000 records/s;
-  - 1800 s load plus 300 s idle;
-  - the allocator, `sync = always`, the guards;
-  - all signals streaming.
+- **Arms.** `d4fc6ad` (serialized) against the concurrent build. All
+  signals stream in both. The pinned Collector, the gRPC workload at
+  75,000 records/s, 1800 s load plus 300 s idle, the allocator,
+  `sync = always` and the guards are identical.
 - **Order and retention.** ABBA, two runs per arm. Every attempt is kept;
   matched elapsed windows are used if a run stops early.
-- **Measures.**
-  - Due-to-flush-start wait: its maximum, its p99, and the total split by
-    whether a merge was in progress.
-  - Merge durations.
-  - Memtable headroom.
-  - Rejections and retries.
-  - Peak RSS, and peak maintenance reservation against the budget.
-  - Delivery after drain, and query correctness.
+- **Measures, per flush, from engine events:**
+  - **due to flush start** (as before);
+  - **flush start to publication:** preparation plus the wait for
+    `publish`;
+  - **due to publication** (new; the primary measure). After this change
+    a flush may start at once but still queue for `publish`, behind a
+    merge publication or a backup copy;
+  - for each: the maximum, the p99, and the total split by whether a
+    merge was in progress.
+- **Other measures:**
+  - the wait for `publish`, by holder;
+  - merge abandons and retries;
+  - the peak counted maintenance memory against the budget, with
+    overshoot counters;
+  - merge durations;
+  - memtable headroom;
+  - rejections and retries;
+  - peak RSS;
+  - delivery after drain;
+  - query correctness.
 - **Question A: did concurrent preparation remove flush waits behind
   merges?** Yes if, in both concurrent runs, all of the following hold:
-  - the total flush wait while a merge is in progress falls by at least
-    75% against the lower serialized run;
-  - the longest due-to-flush-start wait is at most 10 s;
-  - the peak maintenance reservation stays within the budget;
+  - the longest due-to-publication time is at most 10 s;
+  - the total due-to-publication time while a merge is in progress falls
+    by at least 75% against the lower serialized run;
+  - the counted maintenance memory stays within the budget, apart from
+    recorded overshoots no larger than one output batch each;
   - every signal reconciles exactly.
-- **Question B: was sustained 75k met?** The backlog criteria C1-C6
-  apply unchanged. Both concurrent runs must complete without a guard stop
-  and pass C1, C2, C4 (memtables never at 80% of the limit, 0 rejections),
-  C5 (0 retries, exact reconciliation, 0 mismatches) and C6.
+- **Question B: was sustained 75k met?** The backlog criteria C1-C6 apply
+  unchanged. Both concurrent runs must complete without a guard stop and
+  pass C1, C2, C4, C5 and C6.
 - **The two answers are reported separately.**
 - **Memory is not re-judged.** The 2.0 GB span-RSS criterion stays
-  recorded as failed. This experiment does not change merge memory.
+  recorded as failed; this experiment does not change merge memory.
