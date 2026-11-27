@@ -1,14 +1,31 @@
 # Design: concurrent flush and compaction preparation, one serialized publication path
 
-Status: **proposed, for review**. Revision 2 (2026-11-26, on `0c735f2`;
-code at `d4fc6ad`). Nothing here is implemented. Production code,
-benchmarks and the scheduler are unchanged.
+Status: **proposed, for review**. Revision 3 (2026-11-27, on `a47aae7`;
+code at `d4fc6ad`). The overlap itself is not implemented, and production
+scheduling stays serialized. Only the writer-ownership prerequisite
+(section 4.8) is being implemented, as a separate slice.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**
 - **The predeclared 2.0 GB span-RSS criterion failed** (one streaming span
   merge rose 2.3 GB; `bench-results/2026-11-26-spans-stream-ab/`).
 - **R-28 and R-36 stay open.**
+
+## Changes in revision 3
+
+1. **Permanently unfit operations** (section 7.5). A flush whose need
+   exceeds the whole budget still runs, alone, with its overshoot
+   recorded: it cannot be dropped. A merge whose minimum form does not fit
+   the compaction share is skipped and reported, never retried in a loop.
+2. **Reservations and measured allocations** are now separate terms
+   (section 7.0). The budget invariant is stated on reservations, which
+   are exact. Measured allocations are compared with them at checkpoints.
+3. **The A/B memory threshold** is defined exactly (section 10). For each
+   merge checkpoint, the overshoot (measured minus reserved) must not
+   exceed the measured size of the output batch emitted at that
+   checkpoint.
+4. **The compaction slot** is released when the round ends, before any
+   pre-trim flush and before the trim (section 4.2).
 
 ## Changes in revision 2
 
@@ -143,8 +160,21 @@ compact(), apply_retention(), backup(): manifest lock for their whole duration
   takes `compaction_slot`.
 - **Compaction worker.** It wakes on the tick or on a "segments published"
   notification. It takes `compaction_slot` and runs a round. The
-  `yield_to_flush` rule is no longer needed. Trim-after-compaction stays
-  in this worker and takes no engine lock.
+  `yield_to_flush` rule is no longer needed.
+- **Trim after compaction, in order:**
+  1. The round ends. The worker releases `compaction_slot` and every merge
+     reservation; nothing it holds survives the round.
+  2. If `flush_due()`, it only notifies `flush_needed`. The flush worker
+     runs that flush with its own slot and reservation. The compaction
+     worker never flushes and never waits for the flush.
+  3. It runs `malloc_trim` on a blocking thread, holding no slot, lock or
+     reservation.
+
+  Today (serialized), `after_compaction` runs a pre-trim flush itself.
+  That flush starts only after the round's `run_owned` task has returned
+  and released the manifest lock, so no compaction state is held across
+  it either. With two workers the pre-trim flush becomes unnecessary,
+  because a trim no longer delays a due flush.
 - **Retention** runs from the compaction worker's tick. It takes only
   `publish`.
 
@@ -274,24 +304,43 @@ new one. The engine becomes fatal (read-only) as today.
     renames a file.
   - A new engine in the same process could then open the directory and
     run orphan removal while the old thread writes.
-- **Proposed:**
-  1. **Tracked tasks.** The engine owns a task tracker. Both workers and
-     every `run_owned` operation are spawned through it. `shutdown()`
-     closes the tracker and awaits every tracked task.
+- **Proposed** (the prerequisite slice; independent of the overlap):
+  1. **Race-safe admission.** One mutex guards `{closed, active}`.
+     - `run_owned` checks `closed` and increments `active` under it. A
+       `closed` gate refuses with `ShuttingDown` before the operation
+       starts.
+     - `shutdown()` sets `closed`, and the ingest `closing` flag, under the
+       same mutex. It then waits until `active == 0` before its final flush
+       and WAL close.
+     - An operation racing shutdown is therefore either admitted (counted
+       before `closed` was set, and awaited by shutdown) or refused
+       without starting. Nothing can be admitted after shutdown has
+       started waiting.
+     - The count is decremented when the owned task ends: completion,
+       error, or the runtime dropping it. Shutdown's own final flush
+       bypasses the gate.
   2. **Leases.** The directory lock becomes a `DirLease`
-     (`Arc<fs::File>`). Every blocking closure that writes into the data
-     directory captures a clone. The engine holds one as well.
+     (`Arc<fs::File>`). The engine holds one, and clones go to:
+     - every `spawn_blocking` closure that writes in or from the data
+       directory: flush segment writes, merges, manifest stores and the
+       backup copy;
+     - every segment handle marked obsolete. Its `Drop` deletes files, and
+       a reader can drop it after the engine is gone.
 
      `LOCK` is released only when the engine **and** every lease are
-     dropped, which is after the last writer returns. A writer that
-     outlives its async task therefore keeps the directory locked until
-     it finishes. Another `Engine::open`, in any process, keeps failing
-     with the existing "locked" error until then.
-  3. **Process death.** The OS releases the file lock. Startup orphan
-     removal deletes any prepared file.
-- **After a normal `shutdown()`**, all tracked tasks have returned and no
-  lease remains except the engine's own. Dropping the engine releases
-  `LOCK` at once.
+     dropped, which is after the last such writer returns. A writer that
+     outlives its async owner (a runtime shut down, or a caller and its
+     task dropped) keeps the directory locked until it finishes. Another
+     `Engine::open`, from any runtime or process, fails with the existing
+     "in use" error until then.
+  3. **Field order.** `Engine` drops `wal` (which joins the WAL writer
+     thread) before its lease, so the WAL writer never outlives `LOCK`
+     either.
+  4. **Process death.** The OS releases the file lock. Startup orphan
+     removal deletes any partial file.
+- **After a normal `shutdown()`**, no owned operation is running, and
+  dropping the engine releases its lease. `LOCK` is released as soon as
+  the last obsolete handle still held by a reader is dropped.
 
 ## 5. Readers, backup, retention
 
@@ -336,6 +385,29 @@ byte budget.
   hold at most `budget - flush_reserve_bytes`.
 - **Config validation** refuses a budget that cannot fit the flush
   reserve plus a minimum merge (section 7.3).
+
+### 7.0 Terms: reservations and measured allocations
+
+- **Reservation:** bytes an operation takes from the
+  `maintenance_memory_bytes` semaphore **before** allocating. It is a
+  claim, computed from exact quantities or from estimates.
+  - Reservations are exact numbers, and their sum is enforced: it never
+    exceeds the budget, because the semaphore refuses the excess.
+  - "Permits" in this document means reservations.
+- **Measured allocation:** bytes an operation has actually allocated, as
+  far as they can be observed: `get_array_memory_size` of the batches it
+  holds, `ArrowWriter::in_progress_size`, and vector capacities.
+  - They are measured at checkpoints (after each decode, each output batch
+    and each writer call), not continuously.
+- **Overshoot at a checkpoint** = measured allocation - reservation, when
+  positive. Between checkpoints, measured allocations can exceed
+  reservations; nothing stops an allocation inside Arrow or Parquet.
+  Overshoot is detected at the next checkpoint and recorded.
+- **What the budget guarantees:** the sum of reservations is at most the
+  budget, always. Every operation's measured allocation is compared with
+  its reservation at each checkpoint, and an excess triggers a top-up,
+  an abandon (merges) or a recorded overshoot (flushes). This is not a
+  guarantee on live heap between checkpoints, and not on RSS (R-28).
 
 ### 7.1 What is counted, and what kind of number it is
 
@@ -428,6 +500,44 @@ A flush writes from memtables only; it reads no files.
   Once prepared, a merge needs only `publish`, which every holder releases
   after bounded work (R4). An input removed meanwhile makes the merge
   stale; it is discarded and re-picked.
+
+### 7.5 Permanently unfit operations
+
+An operation is permanently unfit when even its smallest form cannot be
+reserved within the share it may use, whatever other operations release.
+
+- **Flush.** Unfit when its reservation, `3 x` the accounted bytes of the
+  memtable plus the writer bound, exceeds the whole budget. Possible
+  causes are a configuration change, or a memtable grown past the reserve
+  while flushes lagged. Its rows exist only in the memtable and the WAL,
+  so it cannot be skipped.
+  1. The flush raises `flush_needs_memory` and waits, without `publish`,
+     until every merge reservation is released. A merge releases at its
+     next abandon point, and no new merge starts while the flag is set.
+  2. It then takes **the whole budget** and runs alone, in exclusive mode.
+     Its overshoot, the reservation it could not take, is recorded on
+     `flush_exclusive` and in the overshoot counters.
+  3. It publishes normally and releases the budget.
+
+  Exclusive mode never waits for anything other than merges reaching
+  abandon points, so it ends. The memtable hard limit and admission keep
+  memtable growth bounded, as today. A configuration whose flush reserve
+  exceeds the budget is refused at startup, so exclusive mode happens
+  only for memtables that overshoot that reserve.
+- **Merge.** Unfit when its minimum form does not fit the compaction
+  share (`budget - flush_reserve`): two inputs, 4K-row batches, with their
+  compressed bytes held whole for the CRC check. This can happen when one
+  input is close to `max_input_bytes`, or rows are very wide.
+  - The group is marked unfit, keyed by its input ids. The picker skips it
+    until its inputs change (a new segment joins the group, or retention
+    removes one) or the budget changes.
+  - Unfit groups are reported (`compaction_unfit_groups`, with the
+    estimate and the share in a warning). Other groups keep merging.
+  - The segments stay unmerged and queryable. The only cost is more files
+    to read, and they are counted in live segments.
+  - Merges are optional work, so no exclusive mode exists for them. A
+    later change (checking CRCs in a streaming pass instead of holding
+    files whole) could make such groups fit. That is out of scope here.
 
 ### Walkthrough A: an oversized flush during a backup
 
@@ -629,8 +739,16 @@ without explicit `flush()` or `compact()` calls.
   - the longest due-to-publication time is at most 10 s;
   - the total due-to-publication time while a merge is in progress falls
     by at least 75% against the lower serialized run;
-  - the counted maintenance memory stays within the budget, apart from
-    recorded overshoots no larger than one output batch each;
+  - the peak sum of **reservations** stays within the budget. That is
+    exact: the semaphore enforces it, and the run checks that the
+    enforcement held;
+  - every recorded **merge** overshoot passes the one-output-batch
+    threshold: overshoot_bytes = measured allocation - reservation at a
+    checkpoint must not exceed out_batch_bytes, the measured Arrow size
+    (`get_array_memory_size`) of the output batch emitted at that same
+    checkpoint. Overshoots at checkpoints that emit no batch (decode,
+    writer close) must be 0. Flush overshoots and exclusive-mode flushes
+    are reported, with their sizes, but not judged by this threshold;
   - every signal reconciles exactly.
 - **Question B: was sustained 75k met?** The backlog criteria C1-C6 apply
   unchanged. Both concurrent runs must complete without a guard stop and
