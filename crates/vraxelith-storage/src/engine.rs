@@ -950,14 +950,34 @@ impl Engine {
         Ok(written)
     }
 
+    /// Flush one frozen memtable: prepare its segment files, then publish
+    /// them. Both run under the caller's manifest lock (serialized).
     async fn flush_memtable(
         &self,
         manifest: &mut Manifest,
         key: &StreamKey,
         mt: Arc<Memtable>,
     ) -> Result<usize> {
+        let first_id = manifest.next_segment_id;
+        match self.prepare_flush(first_id, key, mt).await? {
+            Some(p) => self.publish_flush(manifest, p).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Preparation of a flush: once the memtable's WAL records are durable,
+    /// write and sync its segment files (and trace filters) under ids
+    /// `first_id..`. Changes neither the manifest nor in-memory state: the
+    /// rows stay visible in the memtable, and the files are orphans until
+    /// published. `None` for an empty memtable.
+    async fn prepare_flush(
+        &self,
+        first_id: u64,
+        key: &StreamKey,
+        mt: Arc<Memtable>,
+    ) -> Result<Option<PreparedFlush>> {
         let (Some(min_seq), Some(max_seq)) = (mt.min_seq(), mt.max_seq()) else {
-            return Ok(0);
+            return Ok(None);
         };
         // Never persist rows whose WAL record is not durable.
         self.wal
@@ -969,7 +989,6 @@ impl Engine {
         let dir = self.cfg.data_dir.clone();
         let opts = self.cfg.segment.clone();
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
-        let first_id = manifest.next_segment_id;
         let mt2 = mt.clone();
         let lease = self.lease.clone();
         let mut metas = tokio::task::spawn_blocking(move || -> Result<Vec<SegmentMeta>> {
@@ -994,6 +1013,8 @@ impl Engine {
                     &mut |_| {},
                 )?);
             }
+            // Files written and synced; nothing published yet.
+            crate::failpoint!("flush-prepared");
             Ok(out)
         })
         .await
@@ -1001,12 +1022,37 @@ impl Engine {
         for m in &mut metas {
             m.stream = key.clone();
         }
+        Ok(Some(PreparedFlush {
+            key: key.clone(),
+            mt,
+            metas,
+            max_seq,
+        }))
+    }
 
+    /// Publication of a prepared flush: add its segments to the manifest and
+    /// advance the stream's flush checkpoint, persist that, and only then
+    /// make the segments visible and drop the memtable, in one state update.
+    /// The memtable is the oldest frozen one of its stream (frozen memtables
+    /// flush in order). A failed store is fatal and leaves the prepared
+    /// files in place: the manifest on disk may reference them.
+    async fn publish_flush(&self, manifest: &mut Manifest, p: PreparedFlush) -> Result<usize> {
+        let PreparedFlush {
+            key,
+            mt,
+            metas,
+            max_seq,
+        } = p;
         let mut next = manifest.clone();
-        next.next_segment_id = first_id + metas.len() as u64;
+        let end = metas
+            .iter()
+            .map(|m| m.id + 1)
+            .max()
+            .unwrap_or(next.next_segment_id);
+        next.next_segment_id = next.next_segment_id.max(end);
         next.version += 1;
         next.max_seq = next.max_seq.max(max_seq);
-        let entry = next.stream_mut(key);
+        let entry = next.stream_mut(&key);
         entry.state.flushed_seq = entry.state.flushed_seq.max(max_seq);
         entry.segments.extend(metas.iter().cloned());
         self.publish(manifest, next).await?;
@@ -1020,7 +1066,7 @@ impl Engine {
                 .map(|m| SegmentHandle::new(&self.cfg.data_dir, m))
                 .collect();
             st.segments.entry(key.clone()).or_default().extend(handles);
-            if let Some(sm) = st.mem.get_mut(key) {
+            if let Some(sm) = st.mem.get_mut(&key) {
                 let front = sm.frozen.pop_front();
                 debug_assert!(
                     front.as_ref().is_some_and(|f| Arc::ptr_eq(f, &mt)),
@@ -1157,22 +1203,37 @@ impl Engine {
         None
     }
 
+    /// One merge: prepare the output file, then publish it. Both run under
+    /// the caller's manifest lock (serialized).
     async fn merge(
         &self,
         manifest: &mut Manifest,
         key: &StreamKey,
         inputs: Vec<Arc<SegmentHandle>>,
     ) -> Result<()> {
+        let id = manifest.next_segment_id;
+        let p = self.prepare_merge(id, key, inputs).await?;
+        self.publish_merge(manifest, p).await
+    }
+
+    /// Preparation of a merge: read, check and merge the inputs into one
+    /// segment file (and trace filter) with id `id`, written and synced.
+    /// Changes neither the manifest nor in-memory state: the inputs stay
+    /// visible, and the output is an orphan until published.
+    async fn prepare_merge(
+        &self,
+        id: u64,
+        key: &StreamKey,
+        inputs: Vec<Arc<SegmentHandle>>,
+    ) -> Result<PreparedMerge> {
         let signal = key.signal();
         let dir = self.cfg.data_dir.clone();
         let opts = self.cfg.segment.clone();
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
-        let id = manifest.next_segment_id;
         let partition_start = inputs[0].meta.partition_start;
         let level = inputs.iter().map(|s| s.meta.level).max().unwrap_or(0) + 1;
         let min_seq = inputs.iter().map(|s| s.meta.min_seq).min().unwrap_or(0);
         let max_seq = inputs.iter().map(|s| s.meta.max_seq).max().unwrap_or(0);
-        let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
         let paths: Vec<(PathBuf, u32)> = inputs
             .iter()
             .map(|s| (s.path.clone(), s.meta.file_crc32c))
@@ -1180,7 +1241,7 @@ impl Engine {
         let lease = self.lease.clone();
         let mut meta = tokio::task::spawn_blocking(move || -> Result<SegmentMeta> {
             let _lease = lease;
-            merge_segment_files(
+            let meta = merge_segment_files(
                 &dir,
                 &rel_dir,
                 id,
@@ -1192,17 +1253,36 @@ impl Engine {
                 min_seq,
                 max_seq,
                 &mut |_| {},
-            )
+            )?;
+            // File written and synced; nothing published yet.
+            crate::failpoint!("compaction-prepared");
+            Ok(meta)
         })
         .await
         .map_err(|e| Error::Fatal(format!("compaction task panicked: {e}")))??;
         meta.stream = key.clone();
+        Ok(PreparedMerge {
+            key: key.clone(),
+            inputs,
+            meta,
+        })
+    }
 
+    /// Publication of a prepared merge: replace its inputs with the output
+    /// in the manifest, persist that, and only then swap them in visible
+    /// state (inputs out, output in, in one update) and mark the inputs
+    /// obsolete. Until the store succeeds the inputs stay visible and live.
+    /// A failed store is fatal and leaves the output and the inputs in
+    /// place: the manifest on disk may reference either.
+    async fn publish_merge(&self, manifest: &mut Manifest, p: PreparedMerge) -> Result<()> {
+        let PreparedMerge { key, inputs, meta } = p;
         let ids: HashSet<u64> = inputs.iter().map(|s| s.meta.id).collect();
+        let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
+        let level = meta.level;
         let mut next = manifest.clone();
-        next.next_segment_id = id + 1;
+        next.next_segment_id = next.next_segment_id.max(meta.id + 1);
         next.version += 1;
-        let entry = next.stream_mut(key);
+        let entry = next.stream_mut(&key);
         entry.segments.retain(|s| !ids.contains(&s.id));
         entry.segments.push(meta.clone());
         self.publish(manifest, next).await?;
@@ -1598,6 +1678,25 @@ impl Engine {
         tokio::task::block_in_place(|| wal.close())?;
         flush_result
     }
+}
+
+/// A flush whose segment files are written and synced but not yet in the
+/// manifest (`Engine::prepare_flush`).
+struct PreparedFlush {
+    key: StreamKey,
+    /// The frozen memtable these files hold; dropped from memory when they
+    /// are published.
+    mt: Arc<Memtable>,
+    metas: Vec<SegmentMeta>,
+    max_seq: u64,
+}
+
+/// A merge whose output file is written and synced but not yet in the
+/// manifest (`Engine::prepare_merge`). Its inputs are still visible.
+struct PreparedMerge {
+    key: StreamKey,
+    inputs: Vec<Arc<SegmentHandle>>,
+    meta: SegmentMeta,
 }
 
 /// The future of an owned operation (`run_owned`, and shutdown's final

@@ -252,6 +252,14 @@ In `PLAN.md` order:
          - an owned operation dropped with its runtime marks the engine
            fatal before releasing its locks, so a retained engine cannot
            publish over an orphaned writer (storage-engine.md F33-F35).
+         - Flush and merge are split into preparation (write and sync the
+           output) and publication (store the manifest, then swap
+           in-memory state), with the manifest lock still held across both
+           phases. Prepared output stays invisible until publication; a
+           restart before it recovers every row; a failed or ambiguous
+           store leaves the output in place (F36). Segment-id allocation,
+           memory budgeting, worker scheduling and the 75k A/B remain. No
+           capacity claim changes.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

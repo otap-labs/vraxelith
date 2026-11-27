@@ -2123,3 +2123,164 @@ fn retained_engine_after_runtime_shutdown_cannot_collide_with_an_orphaned_writer
     model.check(&engine);
     rt_b.block_on(engine.shutdown()).unwrap();
 }
+
+/// Three flushed `t/logs` segments (eligible for a merge) and one memtable of
+/// unflushed rows, all recorded in `model`.
+fn three_segments_and_a_memtable(rt: &tokio::runtime::Runtime, engine: &Engine, model: &mut Model) {
+    let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    rt.block_on(async {
+        for i in 1..=4 {
+            let r = synth::logs_request(i, 1, 50, BASE, 10_000_000_000);
+            model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            if i < 4 {
+                engine.flush(true).await.unwrap();
+            }
+        }
+    });
+}
+
+/// Reopen once every lease on the directory is gone (bounded).
+fn reopen_when_unlocked(
+    rt: &tokio::runtime::Runtime,
+    cfg: &vraxelith_storage::EngineConfig,
+) -> (Arc<Engine>, vraxelith_storage::RecoveryInfo) {
+    let t = Instant::now();
+    loop {
+        match rt.block_on(Engine::open(cfg.clone())) {
+            Ok(v) => return v,
+            Err(Error::Config(m)) if m.contains("in use") => {
+                assert!(t.elapsed() < Duration::from_secs(10), "still locked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("reopen failed: {e}"),
+        }
+    }
+}
+
+/// Preparation and publication are separate steps. Paused after a flush's
+/// or a merge's files are written and synced (`flush-prepared`,
+/// `compaction-prepared`) and before publication: the manifest is
+/// unchanged, the output exists only as an unreferenced file, and readers
+/// see every original row exactly once (memtable rows, or the merge
+/// inputs). A restart at that point (the operation's runtime goes away, the
+/// engine is dropped) removes the output as an orphan and recovers every
+/// acknowledged row from the unchanged manifest and the WAL.
+#[test]
+fn prepared_unpublished_output_is_invisible_and_a_restart_recovers_every_row() {
+    let _scenario = fail::FailScenario::setup();
+    for merge in [false, true] {
+        let fp = if merge {
+            "compaction-prepared"
+        } else {
+            "flush-prepared"
+        };
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let mut model = Model::default();
+        let rt_b = rt();
+        let (engine, _) = rt_b.block_on(Engine::open(cfg.clone())).unwrap();
+        three_segments_and_a_memtable(&rt_b, &engine, &mut model);
+        let before = Manifest::load(d.path()).unwrap().unwrap();
+        let before_ids: Vec<u64> = before.all_segments().map(|s| s.id).collect();
+        let out = d.path().join(format!(
+            "segments/t/logs/{:016}.parquet",
+            before.next_segment_id
+        ));
+
+        // `rt_a` is declared first so that, on a failed assertion, the
+        // pause is released (dropped) before the runtime waits for its
+        // blocking threads.
+        let rt_a = rt();
+        let pause = Pause::first_hit(fp);
+        let e = engine.clone();
+        rt_a.spawn(async move {
+            let _ = if merge {
+                e.compact().await.map(|_| ())
+            } else {
+                e.flush(true).await.map(|_| ())
+            };
+        });
+        pause.wait_reached();
+        assert!(out.exists(), "{fp}: the output is prepared");
+        let now = Manifest::load(d.path()).unwrap().unwrap();
+        assert_eq!(now.version, before.version, "{fp}: nothing published");
+        assert_eq!(
+            now.all_segments().map(|s| s.id).collect::<Vec<_>>(),
+            before_ids
+        );
+        // Readers: every original row exactly once, from the memtable or
+        // the still-visible inputs; the prepared output is not visible.
+        model.check(&engine);
+
+        // Restart at this point.
+        rt_a.shutdown_timeout(Duration::from_millis(500));
+        drop(engine);
+        pause.release();
+        fail::remove(fp);
+        let (engine, info) = reopen_when_unlocked(&rt_b, &cfg);
+        assert!(info.orphan_files_removed >= 1, "{fp}");
+        assert!(!out.exists(), "{fp}: the unpublished output is gone");
+        let m = Manifest::load(d.path()).unwrap().unwrap();
+        assert_eq!(
+            m.all_segments().map(|s| s.id).collect::<Vec<_>>(),
+            before_ids
+        );
+        let report = rt_b.block_on(engine.verify()).unwrap();
+        assert!(report.errors.is_empty(), "{fp}: {:?}", report.errors);
+        model.check(&engine);
+        rt_b.block_on(engine.shutdown()).unwrap();
+    }
+}
+
+/// An ambiguous manifest store: the rename happened but its directory sync
+/// failed (`manifest-after-rename`), so the manifest on disk may reference
+/// the new output. The publication fails (fatal) and must leave the prepared
+/// output, and a merge's inputs, in place; the reopen then finds the
+/// renamed manifest's files and every acknowledged row.
+#[test]
+fn an_ambiguous_manifest_store_leaves_potentially_referenced_output_in_place() {
+    let _scenario = fail::FailScenario::setup();
+    for merge in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let mut model = Model::default();
+        let rt = rt();
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        three_segments_and_a_memtable(&rt, &engine, &mut model);
+        let before = Manifest::load(d.path()).unwrap().unwrap();
+        let id = before.next_segment_id;
+        let out = d.path().join(format!("segments/t/logs/{id:016}.parquet"));
+        let inputs: Vec<std::path::PathBuf> = before
+            .all_segments()
+            .map(|s| d.path().join(&s.path))
+            .collect();
+
+        fail::cfg("manifest-after-rename", "return").unwrap();
+        let r = rt.block_on(async {
+            if merge {
+                engine.compact().await.map(|_| ())
+            } else {
+                engine.flush(true).await.map(|_| ())
+            }
+        });
+        fail::remove("manifest-after-rename");
+        assert!(r.is_err(), "merge={merge}: the publication fails");
+        assert!(out.exists(), "merge={merge}: prepared output left in place");
+        if merge {
+            assert!(inputs.iter().all(|p| p.exists()), "inputs left in place");
+        }
+        drop(engine);
+
+        let (engine, _) = reopen_when_unlocked(&rt, &cfg);
+        let m = Manifest::load(d.path()).unwrap().unwrap();
+        assert!(
+            m.all_segments().any(|s| s.id == id),
+            "merge={merge}: the renamed manifest references the output"
+        );
+        let report = rt.block_on(engine.verify()).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        model.check(&engine);
+        rt.block_on(engine.shutdown()).unwrap();
+    }
+}

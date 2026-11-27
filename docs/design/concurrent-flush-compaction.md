@@ -2,8 +2,12 @@
 
 Status: **proposed, for review**. Revision 3 (2026-11-27, on `a47aae7`;
 code at `d4fc6ad`). The overlap itself is not implemented, and production
-scheduling stays serialized. Only the writer-ownership prerequisite
-(section 4.8) is implemented, as a separate slice.
+scheduling stays serialized. Two prerequisites are implemented as
+separate slices: writer ownership (section 4.8) and the split of flush and
+merge into preparation (write and sync the output) and publication (store
+the manifest, then update in-memory state), still under one manifest lock
+held across both phases (storage-engine.md F36). Segment-id allocation,
+memory budgeting and worker scheduling are not implemented.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**
