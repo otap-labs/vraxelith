@@ -632,12 +632,17 @@ fn refuses_input_out_of_sort_order_at_a_batch_boundary(signal: Signal) {
         .unwrap()
         .join(format!("{next_id:016}.parquet.tmp"));
     assert!(!out.exists(), "no output published");
-    assert!(tmp.exists(), "the failed write leaves its temporary file");
+    // The failed preparation removes its partial output: a retry would
+    // use a fresh id and otherwise leave one more file per attempt.
+    assert!(
+        !tmp.exists(),
+        "the failed write's temporary file is removed"
+    );
     drop(engine);
 
-    // Reopening removes the abandoned output; the inputs stay readable.
+    // Nothing left to remove on reopen; the inputs stay readable.
     let (engine, info) = rt.block_on(Engine::open(cfg)).unwrap();
-    assert!(info.orphan_files_removed >= 1);
+    assert_eq!(info.orphan_files_removed, 0);
     assert!(!tmp.exists());
     assert_eq!(engine.snapshot(&key).segments.len(), 3);
     model.check(&engine);

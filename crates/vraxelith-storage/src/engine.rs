@@ -240,6 +240,41 @@ impl StreamMem {
     }
 }
 
+/// The segment-id allocator shared by flush and merge preparation. Every
+/// output file gets its id here before it is written, so two preparations
+/// never share a path. It starts past the recovered manifest (after orphan
+/// removal, so no unreferenced file can carry a reusable id); an id reserved
+/// by an abandoned preparation is a gap. Ids stop at `u64::MAX - 1`, so the
+/// manifest's `next_segment_id` (highest published id + 1) never wraps; a
+/// reservation that does not fit fails and changes nothing.
+struct SegmentIds {
+    /// The lowest id not yet handed out.
+    next: AtomicU64,
+}
+
+impl SegmentIds {
+    fn new(manifest: &Manifest) -> Self {
+        let past_live = manifest
+            .all_segments()
+            .map(|s| s.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            next: AtomicU64::new(manifest.next_segment_id.max(past_live)),
+        }
+    }
+
+    /// Reserve `n` consecutive ids, or report the next id if `n` more would
+    /// pass `u64::MAX - 1`.
+    fn reserve(&self, n: u64) -> std::result::Result<std::ops::Range<u64>, u64> {
+        self.next
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(n)
+            })
+            .map(|cur| cur..cur + n)
+    }
+}
+
 /// The exclusive lock on the data directory (`LOCK`), shared by everything
 /// that may still write in the directory: the engine, every blocking task
 /// that writes segment, manifest or backup files, and every obsolete segment
@@ -445,6 +480,8 @@ pub struct Engine {
     owned_idle: Notify,
     flush_needed: Notify,
     counters: Counters,
+    /// Ids for prepared segment files.
+    segment_ids: SegmentIds,
     /// The data-directory lock. Declared after `wal`, so the WAL writer
     /// thread is joined before the engine's lease is released.
     lease: DirLease,
@@ -589,6 +626,7 @@ impl Engine {
                 segments,
                 mem_bytes: 0,
             }),
+            segment_ids: SegmentIds::new(&manifest),
             manifest: tokio::sync::Mutex::new(manifest),
             ingest_order: tokio::sync::Mutex::new(()),
             fatal: Mutex::new(None),
@@ -701,6 +739,16 @@ impl Engine {
             return Err(Error::ShuttingDown);
         }
         Ok(())
+    }
+
+    /// Reserve ids for `n` output files. Running out of ids is permanent, so
+    /// it makes the engine read-only (nothing is written or published).
+    fn reserve_segment_ids(&self, n: u64) -> Result<std::ops::Range<u64>> {
+        self.segment_ids.reserve(n).map_err(|next| {
+            self.set_fatal(format!(
+                "segment id space exhausted: {n} ids needed, next id {next}"
+            ))
+        })
     }
 
     fn set_fatal(&self, msg: String) -> Error {
@@ -958,21 +1006,19 @@ impl Engine {
         key: &StreamKey,
         mt: Arc<Memtable>,
     ) -> Result<usize> {
-        let first_id = manifest.next_segment_id;
-        match self.prepare_flush(first_id, key, mt).await? {
+        match self.prepare_flush(key, mt).await? {
             Some(p) => self.publish_flush(manifest, p).await,
             None => Ok(0),
         }
     }
 
     /// Preparation of a flush: once the memtable's WAL records are durable,
-    /// write and sync its segment files (and trace filters) under ids
-    /// `first_id..`. Changes neither the manifest nor in-memory state: the
+    /// split it by partition, reserve one id per partition, then write and
+    /// sync the segment files (and trace filters). Changes neither the manifest nor in-memory state: the
     /// rows stay visible in the memtable, and the files are orphans until
     /// published. `None` for an empty memtable.
     async fn prepare_flush(
         &self,
-        first_id: u64,
         key: &StreamKey,
         mt: Arc<Memtable>,
     ) -> Result<Option<PreparedFlush>> {
@@ -990,29 +1036,38 @@ impl Engine {
         let opts = self.cfg.segment.clone();
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
         let mt2 = mt.clone();
+        let parts = tokio::task::spawn_blocking(move || {
+            let batches: Vec<RecordBatch> = mt2.entries.iter().map(|(_, b)| b.clone()).collect();
+            let all = segment::concat(signal, &batches)?;
+            segment::split_by_partition(signal, &all, partition_ns)
+        })
+        .await
+        .map_err(|e| Error::Fatal(format!("flush task panicked: {e}")))??;
+        let ids = self.reserve_segment_ids(parts.len() as u64)?;
         let lease = self.lease.clone();
         let mut metas = tokio::task::spawn_blocking(move || -> Result<Vec<SegmentMeta>> {
             let _lease = lease;
-            create_dir_durable(&dir.join(&rel_dir))?;
-            let batches: Vec<RecordBatch> = mt2.entries.iter().map(|(_, b)| b.clone()).collect();
-            let all = segment::concat(signal, &batches)?;
-            let mut out = Vec::new();
-            let parts = segment::split_by_partition(signal, &all, partition_ns)?;
-            for (id, (partition_start, part)) in (first_id..).zip(parts) {
-                out.push(write_segment(
-                    &dir,
-                    &rel_dir,
-                    id,
-                    signal,
-                    partition_start,
-                    &part,
-                    &opts,
-                    0,
-                    min_seq,
-                    max_seq,
-                    &mut |_| {},
-                )?);
-            }
+            let write = || -> Result<Vec<SegmentMeta>> {
+                create_dir_durable(&dir.join(&rel_dir))?;
+                let mut out = Vec::new();
+                for (id, (partition_start, part)) in ids.clone().zip(parts) {
+                    out.push(write_segment(
+                        &dir,
+                        &rel_dir,
+                        id,
+                        signal,
+                        partition_start,
+                        &part,
+                        &opts,
+                        0,
+                        min_seq,
+                        max_seq,
+                        &mut |_| {},
+                    )?);
+                }
+                Ok(out)
+            };
+            let out = write().inspect_err(|_| remove_unpublished(&dir, &rel_dir, ids))?;
             // Files written and synced; nothing published yet.
             crate::failpoint!("flush-prepared");
             Ok(out)
@@ -1044,12 +1099,10 @@ impl Engine {
             max_seq,
         } = p;
         let mut next = manifest.clone();
-        let end = metas
-            .iter()
-            .map(|m| m.id + 1)
-            .max()
-            .unwrap_or(next.next_segment_id);
-        next.next_segment_id = next.next_segment_id.max(end);
+        // Never backward: a higher id may already be published. Reserved ids
+        // are below `u64::MAX`, so `id + 1` does not saturate.
+        let end = metas.iter().map(|m| m.id.saturating_add(1)).max();
+        next.next_segment_id = next.next_segment_id.max(end.unwrap_or(0));
         next.version += 1;
         next.max_seq = next.max_seq.max(max_seq);
         let entry = next.stream_mut(&key);
@@ -1211,21 +1264,20 @@ impl Engine {
         key: &StreamKey,
         inputs: Vec<Arc<SegmentHandle>>,
     ) -> Result<()> {
-        let id = manifest.next_segment_id;
-        let p = self.prepare_merge(id, key, inputs).await?;
+        let p = self.prepare_merge(key, inputs).await?;
         self.publish_merge(manifest, p).await
     }
 
-    /// Preparation of a merge: read, check and merge the inputs into one
-    /// segment file (and trace filter) with id `id`, written and synced.
+    /// Preparation of a merge: reserve an id, then read, check and merge the
+    /// inputs into one segment file (and trace filter), written and synced.
     /// Changes neither the manifest nor in-memory state: the inputs stay
     /// visible, and the output is an orphan until published.
     async fn prepare_merge(
         &self,
-        id: u64,
         key: &StreamKey,
         inputs: Vec<Arc<SegmentHandle>>,
     ) -> Result<PreparedMerge> {
+        let id = self.reserve_segment_ids(1)?.start;
         let signal = key.signal();
         let dir = self.cfg.data_dir.clone();
         let opts = self.cfg.segment.clone();
@@ -1253,7 +1305,8 @@ impl Engine {
                 min_seq,
                 max_seq,
                 &mut |_| {},
-            )?;
+            )
+            .inspect_err(|_| remove_unpublished(&dir, &rel_dir, id..id + 1))?;
             // File written and synced; nothing published yet.
             crate::failpoint!("compaction-prepared");
             Ok(meta)
@@ -1280,7 +1333,8 @@ impl Engine {
         let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
         let level = meta.level;
         let mut next = manifest.clone();
-        next.next_segment_id = next.next_segment_id.max(meta.id + 1);
+        // Never backward (see `publish_flush`).
+        next.next_segment_id = next.next_segment_id.max(meta.id.saturating_add(1));
         next.version += 1;
         let entry = next.stream_mut(&key);
         entry.segments.retain(|s| !ids.contains(&s.id));
@@ -1953,6 +2007,25 @@ fn write_segment(
     })
 }
 
+/// Remove what a failed preparation wrote under its reserved ids: segment
+/// and trace-filter files, final or `.tmp`. Those ids were never published
+/// and are referenced by no manifest. Without this, every retry of a
+/// failing flush (fresh ids each time) would leave more files behind until
+/// the next open. Best effort: anything left is removed at the next open.
+fn remove_unpublished(dir: &Path, rel_dir: &str, ids: std::ops::Range<u64>) {
+    for id in ids {
+        for ext in ["parquet", "parquet.tmp", "tfilter", "tfilter.tmp"] {
+            let p = dir.join(format!("{rel_dir}/{id:016}.{ext}"));
+            match fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(path = %p.display(), error = %e, "could not remove unpublished file");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Read-only check that this build can replay every WAL record
 /// (`IngestPayload::decode` refuses older converter versions). Runs before
 /// recovery mutates anything; other WAL problems are left to WAL recovery.
@@ -2112,5 +2185,224 @@ mod alloc {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     pub fn malloc_trim() -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vraxelith_model::synth;
+
+    const BASE: u64 = 1_700_000_000_000_000_000;
+    const MINUTE: u64 = 60_000_000_000;
+
+    fn config(dir: &Path) -> EngineConfig {
+        let mut c = EngineConfig::new(dir);
+        c.partition_duration = Duration::from_secs(60);
+        c.compaction.min_segments = 3;
+        c
+    }
+
+    fn meta(id: u64) -> SegmentMeta {
+        SegmentMeta {
+            id,
+            stream: StreamKey::new("t", Signal::Logs),
+            partition_start: 0,
+            min_time: 0,
+            max_time: 0,
+            rows: 0,
+            file_bytes: 0,
+            file_crc32c: 0,
+            path: format!("segments/t/logs/{id:016}.parquet"),
+            trace_filter_path: None,
+            trace_filter_crc32c: None,
+            level: 0,
+            created_ms: 0,
+            min_seq: 0,
+            max_seq: 0,
+            schema_version: Default::default(),
+        }
+    }
+
+    /// Ingest one logs request; returns its row count.
+    async fn ingest(engine: &Engine, seed: u64, base: u64, span: u64) -> usize {
+        let r = synth::logs_request(seed, 1, 40, base, span);
+        let n = convert_logs(&r, 0).unwrap().batch.num_rows();
+        engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+        n
+    }
+
+    fn rows(engine: &Engine, key: &StreamKey) -> usize {
+        let snap = engine.snapshot(key);
+        snap.mem.iter().map(|b| b.num_rows()).sum::<usize>()
+            + snap
+                .segments
+                .iter()
+                .map(|s| s.meta.rows as usize)
+                .sum::<usize>()
+    }
+
+    #[test]
+    fn segment_ids_reserved_concurrently_are_disjoint_and_never_wrap() {
+        let ids = Arc::new(SegmentIds {
+            next: AtomicU64::new(7),
+        });
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let ids = ids.clone();
+                std::thread::spawn(move || {
+                    (0..2000u64)
+                        .map(|i| ids.reserve((t + i) % 4).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<_> = threads
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .filter(|r| !r.is_empty())
+            .collect();
+        all.sort_by_key(|r| r.start);
+        // Disjoint and gap-free: each range starts where the previous ended.
+        let mut at = 7;
+        for r in &all {
+            assert_eq!(r.start, at, "overlapping or skipped reservation");
+            at = r.end;
+        }
+        assert_eq!(ids.next.load(Ordering::Acquire), at);
+
+        // Exhaustion: the last id handed out is u64::MAX - 1; a reservation
+        // that does not fit fails and leaves the counter unchanged.
+        let ids = SegmentIds {
+            next: AtomicU64::new(u64::MAX - 3),
+        };
+        assert_eq!(ids.reserve(4), Err(u64::MAX - 3));
+        assert_eq!(ids.reserve(3), Ok(u64::MAX - 3..u64::MAX));
+        assert_eq!(ids.reserve(1), Err(u64::MAX));
+        assert_eq!(ids.next.load(Ordering::Acquire), u64::MAX);
+
+        // Initialization: past the manifest's counter and every live id.
+        let mut m = Manifest::new();
+        m.next_segment_id = 5;
+        let key = StreamKey::new("t", Signal::Logs);
+        m.stream_mut(&key).segments.push(meta(9));
+        assert_eq!(SegmentIds::new(&m).next.load(Ordering::Acquire), 10);
+        m.stream_mut(&key).segments.push(meta(u64::MAX));
+        assert_eq!(SegmentIds::new(&m).reserve(1), Err(u64::MAX));
+    }
+
+    /// A merge and a multi-partition flush prepared together reserve disjoint
+    /// ids; publishing the lower id after the higher one does not move the
+    /// manifest's `next_segment_id` back. Production never runs these
+    /// concurrently (scheduling is serialized); this drives the steps
+    /// directly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_flush_and_merge_get_disjoint_ids_and_out_of_order_publication_keeps_the_counter()
+     {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(cfg.clone()).await.unwrap();
+        let mut expected = 0;
+        for i in 0..3 {
+            expected += ingest(&engine, i, BASE, MINUTE / 6).await;
+            engine.flush(true).await.unwrap();
+        }
+        // Unflushed rows spanning several partitions.
+        expected += ingest(&engine, 9, BASE, 3 * MINUTE).await;
+        let before = engine.manifest.lock().await.clone();
+
+        let (inputs, mt) = {
+            let mut st = engine.state.write();
+            let sm = st.mem.get_mut(&key).unwrap();
+            assert!(sm.freeze());
+            let mt = sm.frozen.front().unwrap().clone();
+            (st.segments[&key].clone(), mt)
+        };
+        assert_eq!(inputs.len(), 3);
+        // The merge reserves on its first poll; the flush after splitting.
+        let (pm, pf) = tokio::join!(
+            engine.prepare_merge(&key, inputs),
+            engine.prepare_flush(&key, mt)
+        );
+        let (pm, pf) = (pm.unwrap(), pf.unwrap().unwrap());
+        let flush_ids: Vec<u64> = pf.metas.iter().map(|m| m.id).collect();
+        assert!(flush_ids.len() >= 2, "multi-partition flush: {flush_ids:?}");
+        let mut all = flush_ids.clone();
+        all.push(pm.meta.id);
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), flush_ids.len() + 1, "overlapping ids");
+        let highest = *all.last().unwrap();
+        // Every id handed out is accounted for by the allocator.
+        assert_eq!(engine.segment_ids.next.load(Ordering::Acquire), highest + 1);
+        assert!(pm.meta.id < flush_ids[0], "the merge holds the lower id");
+        for m in pf.metas.iter().chain([&pm.meta]) {
+            assert!(d.path().join(&m.path).exists(), "{}", m.path);
+            assert!(before.all_segments().all(|s| s.path != m.path));
+        }
+
+        let mut guard = engine.manifest.lock().await;
+        engine.publish_flush(&mut guard, pf).await.unwrap();
+        assert_eq!(guard.next_segment_id, highest + 1);
+        // The lower id, published second: the counter stays.
+        engine.publish_merge(&mut guard, pm).await.unwrap();
+        assert_eq!(guard.next_segment_id, highest + 1);
+        drop(guard);
+        let on_disk = Manifest::load(d.path()).unwrap().unwrap();
+        assert_eq!(on_disk.next_segment_id, highest + 1);
+        assert_eq!(rows(&engine, &key), expected);
+        let report = engine.verify().await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        engine.shutdown().await.unwrap();
+        drop(engine);
+
+        let (engine, info) = Engine::open(cfg).await.unwrap();
+        assert_eq!(info.orphan_files_removed, 0);
+        assert_eq!(rows(&engine, &key), expected);
+        assert_eq!(engine.segment_ids.next.load(Ordering::Acquire), highest + 1);
+        engine.shutdown().await.unwrap();
+    }
+
+    /// Ids run out explicitly: the last id is `u64::MAX - 1`, after which
+    /// the manifest's counter is `u64::MAX` (no wrap); a flush needing more
+    /// ids writes and publishes nothing and makes the engine read-only, and
+    /// every acknowledged row survives a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_segment_ids_refuse_the_flush_without_wrapping() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(cfg.clone()).await.unwrap();
+        let mut expected = ingest(&engine, 1, BASE, MINUTE / 6).await;
+        engine.shutdown().await.unwrap();
+        drop(engine);
+        let mut m = Manifest::load(d.path()).unwrap().unwrap();
+        m.next_segment_id = u64::MAX - 1;
+        m.version += 1;
+        m.store(d.path()).unwrap();
+
+        let (engine, _) = Engine::open(cfg.clone()).await.unwrap();
+        expected += ingest(&engine, 2, BASE, MINUTE / 6).await;
+        assert_eq!(engine.flush(true).await.unwrap(), 1);
+        let m = Manifest::load(d.path()).unwrap().unwrap();
+        assert!(m.all_segments().any(|s| s.id == u64::MAX - 1));
+        assert_eq!(m.next_segment_id, u64::MAX);
+
+        expected += ingest(&engine, 3, BASE, MINUTE / 6).await;
+        let files = |d: &Path| fs::read_dir(d.join("segments/t/logs")).unwrap().count();
+        let n_files = files(d.path());
+        let err = engine.flush(true).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Fatal(msg) if msg.contains("exhausted")),
+            "{err}"
+        );
+        assert_eq!(files(d.path()), n_files, "nothing written");
+        assert_eq!(Manifest::load(d.path()).unwrap().unwrap(), m);
+        assert_eq!(rows(&engine, &key), expected);
+        drop(engine);
+
+        let (engine, _) = Engine::open(cfg).await.unwrap();
+        assert_eq!(rows(&engine, &key), expected);
     }
 }

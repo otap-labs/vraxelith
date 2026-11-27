@@ -2,12 +2,13 @@
 
 Status: **proposed, for review**. Revision 3 (2026-11-27, on `a47aae7`;
 code at `d4fc6ad`). The overlap itself is not implemented, and production
-scheduling stays serialized. Two prerequisites are implemented as
-separate slices: writer ownership (section 4.8) and the split of flush and
+scheduling stays serialized. Three prerequisites are implemented as
+separate slices: writer ownership (section 4.8); the split of flush and
 merge into preparation (write and sync the output) and publication (store
 the manifest, then update in-memory state), still under one manifest lock
-held across both phases (storage-engine.md F36). Segment-id allocation,
-memory budgeting and worker scheduling are not implemented.
+held across both phases (storage-engine.md F36); and the shared
+segment-id allocator (section 4.4, F37). Memory budgeting and worker
+scheduling are not implemented.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**
@@ -216,6 +217,19 @@ release publish <---------------------------------------------------------------
 - **After a restart** the allocator starts from the manifest again. That
   is safe because `Engine::open` removes every unreferenced file
   (`.tmp` files included) before writing anything.
+- **Implemented** (`SegmentIds`, with scheduling still serialized):
+  - The allocator starts at the larger of `next_segment_id` and the
+    highest live id + 1, so it never hands out a referenced id.
+  - A flush reserves one id per partition after splitting the memtable
+    and before writing any file; a merge reserves its id before reading
+    its inputs.
+  - Ids stop at `u64::MAX - 1`, so `next_segment_id` (at most `u64::MAX`)
+    never wraps. A reservation that does not fit changes nothing, writes
+    nothing and makes the engine read-only (the condition is permanent).
+  - A preparation that fails in process removes what it wrote under its
+    own ids (they were never published). Before, a retry reused the same
+    id and overwrote the leftover; with fresh ids it would accumulate.
+  - The on-disk format and the recovery rules are unchanged.
 
 ### 4.5 Merge input validation before publication
 

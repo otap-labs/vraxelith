@@ -309,9 +309,16 @@ fn segment_write_fault_fails_the_flush_before_publication(action: &str, errno: i
     let after = Manifest::load(d.path()).unwrap().unwrap();
     assert_eq!(after, before, "{action}");
     assert_eq!(after.flushed_seq(&key), before.flushed_seq(&key));
-    // The failed write left a partial temporary file behind.
+    // The failed preparation removed its partial temporary file (its ids
+    // were never published): only live files remain. Retries use fresh ids,
+    // so leaving it would add one more file per failed attempt.
     let temps = temp_segment_files(d.path());
-    assert!(temps.iter().any(|(_, len)| *len > 0), "{action}: {temps:?}");
+    assert!(temps.is_empty(), "{action}: {temps:?}");
+    assert_eq!(
+        segment_files(d.path()),
+        live_files(d.path(), &before),
+        "{action}"
+    );
 
     // Stop without a successful flush or a graceful shutdown, clear the
     // fault, and check that nothing was published in between.
@@ -326,7 +333,7 @@ fn segment_write_fault_fails_the_flush_before_publication(action: &str, errno: i
     let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
     // A1 from its segment and A2 from WAL replay, each row exactly once.
     model.check(&engine);
-    assert!(info.orphan_files_removed > 0, "{action}");
+    assert_eq!(info.orphan_files_removed, 0, "{action}: nothing left over");
     assert!(temp_segment_files(d.path()).is_empty(), "{action}");
     rt.block_on(async {
         assert!(engine.flush(true).await.unwrap() > 0, "{action}");
@@ -2166,6 +2173,12 @@ fn reopen_when_unlocked(
 /// inputs). A restart at that point (the operation's runtime goes away, the
 /// engine is dropped) removes the output as an orphan and recovers every
 /// acknowledged row from the unchanged manifest and the WAL.
+///
+/// Segment ids: the flush (two partitions) reserved two ids and the merge
+/// one, and none was published. The reopen removes those orphans before
+/// anything is written, every live file is left byte-identical, and only
+/// then are the same ids handed out again: rerunning the operation reuses
+/// them without touching a live file or losing a row.
 #[test]
 fn prepared_unpublished_output_is_invisible_and_a_restart_recovers_every_row() {
     let _scenario = fail::FailScenario::setup();
@@ -2181,12 +2194,34 @@ fn prepared_unpublished_output_is_invisible_and_a_restart_recovers_every_row() {
         let rt_b = rt();
         let (engine, _) = rt_b.block_on(Engine::open(cfg.clone())).unwrap();
         three_segments_and_a_memtable(&rt_b, &engine, &mut model);
+        // A second partition in the memtable: the flush writes two files.
+        let r = synth::logs_request(5, 1, 50, BASE + 120_000_000_000, 10_000_000_000);
+        let key = StreamKey::new("t", vraxelith_model::Signal::Logs);
+        model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+        rt_b.block_on(engine.ingest("t", OtlpRequest::Logs(r)))
+            .unwrap();
         let before = Manifest::load(d.path()).unwrap().unwrap();
         let before_ids: Vec<u64> = before.all_segments().map(|s| s.id).collect();
-        let out = d.path().join(format!(
-            "segments/t/logs/{:016}.parquet",
-            before.next_segment_id
-        ));
+        // Every live file: segments and their trace-filter sidecars.
+        let live: Vec<(std::path::PathBuf, Vec<u8>)> = before
+            .all_segments()
+            .flat_map(|s| std::iter::once(&s.path).chain(&s.trace_filter_path))
+            .map(|rel| {
+                let p = d.path().join(rel);
+                let bytes = std::fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect();
+        let reserved: Vec<u64> = (before.next_segment_id..)
+            .take(if merge { 1 } else { 2 })
+            .collect();
+        let outs: Vec<std::path::PathBuf> = reserved
+            .iter()
+            .flat_map(|id| {
+                ["parquet", "tfilter"]
+                    .map(|ext| d.path().join(format!("segments/t/logs/{id:016}.{ext}")))
+            })
+            .collect();
 
         // `rt_a` is declared first so that, on a failed assertion, the
         // pause is released (dropped) before the runtime waits for its
@@ -2202,7 +2237,10 @@ fn prepared_unpublished_output_is_invisible_and_a_restart_recovers_every_row() {
             };
         });
         pause.wait_reached();
-        assert!(out.exists(), "{fp}: the output is prepared");
+        assert!(
+            outs.iter().all(|o| o.exists()),
+            "{fp}: the output is prepared under the reserved ids"
+        );
         let now = Manifest::load(d.path()).unwrap().unwrap();
         assert_eq!(now.version, before.version, "{fp}: nothing published");
         assert_eq!(
@@ -2219,8 +2257,14 @@ fn prepared_unpublished_output_is_invisible_and_a_restart_recovers_every_row() {
         pause.release();
         fail::remove(fp);
         let (engine, info) = reopen_when_unlocked(&rt_b, &cfg);
-        assert!(info.orphan_files_removed >= 1, "{fp}");
-        assert!(!out.exists(), "{fp}: the unpublished output is gone");
+        assert_eq!(info.orphan_files_removed, outs.len() as u64, "{fp}");
+        assert!(
+            outs.iter().all(|o| !o.exists()),
+            "{fp}: the unpublished output is gone before any id is reused"
+        );
+        for (p, bytes) in &live {
+            assert_eq!(&std::fs::read(p).unwrap(), bytes, "{fp}: {}", p.display());
+        }
         let m = Manifest::load(d.path()).unwrap().unwrap();
         assert_eq!(
             m.all_segments().map(|s| s.id).collect::<Vec<_>>(),
@@ -2228,6 +2272,37 @@ fn prepared_unpublished_output_is_invisible_and_a_restart_recovers_every_row() {
         );
         let report = rt_b.block_on(engine.verify()).unwrap();
         assert!(report.errors.is_empty(), "{fp}: {:?}", report.errors);
+        model.check(&engine);
+
+        // The same ids, now reused by the rerun operation.
+        rt_b.block_on(async {
+            if merge {
+                engine.compact().await.map(|_| ())
+            } else {
+                engine.flush(true).await.map(|_| ())
+            }
+        })
+        .unwrap();
+        let m = Manifest::load(d.path()).unwrap().unwrap();
+        for id in &reserved {
+            assert!(m.all_segments().any(|s| s.id == *id), "{fp}: id {id}");
+        }
+        for (p, bytes) in &live {
+            let still_live = m.all_segments().any(|s| {
+                std::iter::once(&s.path)
+                    .chain(&s.trace_filter_path)
+                    .any(|rel| d.path().join(rel) == *p)
+            });
+            if still_live {
+                assert_eq!(&std::fs::read(p).unwrap(), bytes, "{fp}: {}", p.display());
+            }
+        }
+        let report = rt_b.block_on(engine.verify()).unwrap();
+        assert!(report.errors.is_empty(), "{fp}: {:?}", report.errors);
+        model.check(&engine);
+        rt_b.block_on(engine.shutdown()).unwrap();
+        drop(engine);
+        let (engine, _) = reopen_when_unlocked(&rt_b, &cfg);
         model.check(&engine);
         rt_b.block_on(engine.shutdown()).unwrap();
     }

@@ -257,9 +257,14 @@ In `PLAN.md` order:
            in-memory state), with the manifest lock still held across both
            phases. Prepared output stays invisible until publication; a
            restart before it recovers every row; a failed or ambiguous
-           store leaves the output in place (F36). Segment-id allocation,
-           memory budgeting, worker scheduling and the 75k A/B remain. No
-           capacity claim changes.
+           store leaves the output in place (F36).
+         - One segment-id allocator, shared by flush and merge
+           preparation, reserves every output's id before its files are
+           written. Publication never moves `next_segment_id` backward;
+           abandoned ids are gaps; a restart reuses an id only after its
+           orphans are removed; a preparation that fails in process removes
+           its own files; exhaustion is refused without wrapping (F37). Memory budgeting, worker scheduling and the 75k A/B
+           remain. No capacity claim changes.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 
