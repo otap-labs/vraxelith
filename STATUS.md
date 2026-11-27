@@ -239,6 +239,11 @@ In `PLAN.md` order:
          - Recorded as is: the predeclared 2.0 GB server-RSS criterion
            failed (one merge rose 2.3 GB), and sustained 75k was not met.
          - R-28 and R-36 stay open.
+       - Proposed, for review: concurrent flush and compaction preparation
+         with one serialized manifest publication path
+         (`docs/design/concurrent-flush-compaction.md`). It is motivated by
+         the 48-69 s longest flush waits in the all-streaming runs. Not
+         implemented.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 
