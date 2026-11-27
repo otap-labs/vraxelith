@@ -731,6 +731,8 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F30 | Caller of flush, compaction (or the maintenance task), retention or backup cancelled while a blocking worker writes a segment or the manifest | Worker still running | The operation continues on its own task and keeps the manifest lock until it completes; later operations wait; no segment id is reused |
 | F31 | WAL write or sync fails while a flush waits for that record to commit (`wait_committed`) | WAL poisoned | The waiter is woken with the poison error; the flush fails (engine read-only) and releases the manifest lock, so a shutdown waiting behind it finishes with an error |
 | F32 | Whole `wal/` directory (or `SYNCED`) lost, manifest `wal_required = true` | Segments and `MANIFEST` only | Startup refuses with a corruption error before any change; no replacement WAL is created. A backup (manifest copy with `wal_required = false`) opens and sets it before serving |
+| F33 | The async owner of a blocking segment, manifest or backup writer goes away (caller and task dropped, or the runtime shut down) while the writer still runs; or an obsolete segment handle outlives the engine | The writer may still create, rename or delete files in the data directory | The writer and obsolete handles hold a lease on the directory lock (`LOCK`): another `Engine::open` (any runtime or process) is refused as "in use" until the last lease drops; the next open removes the abandoned output as an orphan and replays the WAL |
+| F34 | Flush, compaction, retention or backup requested while `shutdown()` begins | - | Admission and the start of shutdown share one lock: the operation is either admitted (counted) and awaited by shutdown, or refused with `ShuttingDown` before it starts. Shutdown's own final flush runs after every admitted operation has ended |
 
 (1) Restart recovers from disk.
 
@@ -776,6 +778,8 @@ Tests per scenario:
 | F30 | `crash.rs` `cancelled_compaction_cannot_overwrite_a_later_flush`, `cancelled_maintenance_compaction_cannot_overwrite_a_later_flush` (paused before the merge output write), `cancelled_compaction_publication_cannot_race_a_later_flush` (paused before the manifest rename) |
 | F31 | `crash.rs` `flush_and_shutdown_waiting_on_a_failed_wal_write_finish_with_errors`; `vraxelith-wal` `parked_commit_waiter_is_woken_by_a_write_failure`, `write_failure_between_check_and_sleep_still_wakes_the_waiter` |
 | F32 | `crash.rs` `lost_wal_directory_with_acknowledged_unflushed_rows_is_refused`, `restored_backup_without_wal_opens_with_every_row`, `lost_wal_directory_after_clean_shutdown_is_refused`, `missing_or_zeroed_synced_with_a_required_wal_is_refused`, `interrupted_wal_required_publication_fails_the_open_and_recovers`, `wal_required_is_published_once`, `version_1_manifest_is_adopted_on_first_open`; `compat.rs` `current_build_adopts_a_manifest_format_1_database_written_by_ceb07b3` |
+| F33 | `crash.rs` `a_blocking_writer_that_outlives_its_owner_keeps_the_directory_locked` (failpoint `segment-before-sync` paused; runtime shut down; second open from an independent runtime refused; after release, reopen recovers every acknowledged row) |
+| F34 | `crash.rs` `owned_work_racing_shutdown_is_awaited_or_refused` (paused admitted flush keeps shutdown waiting; backup, compaction and flush refused once shutdown began; 30 concurrent backup/shutdown races, alternating spawn order) |
 
 ## 8. Concurrency model
 

@@ -242,8 +242,14 @@ In `PLAN.md` order:
        - Proposed, for review: concurrent flush and compaction preparation
          with one serialized manifest publication path
          (`docs/design/concurrent-flush-compaction.md`). It is motivated by
-         the 48-69 s longest flush waits in the all-streaming runs. Not
-         implemented.
+         the 48-69 s longest flush waits in the all-streaming runs. The
+         overlap is not implemented. Its writer-ownership prerequisite is
+         implemented, with scheduling still serialized:
+         - owned work is either admitted and awaited by shutdown, or
+           refused before it starts;
+         - blocking writers and obsolete segment handles hold the
+           data-directory lock until they finish (storage-engine.md F33,
+           F34).
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

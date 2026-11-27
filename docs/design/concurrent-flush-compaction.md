@@ -3,7 +3,7 @@
 Status: **proposed, for review**. Revision 3 (2026-11-27, on `a47aae7`;
 code at `d4fc6ad`). The overlap itself is not implemented, and production
 scheduling stays serialized. Only the writer-ownership prerequisite
-(section 4.8) is being implemented, as a separate slice.
+(section 4.8) is implemented, as a separate slice.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**
@@ -304,7 +304,8 @@ new one. The engine becomes fatal (read-only) as today.
     renames a file.
   - A new engine in the same process could then open the directory and
     run orphan removal while the old thread writes.
-- **Proposed** (the prerequisite slice; independent of the overlap):
+- **Implemented** (the prerequisite slice, independent of the overlap;
+  storage-engine.md F33, F34):
   1. **Race-safe admission.** One mutex guards `{closed, active}`.
      - `run_owned` checks `closed` and increments `active` under it. A
        `closed` gate refuses with `ShuttingDown` before the operation

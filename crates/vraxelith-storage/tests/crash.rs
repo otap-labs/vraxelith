@@ -4,6 +4,10 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use common::{Model, config, stream_rows};
 use vraxelith_model::{convert_logs, convert_spans, synth};
 use vraxelith_storage::{Engine, Error, Manifest, OtlpRequest, StreamKey};
@@ -1795,4 +1799,229 @@ fn envelope_version_disagreeing_with_the_body_is_refused() {
             "attempt {attempt} created a WAL"
         );
     }
+}
+
+/// A failpoint paused on its first hit. `wait_reached` returns once the hit
+/// is blocked; `release` lets it continue (idempotent). Dropping the pause
+/// releases it too, so a failing assertion cannot leave a writer blocked
+/// forever (the runtime's drop would wait for it).
+struct Pause {
+    state: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+}
+
+impl Pause {
+    fn first_hit(fp: &str) -> Pause {
+        let state = Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        let first = Arc::new(AtomicBool::new(true));
+        let st = state.clone();
+        fail::cfg_callback(fp, move || {
+            if first.swap(false, Ordering::SeqCst) {
+                let (m, cv) = &*st;
+                let mut g = m.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+        })
+        .unwrap();
+        Pause { state }
+    }
+
+    fn wait_reached(&self) {
+        let (m, cv) = &*self.state;
+        let g = m.lock().unwrap();
+        let (g, t) = cv
+            .wait_timeout_while(g, Duration::from_secs(10), |g| !g.0)
+            .unwrap();
+        assert!(!t.timed_out() && g.0, "failpoint not reached");
+    }
+
+    fn release(&self) {
+        let (m, cv) = &*self.state;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A blocking writer that outlives its async owner keeps the data directory
+/// locked. A flush is paused inside its blocking segment write; its runtime
+/// is then shut down without waiting, so every async owner (the caller, the
+/// owned task, the engine itself) is dropped while the writer can still
+/// write. A second open from an independent runtime must be refused until
+/// the writer returns; afterwards the directory opens, the abandoned output
+/// is removed as an orphan, and every acknowledged row is recovered.
+#[test]
+fn a_blocking_writer_that_outlives_its_owner_keeps_the_directory_locked() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let mut model = Model::default();
+    let rt1 = rt();
+    let (engine, _) = rt1.block_on(Engine::open(cfg.clone())).unwrap();
+    rt1.block_on(ingest_some(&engine, &mut model, 0, 10));
+    let pause = Pause::first_hit("segment-before-sync");
+    let weak = Arc::downgrade(&engine);
+    let e = engine.clone();
+    rt1.spawn(async move {
+        let _ = e.flush(true).await;
+    });
+    drop(engine);
+    pause.wait_reached();
+
+    // The async owners go away while the writer is paused on its thread.
+    rt1.shutdown_background();
+    let t = Instant::now();
+    while weak.upgrade().is_some() {
+        assert!(t.elapsed() < Duration::from_secs(10), "engine not dropped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let rt2 = rt();
+    match rt2.block_on(Engine::open(cfg.clone())) {
+        Err(Error::Config(m)) => assert!(m.contains("in use"), "{m}"),
+        Ok(_) => panic!("opened while an abandoned writer can still write"),
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+
+    // Let the writer finish; its lease is the last one.
+    pause.release();
+    let t = Instant::now();
+    let (engine, info) = loop {
+        match rt2.block_on(Engine::open(cfg.clone())) {
+            Ok(v) => break v,
+            Err(Error::Config(m)) if m.contains("in use") => {
+                assert!(t.elapsed() < Duration::from_secs(10), "still locked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    };
+    fail::remove("segment-before-sync");
+    assert!(info.orphan_files_removed >= 1, "abandoned output removed");
+    let report = rt2.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&engine);
+    rt2.block_on(engine.shutdown()).unwrap();
+}
+
+/// Owned work racing shutdown is either admitted and awaited, or refused
+/// before it starts.
+///
+/// First, deterministically: an admitted flush paused in its segment write
+/// keeps shutdown waiting; once shutdown has begun (ingest is refused),
+/// a backup, a compaction and a flush are refused with `ShuttingDown`
+/// without starting (the backup destination is never created). Releasing
+/// the flush lets it and shutdown finish, and every acknowledged row is
+/// durable.
+///
+/// Then, concurrently: a backup and a shutdown started together, in
+/// alternating spawn order, many times. A backup that succeeds has written its manifest before shutdown
+/// returns; a refused one has created nothing.
+#[test]
+fn owned_work_racing_shutdown_is_awaited_or_refused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(ingest_some(&engine, &mut model, 0, 10));
+    let pause = Pause::first_hit("segment-before-sync");
+    let e = engine.clone();
+    let flush = rt.spawn(async move { e.flush(true).await });
+    pause.wait_reached();
+    let e = engine.clone();
+    let shut = rt.spawn(async move { e.shutdown().await });
+    // Shutdown has begun once ingest is refused.
+    rt.block_on(async {
+        for i in 0.. {
+            let r = synth::logs_request(9_000 + i, 1, 5, BASE, 1_000_000_000);
+            let b = convert_logs(&r, 0).unwrap().batch;
+            match engine.ingest("t", OtlpRequest::Logs(r)).await {
+                Ok(_) => model.add(&StreamKey::new("t", vraxelith_model::Signal::Logs), &b),
+                Err(Error::ShuttingDown) => break,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    // Refused at once; bounded, because admitted work would wait behind
+    // the paused flush.
+    let within = Duration::from_secs(5);
+    let refused = |r: Result<Result<(), Error>, tokio::time::error::Elapsed>| {
+        matches!(r, Ok(Err(Error::ShuttingDown)))
+    };
+    let dest = out.path().join("backup");
+    let r = rt.block_on(async {
+        tokio::time::timeout(within, async { engine.backup(&dest).await.map(|_| ()) }).await
+    });
+    assert!(refused(r), "backup after shutdown began must be refused");
+    assert!(!dest.exists(), "a refused backup does not start");
+    let r = rt.block_on(async {
+        tokio::time::timeout(within, async { engine.compact().await.map(|_| ()) }).await
+    });
+    assert!(
+        refused(r),
+        "compaction after shutdown began must be refused"
+    );
+    let r = rt.block_on(async {
+        tokio::time::timeout(within, async { engine.flush(true).await.map(|_| ()) }).await
+    });
+    assert!(refused(r), "flush after shutdown began must be refused");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!shut.is_finished(), "shutdown waits for the admitted flush");
+    pause.release();
+    assert!(rt.block_on(flush).unwrap().unwrap() >= 1);
+    rt.block_on(shut).unwrap().unwrap();
+    fail::remove("segment-before-sync");
+    drop(engine);
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    model.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+
+    let (mut admitted, mut refused) = (0, 0);
+    for i in 0..30 {
+        let d = tempfile::tempdir().unwrap();
+        let dest = out.path().join(format!("race-{i}"));
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        let mut model = Model::default();
+        rt.block_on(ingest_some(&engine, &mut model, i, 4));
+        let (backup, done_when_shut_down) = rt.block_on(async {
+            let (e1, e2, to) = (engine.clone(), engine.clone(), dest.clone());
+            // Alternate which one is spawned first.
+            let (b, s) = if i % 2 == 0 {
+                let b = tokio::spawn(async move { e1.backup(&to).await });
+                (b, tokio::spawn(async move { e2.shutdown().await }))
+            } else {
+                let s = tokio::spawn(async move { e2.shutdown().await });
+                (tokio::spawn(async move { e1.backup(&to).await }), s)
+            };
+            s.await.unwrap().unwrap();
+            let done = dest.join("MANIFEST").exists();
+            (b.await.unwrap(), done)
+        });
+        match backup {
+            Ok(_) => {
+                assert!(done_when_shut_down, "an admitted backup is awaited");
+                admitted += 1;
+            }
+            Err(Error::ShuttingDown) => {
+                assert!(!dest.exists(), "a refused backup does not start");
+                refused += 1;
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    eprintln!("racing backups: {admitted} admitted, {refused} refused");
 }

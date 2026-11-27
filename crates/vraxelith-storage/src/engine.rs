@@ -240,6 +240,15 @@ impl StreamMem {
     }
 }
 
+/// The exclusive lock on the data directory (`LOCK`), shared by everything
+/// that may still write in the directory: the engine, every blocking task
+/// that writes segment, manifest or backup files, and every obsolete segment
+/// handle (whose drop deletes its files). The lock is released only when the
+/// last lease is dropped, so a writer that outlives its async owner keeps
+/// another engine from opening the directory until it has finished.
+#[derive(Clone)]
+struct DirLease(#[allow(dead_code)] Arc<fs::File>);
+
 /// A live segment. Files are deleted when the segment has been removed from
 /// the manifest *and* the last query holding a reference drops it.
 pub struct SegmentHandle {
@@ -247,6 +256,9 @@ pub struct SegmentHandle {
     pub path: PathBuf,
     pub filter_path: Option<PathBuf>,
     obsolete: AtomicBool,
+    /// Set with `obsolete`: the deletion in `drop` keeps the directory locked
+    /// even if a reader drops the handle after the engine is gone.
+    obsolete_lease: OnceLock<DirLease>,
     filter: OnceLock<Option<Arc<TraceFilter>>>,
     /// Set only after the file matched the manifest (see `verified_file`).
     verified: OnceLock<Arc<fs::File>>,
@@ -259,9 +271,17 @@ impl SegmentHandle {
             filter_path: meta.trace_filter_path.as_ref().map(|p| dir.join(p)),
             meta,
             obsolete: AtomicBool::new(false),
+            obsolete_lease: OnceLock::new(),
             filter: OnceLock::new(),
             verified: OnceLock::new(),
         })
+    }
+
+    /// Removed from the manifest: delete the files when the last reference
+    /// is dropped, holding `lease` until then.
+    fn mark_obsolete(&self, lease: &DirLease) {
+        let _ = self.obsolete_lease.set(lease.clone());
+        self.obsolete.store(true, Ordering::SeqCst);
     }
 
     /// The segment file, opened and checked against the length and CRC32C
@@ -419,10 +439,15 @@ pub struct Engine {
     ingest_order: tokio::sync::Mutex<()>,
     fatal: Mutex<Option<String>>,
     closing: AtomicBool,
+    /// Admission of owned work (`run_owned`) against shutdown.
+    owned: Mutex<OwnedGate>,
+    /// Notified when the last admitted owned operation ends.
+    owned_idle: Notify,
     flush_needed: Notify,
     counters: Counters,
-    /// Exclusive lock on the data directory, held for the engine's lifetime.
-    _lock: fs::File,
+    /// The data-directory lock. Declared after `wal`, so the WAL writer
+    /// thread is joined before the engine's lease is released.
+    lease: DirLease,
     /// This engine, for spawning work that must outlive a cancelled caller.
     this: Weak<Engine>,
 }
@@ -437,7 +462,7 @@ impl Engine {
         // requires absolute paths.
         cfg.data_dir = fs::canonicalize(&cfg.data_dir).map_err(|e| Error::io(&cfg.data_dir, e))?;
         let dir = cfg.data_dir.clone();
-        let lock = acquire_lock(&dir)?;
+        let lease = DirLease(Arc::new(acquire_lock(&dir)?));
         // Compatibility checks are read-only and run before recovery changes
         // anything on disk (files or directories), so a refused start leaves
         // the directory exactly as the build that wrote it expects.
@@ -568,9 +593,11 @@ impl Engine {
             ingest_order: tokio::sync::Mutex::new(()),
             fatal: Mutex::new(None),
             closing: AtomicBool::new(false),
+            owned: Mutex::new(OwnedGate::default()),
+            owned_idle: Notify::new(),
             flush_needed: Notify::new(),
             counters: Counters::default(),
-            _lock: lock,
+            lease,
         });
 
         // Replay records not yet contained in segments.
@@ -848,9 +875,37 @@ impl Engine {
             .this
             .upgrade()
             .ok_or_else(|| Error::Fatal("storage engine dropped".into()))?;
-        tokio::spawn(op(this))
-            .await
-            .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
+        // Admission and the start of shutdown take the same lock: work is
+        // either counted before shutdown closes the gate (and awaited by it)
+        // or refused here, before it starts.
+        {
+            let mut g = self.owned.lock();
+            if g.closed {
+                return Err(Error::ShuttingDown);
+            }
+            g.active += 1;
+        }
+        let admitted = Admitted(this.clone());
+        let work = op(this);
+        tokio::spawn(async move {
+            let _admitted = admitted;
+            work.await
+        })
+        .await
+        .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
+    }
+
+    /// Wait until no admitted owned operation is running.
+    async fn owned_idle(&self) {
+        loop {
+            let notified = self.owned_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.owned.lock().active == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Freeze memtables that are due (or all, if `force`), then flush every
@@ -907,7 +962,9 @@ impl Engine {
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
         let first_id = manifest.next_segment_id;
         let mt2 = mt.clone();
+        let lease = self.lease.clone();
         let mut metas = tokio::task::spawn_blocking(move || -> Result<Vec<SegmentMeta>> {
+            let _lease = lease;
             create_dir_durable(&dir.join(&rel_dir))?;
             let batches: Vec<RecordBatch> = mt2.entries.iter().map(|(_, b)| b.clone()).collect();
             let all = segment::concat(signal, &batches)?;
@@ -979,10 +1036,14 @@ impl Engine {
     async fn publish(&self, current: &mut Manifest, next: Manifest) -> Result<()> {
         let dir = self.cfg.data_dir.clone();
         let to_store = next.clone();
-        tokio::task::spawn_blocking(move || to_store.store(&dir))
-            .await
-            .map_err(|e| Error::Fatal(format!("manifest task panicked: {e}")))?
-            .map_err(|e| self.set_fatal(format!("manifest publication failed: {e}")))?;
+        let lease = self.lease.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            to_store.store(&dir)
+        })
+        .await
+        .map_err(|e| Error::Fatal(format!("manifest task panicked: {e}")))?
+        .map_err(|e| self.set_fatal(format!("manifest publication failed: {e}")))?;
         self.manifest_version.store(next.version, Ordering::SeqCst);
         *current = next;
         Ok(())
@@ -1106,7 +1167,9 @@ impl Engine {
             .iter()
             .map(|s| (s.path.clone(), s.meta.file_crc32c))
             .collect();
+        let lease = self.lease.clone();
         let mut meta = tokio::task::spawn_blocking(move || -> Result<SegmentMeta> {
+            let _lease = lease;
             merge_segment_files(
                 &dir,
                 &rel_dir,
@@ -1142,7 +1205,7 @@ impl Engine {
             segs.push(SegmentHandle::new(&self.cfg.data_dir, meta));
         }
         for s in &inputs {
-            s.obsolete.store(true, Ordering::SeqCst);
+            s.mark_obsolete(&self.lease);
         }
         self.counters.compactions.fetch_add(1, Ordering::Relaxed);
         self.counters
@@ -1197,7 +1260,7 @@ impl Engine {
         }
         let bytes: u64 = expired.iter().map(|(_, s)| s.meta.file_bytes).sum();
         for (_, s) in &expired {
-            s.obsolete.store(true, Ordering::SeqCst);
+            s.mark_obsolete(&self.lease);
         }
         self.counters
             .retention_segments_deleted
@@ -1316,7 +1379,9 @@ impl Engine {
         let src = self.cfg.data_dir.clone();
         let dest = dest.to_path_buf();
         let m = snapshot.clone();
+        let lease = self.lease.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _lease = lease;
             let _pinned = pinned;
             for s in m.all_segments() {
                 for rel in std::iter::once(&s.path).chain(s.trace_filter_path.as_ref()) {
@@ -1399,7 +1464,9 @@ impl Engine {
             }
             if last_retention.elapsed() >= Duration::from_secs(60) {
                 last_retention = Instant::now();
-                if let Err(e) = self.apply_retention(now_ns()).await {
+                if let Err(e) = self.apply_retention(now_ns()).await
+                    && !matches!(e, Error::ShuttingDown)
+                {
                     tracing::error!(error = %e, "retention failed");
                 }
             }
@@ -1413,7 +1480,9 @@ impl Engine {
     #[doc(hidden)]
     pub async fn maintenance_pass(&self) -> MaintenancePass {
         if let Err(e) = self.flush(false).await {
-            tracing::error!(error = %e, "flush failed");
+            if !matches!(e, Error::ShuttingDown) {
+                tracing::error!(error = %e, "flush failed");
+            }
             return MaintenancePass::FlushFailed;
         }
         match self
@@ -1428,6 +1497,7 @@ impl Engine {
                     return MaintenancePass::YieldedToFlush;
                 }
             }
+            Err(Error::ShuttingDown) => {}
             Err(e) => tracing::error!(error = %e, "compaction failed"),
         }
         MaintenancePass::Done
@@ -1454,7 +1524,9 @@ impl Engine {
         if self.flush_due() {
             #[cfg(feature = "failpoints")]
             fail::fail_point!("maintenance-pre-trim-flush");
-            if let Err(e) = self.flush(false).await {
+            if let Err(e) = self.flush(false).await
+                && !matches!(e, Error::ShuttingDown)
+            {
                 tracing::error!(error = %e, "flush before malloc_trim failed");
             }
             if self.stopping() {
@@ -1481,18 +1553,60 @@ impl Engine {
 
     /// Stop accepting writes, flush buffered data, and close the WAL.
     pub async fn shutdown(&self) -> Result<()> {
-        self.closing.store(true, Ordering::SeqCst);
+        {
+            // Under the admission lock: no owned operation can be admitted
+            // after this point (see `run_owned`).
+            let mut g = self.owned.lock();
+            g.closed = true;
+            self.closing.store(true, Ordering::SeqCst);
+        }
         self.flush_needed.notify_one();
         // Wait for in-flight ingests to finish sequencing.
         drop(self.ingest_order.lock().await);
+        // Wait for every admitted flush, compaction, retention and backup.
+        self.owned_idle().await;
         let flush_result = if self.fatal.lock().is_none() {
-            self.flush(true).await.map(|_| ())
+            // The final flush bypasses the closed gate, on its own task like
+            // any manifest-locked work.
+            let this = self
+                .this
+                .upgrade()
+                .ok_or_else(|| Error::Fatal("storage engine dropped".into()))?;
+            tokio::spawn(async move {
+                let mut manifest = this.manifest.lock().await;
+                this.flush_locked(&mut manifest, true).await
+            })
+            .await
+            .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
+            .map(|_| ())
         } else {
             Ok(())
         };
         let wal = &self.wal;
         tokio::task::block_in_place(|| wal.close())?;
         flush_result
+    }
+}
+
+/// Owned operations admitted and not yet finished, and whether shutdown has
+/// closed admission.
+#[derive(Default)]
+struct OwnedGate {
+    closed: bool,
+    active: usize,
+}
+
+/// An admitted owned operation. Dropped when its task ends, however it
+/// ends (completed, failed, or dropped with its runtime).
+struct Admitted(Arc<Engine>);
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let mut g = self.0.owned.lock();
+        g.active -= 1;
+        if g.active == 0 {
+            self.0.owned_idle.notify_waiters();
+        }
     }
 }
 
