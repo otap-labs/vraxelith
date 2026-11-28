@@ -1,0 +1,2 @@
+{"case":"real merge, 4 inputs, 8-row batches","checkpoints":30,"close":[68487,115712],"decode":[91645,64512],"early_batches":20,"fail_checkpoints":[{"checkpoint":1,"early":false,"measured":101831,"out_bytes":8761,"out_rows":8,"over":37319,"reserved":64512}],"min_out_bytes":6070,"min_out_rows":2,"output_batches":30,"over":11,"over_above_batch":1,"rows_checkpointed":160}
+{"case":"synthetic overshoots","fail_checkpoints":[{"checkpoint":1,"early":true,"measured":1050076,"out_bytes":1000,"out_rows":4,"over":1500,"reserved":1048576}],"over":2,"over_above_batch":1}

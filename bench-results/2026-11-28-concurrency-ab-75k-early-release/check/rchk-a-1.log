@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":28.13967514038086}
+fixtures queryable 135 ms after acknowledgement
+load: offered 75000/s acked 74980/s retries 0 not_sent 0 req p99 3.5 ms trace p99 34.9 ms window p99 27.0 ms server CPU 13.8 s/M acked, generator 3.9 s/M; server RSS 115 -> 2229 MB (max 2427); idle end 333 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-28-concurrency-ab-75k-early-release/check/rchk-a-1.json

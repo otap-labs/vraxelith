@@ -1,0 +1,6 @@
+2026-11-28T10:32:50-08:00 start rchk-a-1 rate=75000 arm=a load=1.92 6.74 6.47 mem_available_gib=28.2 disk_gib=38 server=74c01347894dc2d9 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=120 idle_s=60
+2026-11-28T10:35:57-08:00 collector rchk-a-1 exit=0 server exit=0
+2026-11-28T10:35:57-08:00 end rchk-a-1 exit=0 load=2.01 4.81 5.78 mem_available_gib=28.0
+2026-11-28T10:36:02-08:00 start rchk-b-1 rate=75000 arm=b load=1.85 4.73 5.75 mem_available_gib=28.1 disk_gib=38 server=6a3deabde4fd89aa otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=120 idle_s=60
+2026-11-28T10:39:10-08:00 collector rchk-b-1 exit=0 server exit=0
+2026-11-28T10:39:10-08:00 end rchk-b-1 exit=0 load=1.43 3.54 5.11 mem_available_gib=28.0
