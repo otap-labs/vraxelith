@@ -1,0 +1,12 @@
+2026-11-28T10:39:36-08:00 start rab-a-1 rate=75000 arm=a load=1.42 3.36 5.01 mem_available_gib=28.2 disk_gib=38 server=74c01347894dc2d9 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-28T11:14:41-08:00 collector rab-a-1 exit=0 server exit=0
+2026-11-28T11:14:41-08:00 end rab-a-1 exit=0 load=0.69 1.84 3.12 mem_available_gib=28.1
+2026-11-28T11:14:41-08:00 start rab-b-1 rate=75000 arm=b load=0.88 1.86 3.12 mem_available_gib=28.1 disk_gib=38 server=6a3deabde4fd89aa otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-28T11:49:46-08:00 collector rab-b-1 exit=0 server exit=0
+2026-11-28T11:49:46-08:00 end rab-b-1 exit=0 load=0.10 1.22 2.37 mem_available_gib=28.1
+2026-11-28T11:49:46-08:00 start rab-b-2 rate=75000 arm=b load=0.10 1.22 2.37 mem_available_gib=28.1 disk_gib=38 server=6a3deabde4fd89aa otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-28T12:24:51-08:00 collector rab-b-2 exit=0 server exit=0
+2026-11-28T12:24:51-08:00 end rab-b-2 exit=0 load=0.23 1.13 2.00 mem_available_gib=28.1
+2026-11-28T12:24:52-08:00 start rab-a-2 rate=75000 arm=a load=0.23 1.13 2.00 mem_available_gib=28.2 disk_gib=38 server=74c01347894dc2d9 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-28T12:59:58-08:00 collector rab-a-2 exit=0 server exit=0
+2026-11-28T12:59:58-08:00 end rab-a-2 exit=0 load=0.23 1.34 2.27 mem_available_gib=28.1

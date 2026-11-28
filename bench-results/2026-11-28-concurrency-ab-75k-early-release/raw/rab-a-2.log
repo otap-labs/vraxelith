@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":28.146560668945312}
+fixtures queryable 138 ms after acknowledgement
+load: offered 75000/s acked 74996/s retries 0 not_sent 0 req p99 5.2 ms trace p99 71.1 ms window p99 83.0 ms server CPU 24.5 s/M acked, generator 3.8 s/M; server RSS 124 -> 2482 MB (max 7057); idle end 516 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-28-concurrency-ab-75k-early-release/raw/rab-a-2.json
