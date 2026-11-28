@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.013290405273438}
+fixtures queryable 72 ms after acknowledgement
+load: offered 75000/s acked 74997/s retries 0 not_sent 0 req p99 4.5 ms trace p99 52.2 ms window p99 56.2 ms server CPU 22.3 s/M acked, generator 4.0 s/M; server RSS 126 -> 2256 MB (max 11951); idle end 489 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/bench-results/2026-11-28-concurrency-ab-75k/raw/cab-b-1.json

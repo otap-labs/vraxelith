@@ -292,9 +292,20 @@ In `PLAN.md` order:
            waits for a wake; the trim runs after the round released its
            slot and memory. Shutdown wakes and joins both workers and
            waits for a merge in progress (merges do not abandon at
-           shutdown). The 75k A/B (design 10) remains; its criteria are
-           to be checked against this implementation first. No capacity
-           claim changes; R-28 stays open.
+           shutdown).
+         - 75k concurrency A/B (design 10), A = `d4fc6ad`, B = `f852202`
+           (the combined change), ABBA, all four runs complete
+           (`bench-results/2026-11-28-concurrency-ab-75k/`):
+           - Question A, did concurrent preparation remove flush waits
+             behind merges: **no**. The merge overshoot rule failed: up
+             to 289 MB above one output batch on high-fan-in merges.
+             Waits themselves fell: longest due-to-publication 2.0 and
+             1.9 s against 70.4 and 47.7 s.
+           - Question B, was sustained 75k met: **met** in both B runs.
+             C1-C6 pass, with 0 rejections, 0 retries and exact delivery
+             (the A runs fail C4 and C5).
+           - Peak RSS rose to 12.0 and 12.6 GB (A: 6.9 and 5.3 GB). Not
+             judged; R-28 stays open.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 
