@@ -181,7 +181,7 @@ def main():
     L += ["## Wait for the publication lock, by waiter and holder (full load), s", ""]
     for n in RUNS:
         w = full[n]["waits"]
-        L.append(f"- {n}: " + (", ".join(f"{a} behind {b}: {v:.1f}" for (a, b), v in sorted(w.items())) or "none"))
+        L.append(f"- {n}: " + (", ".join(f"{a} behind {b}: {v:.1f}" for (a, b), v in sorted(w.items())) or "no wait above 0"))
     L += ["", "## Memory, merges, headroom (full load)", "",
           "| Run | Peak server RSS MB | Min memtable headroom MB / s at >= 99% | Rejections | Merge duration median / max s (count): logs; metrics; spans |",
           "|---|---|---|---|---|"]

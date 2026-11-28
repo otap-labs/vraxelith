@@ -184,6 +184,40 @@ events and wrote `fixture/fixture.md`:
   the actual rows. At 75k, output batches are tens of MB, so this may not
   occur; if it does, part 4 fails. Arm B stays `f852202` as predeclared.
 
+## Instrumentation check (before ABBA; `check/`)
+
+`chk-a-1` and `chk-b-1`: one short run per arm (120 s of load, 60 s idle,
+75,000 records/s, same harness). Both completed. The output of
+`analyze.py check chk-a-1 chk-b-1` is in `check/analysis.md`.
+- **Every input was recorded.**
+  - Both arms: flush starts and publications (56 timed flushes each, all
+    published), merges, lock holds and eligible work.
+  - B: one `merge_memory` record per merge (30 of 30 with decode and close
+    measured) and every memory counter in `/metrics`.
+- **Every criterion was computed**, with no unmeasured part.
+- **Implementation fixes (rules unchanged).** The check showed two bugs in
+  `section10.flushes`, now fixed:
+  - Flush starts and ends were paired by a due time converted twice to
+    the monotonic clock, so rounding could break the pairing. They are
+    now paired in event order, which is exact because flushes run one at
+    a time.
+  - The start time of a censored flush mixed clocks.
+- **Arm A's publication-lock waits are 0.** Its single maintenance loop
+  runs flush and compaction one after the other, so a flush waits for the
+  loop (due to start), not for the lock. The split by merge in progress
+  captures that wait.
+- **Finding: the merge overshoot rule failed in `chk-b-1`.**
+  - Decode and close were within their reservations in every merge
+    (largest measured/reserved 0.67 at decode, 0.15 at close).
+  - 7 of 221 output-batch checkpoints exceeded the reservation by more
+    than their batch: by up to 47.0 MB, against batches of about 28 MB.
+  - This is a measurement, not a gap. Consumed input batches are kept
+    until the next output batch, so the excess between checkpoints can
+    reach about one set of input batches. That is the bound section 7.1
+    describes, while the criterion allows one output batch.
+  - Part 4 is expected to fail in the measured runs too; ABBA runs as
+    planned.
+
 ## Limits of the instrumentation
 
 - The writer-close checkpoint is taken immediately before `close()`.

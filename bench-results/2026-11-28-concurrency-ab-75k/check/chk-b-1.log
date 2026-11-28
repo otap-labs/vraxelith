@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":29.129413604736328}
+fixtures queryable 72 ms after acknowledgement
+load: offered 75000/s acked 74968/s retries 0 not_sent 0 req p99 3.3 ms trace p99 46.1 ms window p99 18.1 ms server CPU 13.2 s/M acked, generator 3.7 s/M; server RSS 125 -> 1406 MB (max 2775); idle end 390 MB; mismatches 0
+wrote bench-results/2026-11-28-concurrency-ab-75k/check/chk-b-1.json

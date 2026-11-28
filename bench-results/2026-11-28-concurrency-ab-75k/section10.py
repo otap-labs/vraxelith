@@ -35,28 +35,36 @@ def flushes(ev, t_lo, t_hi, stop, t0m):
     """Timed flushes (size/age due) whose due time is in [t_lo, t_hi).
     Each: due, start, published (None if not published by the stop),
     due_to_start, start_to_publication, due_to_publication; unpublished
-    ones are censored at the stop (lower bounds)."""
-    starts = {}
+    ones are censored at the stop (lower bounds).
+
+    Pairing: one flush pass runs at a time and its memtables are flushed
+    one after another (both arms), so a `flush_start` belongs to the first
+    `flush_end` of the same stream after it and before the next
+    `flush_start`. A start without one was not published (error or stop).
+    Times in the events are monotonic; `t0m` converts them."""
     out = []
-    for e in ev:
-        if e["kind"] == "flush_start" and e.get("reason") in TIMED_REASONS and e.get("due_t") is not None:
-            starts.setdefault((e["stream"], round(e["due_t"], 6)), e)
-    ends = {}
-    for e in ev:
-        if e["kind"] == "flush_end" and e.get("reason") in TIMED_REASONS and e.get("due_t") is not None:
-            ends[(e["stream"], round(e["due_t"], 6))] = e
-    for k, s in starts.items():
+    seq = [e for e in ev if e["kind"] in ("flush_start", "flush_end")]
+    for i, s in enumerate(seq):
+        if s["kind"] != "flush_start" or s.get("reason") not in TIMED_REASONS or s.get("due_t") is None:
+            continue
         due = s["due_t"] - t0m
         if not (t_lo <= due < t_hi):
             continue
-        e = ends.get(k)
+        e = None
+        for x in seq[i + 1:]:
+            if x["kind"] == "flush_start":
+                break
+            if x["stream"] == s["stream"]:
+                e = x
+                break
         if e is not None:
             out.append(dict(stream=s["stream"], due=due, start=e["start_t"] - t0m, published=e["published_t"] - t0m,
                             due_to_start=e["due_to_start_s"], start_to_publication=e["start_to_publication_s"],
                             due_to_publication=e["due_to_publication_s"], censored=False))
         else:
-            out.append(dict(stream=s["stream"], due=due, start=s["t"], published=None,
-                            due_to_start=s["t"] - due, start_to_publication=max(0.0, stop - s["t"]),
+            st = s["t"] - t0m
+            out.append(dict(stream=s["stream"], due=due, start=st, published=None,
+                            due_to_start=st - due, start_to_publication=max(0.0, stop - st),
                             due_to_publication=max(0.0, stop - due), censored=True))
     return out
 

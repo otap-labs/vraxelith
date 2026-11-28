@@ -1,0 +1,6 @@
+2026-11-28T00:58:50-08:00 start chk-a-1 rate=75000 arm=a load=1.92 6.99 7.31 mem_available_gib=29.2 disk_gib=41 server=74c01347894dc2d9 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=120 idle_s=60
+2026-11-28T01:01:57-08:00 collector chk-a-1 exit=0 server exit=0
+2026-11-28T01:01:57-08:00 end chk-a-1 exit=0 load=1.95 4.78 6.38 mem_available_gib=29.1
+2026-11-28T01:01:57-08:00 start chk-b-1 rate=75000 arm=b load=1.95 4.78 6.38 mem_available_gib=29.1 disk_gib=41 server=4ef86bf0cca561e5 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=120 idle_s=60
+2026-11-28T01:05:04-08:00 collector chk-b-1 exit=0 server exit=0
+2026-11-28T01:05:04-08:00 end chk-b-1 exit=0 load=1.22 3.31 5.53 mem_available_gib=29.1
