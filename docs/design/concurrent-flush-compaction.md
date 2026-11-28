@@ -8,7 +8,39 @@ merge into preparation (write and sync the output) and publication (store
 the manifest, then update in-memory state), still under one manifest lock
 held across both phases (storage-engine.md F36); and the shared
 segment-id allocator (section 4.4, F37); and the maintenance memory
-reservations (section 7, F38). Worker scheduling is not implemented.
+reservations (section 7, F38). The first overlap milestone is
+implemented for explicit calls (sections 4.1, 4.3, 4.5, 4.7, 5 and 9.1;
+storage-engine.md F40); the background workers (4.2) are not. See
+"Implementation status" below.
+
+## Implementation status (first overlap milestone)
+
+**Now overlaps.**
+- `flush_slot` and `compaction_slot` exist. The manifest mutex is the
+  publication lock, taken last and only to apply one change to the latest
+  manifest (or for a backup copy).
+- An explicit `flush()` prepares and publishes while `compact()` prepares
+  a merge or holds a prepared one waiting to publish (and the reverse).
+  `backup()` (flush under `flush_slot`, copy under the lock) and
+  `apply_retention()` (lock only) also proceed during a merge's
+  preparation.
+- Merge publication rechecks the fatal state and input liveness on the
+  latest manifest; a stale merge deletes its output and publishes
+  nothing; after a fatal error a queued merge changes nothing.
+- Memory is released before waiting for the lock; taking it under the
+  lock is a debug assertion (R2). Flush priority (an oversized flush asks
+  a preparing merge to abandon) is now reachable.
+
+**Still serialized.**
+- One flush pass at a time and one compaction round at a time.
+- Every publication, retention and backup copy, under the lock.
+- The background loop (`run_maintenance`) is one task: flush, then a
+  compaction round that yields to a due flush, then the pre-trim flush.
+  Background flushes therefore do not yet overlap background merges
+  (section 4.2 is the next slice), and the 75k A/B (section 10) waits
+  for it.
+- `shutdown()` still waits for an admitted `compact()` to finish; merges
+  do not yet abandon at shutdown (section 4.6, step 2).
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**

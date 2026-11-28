@@ -1184,11 +1184,13 @@ fn wal_reclamation_faults_are_fatal_and_lose_nothing() {
 /// Cancelling `compact()` while its blocking worker is paused at
 /// `pause_at` (before the merge output is written, or before the merge's
 /// manifest rename), then starting a flush of the same stream, then
-/// releasing the worker. Serialization (the manifest lock) must not be
-/// released while that worker can still write or publish: the flush must
-/// wait, segment ids must not collide, the manifest must load (checksum),
-/// `verify` must pass, and the exact acknowledged rows (a multiset, so
-/// duplicates count) must be present before and after reopening.
+/// releasing the worker. While the worker is publishing, the publication
+/// lock must not be released: the flush must wait. While it is only
+/// preparing, the flush may prepare and publish meanwhile (overlap): its
+/// segment ids are its own. Either way segment ids must not collide, the
+/// manifest must load (checksum), `verify` must pass, and the exact
+/// acknowledged rows (a multiset, so duplicates count) must be present
+/// before and after reopening.
 fn cancelled_compaction_then_flush(pause_at: &str, via_maintenance: bool) {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -1271,11 +1273,13 @@ fn cancelled_compaction_then_flush(pause_at: &str, via_maintenance: bool) {
     // Settle any worker left behind by the cancelled caller (bounded).
     rt_c.shutdown_timeout(BOUND);
     fail::remove(pause_at);
-    assert!(
-        !flushed_while_paused,
-        "{pause_at}: the flush ran while the cancelled compaction's worker was paused \
-         (serialization released)"
-    );
+    if pause_at.starts_with("manifest-") {
+        assert!(
+            !flushed_while_paused,
+            "{pause_at}: the flush published while the cancelled compaction's worker \
+             held the publication lock"
+        );
+    }
     flushed.unwrap();
 
     let manifest = Manifest::load(d.path()).unwrap().unwrap();
@@ -2442,4 +2446,330 @@ fn maintenance_memory_is_reserved_before_preparation_and_released_before_publica
     let report = rt_b.block_on(engine.verify()).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     rt_b.block_on(engine.shutdown()).unwrap();
+}
+
+/// Design 9.1 setup: three `t/logs` segments in one partition (`a, b, c`;
+/// `b`'s request acknowledged twice, so rows are duplicated), and
+/// acknowledged, unflushed rows in `t/spans`. With `old_a`, `a`'s rows are
+/// 30 s older than `b` and `c`'s (same partition), for a retention cutoff
+/// between them. Returns the model without `a`'s rows too.
+fn overlap_setup(rt: &tokio::runtime::Runtime, engine: &Engine, old_a: bool) -> (Model, Model) {
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let spans = StreamKey::new("t", vraxelith_model::Signal::Traces);
+    let (mut model, mut without_a) = (Model::default(), Model::default());
+    rt.block_on(async {
+        for i in 1..=3u64 {
+            let base = if old_a && i > 1 {
+                BASE + 30_000_000_000
+            } else {
+                BASE
+            };
+            let r = synth::logs_request(i, 1, 50, base, 1_000_000_000);
+            let b = convert_logs(&r, 0).unwrap().batch;
+            let times = if i == 2 { 2 } else { 1 };
+            for _ in 0..times {
+                model.add(&logs, &b);
+                if i > 1 {
+                    without_a.add(&logs, &b);
+                }
+                engine
+                    .ingest("t", OtlpRequest::Logs(r.clone()))
+                    .await
+                    .unwrap();
+            }
+            engine.flush(true).await.unwrap();
+        }
+        let (r, _) = synth::traces_request(7, 20, 3, BASE, 1_000_000_000);
+        let b = convert_spans(&r, 0).unwrap().batch;
+        model.add(&spans, &b);
+        without_a.add(&spans, &b);
+        engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
+    });
+    (model, without_a)
+}
+
+fn stream_ids(m: &Manifest, key: &StreamKey) -> Vec<u64> {
+    m.all_segments()
+        .filter(|s| &s.stream == key)
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Ingest spans until a memtable is due (frozen), recording them.
+fn make_spans_flush_due(
+    rt: &tokio::runtime::Runtime,
+    engine: &Engine,
+    cfg: &vraxelith_storage::EngineConfig,
+    models: &mut [&mut Model],
+) {
+    let spans = StreamKey::new("t", vraxelith_model::Signal::Traces);
+    rt.block_on(async {
+        let mut seed = 100;
+        while engine.stats().memtable_bytes < cfg.memtable_flush_bytes as u64 {
+            let (r, _) = synth::traces_request(seed, 20, 3, BASE, 1_000_000_000);
+            let b = convert_spans(&r, 0).unwrap().batch;
+            for m in models.iter_mut() {
+                m.add(&spans, &b);
+            }
+            engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
+            seed += 1;
+        }
+    });
+}
+
+/// Design 9.1, steps 1-5. A merge of `a, b, c` is paused after its output
+/// is prepared (`compaction-prepared`) and before it publishes. A flush
+/// made due meanwhile must publish within 10 s. Released, the merge
+/// publishes on the latest manifest: the final manifest holds the flush
+/// output and the merge output and not `a, b, c`; `verify` passes; after a
+/// reopen (no orphans) exactly the acknowledged rows, duplicates included,
+/// are present. On `9a804f4` the flush waits for the paused merge's
+/// manifest lock and times out.
+#[test]
+fn a_flush_publishes_while_a_prepared_merge_waits_to_publish() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let spans = StreamKey::new("t", vraxelith_model::Signal::Traces);
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let (mut model, _) = overlap_setup(&rt, &engine, false);
+    let before = Manifest::load(d.path()).unwrap().unwrap();
+    let abc = stream_ids(&before, &logs);
+    assert_eq!(abc.len(), 3);
+    let out_id = before.next_segment_id;
+    let out = d
+        .path()
+        .join(format!("segments/t/logs/{out_id:016}.parquet"));
+
+    let rt_a = crate::rt();
+    let pause = Pause::first_hit("compaction-prepared");
+    let e = engine.clone();
+    let merge = rt_a.spawn(async move { e.compact().await });
+    pause.wait_reached();
+    assert!(out.exists(), "the merge output is prepared");
+    assert!(!stream_ids(&Manifest::load(d.path()).unwrap().unwrap(), &logs).contains(&out_id));
+
+    make_spans_flush_due(&rt, &engine, &cfg, &mut [&mut model]);
+    let flushed = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), engine.flush(false)).await
+    });
+    match flushed {
+        Ok(Ok(n)) => assert!(n >= 1, "flushed {n}"),
+        Ok(Err(e)) => panic!("flush failed: {e}"),
+        Err(_) => panic!("the flush did not publish within 10 s while the merge was paused"),
+    }
+    let m = Manifest::load(d.path()).unwrap().unwrap();
+    assert!(m.version > before.version);
+    assert!(
+        !stream_ids(&m, &spans).is_empty(),
+        "the spans segment is published"
+    );
+    assert_eq!(stream_ids(&m, &logs), abc, "a, b, c still listed");
+    model.check(&engine);
+
+    pause.release();
+    assert_eq!(rt_a.block_on(merge).unwrap().unwrap(), 1);
+    fail::remove("compaction-prepared");
+    let m = Manifest::load(d.path()).unwrap().unwrap();
+    assert_eq!(
+        stream_ids(&m, &logs),
+        vec![out_id],
+        "the merge output replaced a, b, c"
+    );
+    let ids: Vec<u64> = m.all_segments().map(|s| s.id).collect();
+    let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "ids are unique");
+    assert!(ids.iter().all(|&i| i < m.next_segment_id));
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+    drop(engine);
+    drop(rt_a);
+
+    let (engine, info) = reopen_when_unlocked(&rt, &cfg);
+    assert_eq!(info.orphan_files_removed, 0);
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+}
+
+/// Design 9.1, retention variant. While the merge of `a, b, c` is paused
+/// before publishing, retention removes `a`. The merge then finds an input
+/// gone from the latest manifest: it publishes nothing and deletes its
+/// prepared output (expired rows are not resurrected). After a reopen there
+/// are no orphans, and the rows are the acknowledged ones minus `a`'s.
+#[test]
+fn a_prepared_merge_whose_input_retention_removed_is_discarded() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = config(d.path());
+    cfg.retention
+        .insert(vraxelith_model::Signal::Logs, Duration::from_secs(60));
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let (_, without_a) = overlap_setup(&rt, &engine, true);
+    let before = Manifest::load(d.path()).unwrap().unwrap();
+    let abc = stream_ids(&before, &logs);
+    let out_id = before.next_segment_id;
+    let out = d
+        .path()
+        .join(format!("segments/t/logs/{out_id:016}.parquet"));
+
+    let rt_a = crate::rt();
+    let pause = Pause::first_hit("compaction-prepared");
+    let e = engine.clone();
+    let merge = rt_a.spawn(async move { e.compact().await });
+    pause.wait_reached();
+    // Cutoff 10 s after `a`'s rows, 20 s before `b` and `c`'s.
+    let now = (BASE + 10_000_000_000 + 60_000_000_000) as i64;
+    let removed = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), engine.apply_retention(now)).await
+    });
+    assert_eq!(
+        removed.expect("retention runs during the pause").unwrap(),
+        1
+    );
+    assert_eq!(
+        stream_ids(&Manifest::load(d.path()).unwrap().unwrap(), &logs),
+        abc[1..].to_vec()
+    );
+
+    pause.release();
+    assert_eq!(rt_a.block_on(merge).unwrap().unwrap(), 0, "nothing merged");
+    fail::remove("compaction-prepared");
+    assert!(!out.exists(), "the stale output is deleted");
+    assert_eq!(engine.stats().merge_stale_discards, 1);
+    assert_eq!(
+        stream_ids(&Manifest::load(d.path()).unwrap().unwrap(), &logs),
+        abc[1..].to_vec()
+    );
+    without_a.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+    drop(engine);
+    drop(rt_a);
+
+    let (engine, info) = reopen_when_unlocked(&rt, &cfg);
+    assert_eq!(info.orphan_files_removed, 0);
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    without_a.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+}
+
+/// Design 9.1, fatal variant (walkthrough B). While a prepared merge waits
+/// to publish, a flush publication fails (`manifest-before-rename`) and
+/// makes the engine fatal. Released, the merge sees the fatal state at
+/// publication: it returns the fatal error and stores, swaps and deletes
+/// nothing (its output stays on disk, unreferenced). The reopen removes the
+/// unreferenced files as orphans and recovers every acknowledged row.
+#[test]
+fn a_prepared_merge_queued_behind_a_fatal_publication_changes_nothing() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let (model, _) = overlap_setup(&rt, &engine, false);
+    let before = Manifest::load(d.path()).unwrap().unwrap();
+    let abc = stream_ids(&before, &logs);
+    let out_id = before.next_segment_id;
+    let out = d
+        .path()
+        .join(format!("segments/t/logs/{out_id:016}.parquet"));
+
+    let rt_a = crate::rt();
+    let pause = Pause::first_hit("compaction-prepared");
+    let e = engine.clone();
+    let merge = rt_a.spawn(async move { e.compact().await });
+    pause.wait_reached();
+    fail::cfg("manifest-before-rename", "return").unwrap();
+    let flushed = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), engine.flush(true)).await
+    });
+    fail::remove("manifest-before-rename");
+    assert!(
+        flushed
+            .expect("the flush publication is attempted")
+            .is_err(),
+        "the flush publication fails"
+    );
+    assert!(engine.stats().fatal.is_some());
+
+    pause.release();
+    match rt_a.block_on(merge).unwrap() {
+        Err(Error::Fatal(_)) => {}
+        other => panic!("the queued merge must return the fatal error, got {other:?}"),
+    }
+    fail::remove("compaction-prepared");
+    assert!(out.exists(), "nothing deleted after the fatal error");
+    assert_eq!(
+        stream_ids(&Manifest::load(d.path()).unwrap().unwrap(), &logs),
+        abc,
+        "nothing stored"
+    );
+    assert_eq!(engine.snapshot(&logs).segments.len(), 3, "nothing swapped");
+    drop(engine);
+    drop(rt_a);
+
+    let (engine, info) = reopen_when_unlocked(&rt, &cfg);
+    assert!(
+        info.orphan_files_removed >= 1,
+        "the prepared output is an orphan"
+    );
+    assert!(!out.exists());
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+}
+
+/// Backup during a paused, prepared merge: the backup flushes and copies
+/// within 10 s (it does not wait for the merge), and the copy holds exactly
+/// the published state: `a, b, c` and every acknowledged row, not the
+/// unpublished merge output. The merge publishes after the backup.
+#[test]
+fn a_backup_completes_while_a_prepared_merge_waits_to_publish() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let (model, _) = overlap_setup(&rt, &engine, false);
+    let abc = stream_ids(&Manifest::load(d.path()).unwrap().unwrap(), &logs);
+
+    let rt_a = crate::rt();
+    let pause = Pause::first_hit("compaction-prepared");
+    let e = engine.clone();
+    let merge = rt_a.spawn(async move { e.compact().await });
+    pause.wait_reached();
+    let dest = d.path().join("backup");
+    let copied = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), engine.backup(&dest)).await
+        })
+        .expect("the backup does not wait for the paused merge")
+        .unwrap();
+    assert_eq!(stream_ids(&copied, &logs), abc);
+
+    pause.release();
+    assert_eq!(rt_a.block_on(merge).unwrap().unwrap(), 1);
+    fail::remove("compaction-prepared");
+    model.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
+    drop(engine);
+    drop(rt_a);
+
+    let (copy, info) = rt.block_on(Engine::open(config(&dest))).unwrap();
+    assert_eq!(info.orphan_files_removed, 0);
+    let report = rt.block_on(copy.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&copy);
+    rt.block_on(copy.shutdown()).unwrap();
 }

@@ -278,9 +278,15 @@ In `PLAN.md` order:
            merge read is held to each input's manifest length (F39).
            Offline, on the saved level-3 metrics fixture with a 200 MiB
            merge share: 16K-row batches
-           (`bench-results/2026-11-27-merge-shrink-offline/`). Worker
-           scheduling and the 75k A/B remain. No capacity claim changes;
-           R-28 stays open.
+           (`bench-results/2026-11-27-merge-shrink-offline/`).
+         - First overlap milestone, explicit calls (F40): `flush_slot`,
+           `compaction_slot` and a publication lock. A flush publishes
+           while a prepared merge waits (design 9.1; timed out on
+           `9a804f4`); retention, fatal publication and backup during a
+           paused merge are covered. The background loop still runs flush
+           and compaction one after the other; the two-worker scheduler
+           (design 4.2) and the 75k A/B remain. No capacity claim
+           changes; R-28 stays open.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

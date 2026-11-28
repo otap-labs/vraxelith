@@ -449,6 +449,7 @@ struct Counters {
     compactions: AtomicU64,
     compaction_bytes_in: AtomicU64,
     compaction_bytes_out: AtomicU64,
+    merge_stale_discards: AtomicU64,
     retention_segments_deleted: AtomicU64,
     retention_bytes_deleted: AtomicU64,
     malloc_trims: AtomicU64,
@@ -468,6 +469,9 @@ pub struct EngineStats {
     pub compactions: u64,
     pub compaction_bytes_in: u64,
     pub compaction_bytes_out: u64,
+    /// Prepared merges discarded at publication because an input was
+    /// removed meanwhile (retention).
+    pub merge_stale_discards: u64,
     pub retention_segments_deleted: u64,
     pub retention_bytes_deleted: u64,
     /// `malloc_trim(0)` calls after compaction, and their total duration.
@@ -542,11 +546,24 @@ pub struct Engine {
     cfg: EngineConfig,
     wal: Wal,
     state: RwLock<State>,
-    /// Current manifest. The async mutex also serializes all maintenance work
-    /// (flush, compaction, retention, backup) that publishes manifests. That
-    /// work runs on its own task ([`Engine::run_owned`]), so the guard is held
-    /// until it completes even if the caller is cancelled.
+    /// Current manifest, and the publication lock (`publish` in
+    /// docs/design/concurrent-flush-compaction.md): held only to apply one
+    /// change to the latest manifest (store, then swap in-memory state), or
+    /// for a backup's copy. Taken last (after `flush_slot` or
+    /// `compaction_slot`), through `lock_publish`; nothing waits for
+    /// maintenance memory while holding it. Its holders run on owned tasks
+    /// ([`Engine::run_owned`]), so it is held until they complete even if
+    /// the caller is cancelled.
     manifest: tokio::sync::Mutex<Manifest>,
+    /// The task holding `manifest` (for the memory-wait assertion).
+    publish_holder: Mutex<Option<tokio::task::Id>>,
+    /// One flush pass at a time (explicit flush, backup, shutdown, the
+    /// maintenance loop): frozen memtables are flushed in order, and their
+    /// preparation runs outside `manifest`.
+    flush_slot: tokio::sync::Mutex<()>,
+    /// One compaction round at a time; its merges prepare outside
+    /// `manifest`, concurrently with a flush.
+    compaction_slot: tokio::sync::Mutex<()>,
     manifest_version: AtomicU64,
     /// Held across sequence assignment and memtable insertion so that, for
     /// every stream, memtable order equals sequence order and no committed
@@ -719,6 +736,9 @@ impl Engine {
             memory,
             unfit_merges: Mutex::new(HashSet::new()),
             manifest: tokio::sync::Mutex::new(manifest),
+            publish_holder: Mutex::new(None),
+            flush_slot: tokio::sync::Mutex::new(()),
+            compaction_slot: tokio::sync::Mutex::new(()),
             ingest_order: tokio::sync::Mutex::new(()),
             fatal: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -830,6 +850,28 @@ impl Engine {
             return Err(Error::ShuttingDown);
         }
         Ok(())
+    }
+
+    /// Take the publication lock (always last: after a slot, never before
+    /// one). Records the holding task for `assert_not_publishing`.
+    async fn lock_publish(&self) -> PublishGuard<'_> {
+        let guard = self.manifest.lock().await;
+        *self.publish_holder.lock() = tokio::task::try_id();
+        PublishGuard {
+            guard,
+            holder: &self.publish_holder,
+        }
+    }
+
+    /// Rule R2: no task takes (or waits for) maintenance memory while it
+    /// holds the publication lock.
+    fn assert_not_publishing(&self) {
+        if let Some(me) = tokio::task::try_id() {
+            debug_assert!(
+                *self.publish_holder.lock() != Some(me),
+                "maintenance memory requested while holding the publication lock"
+            );
+        }
     }
 
     /// Reserve ids for `n` output files. Running out of ids is permanent, so
@@ -1060,13 +1102,17 @@ impl Engine {
     /// frozen memtable. Returns the number of segments written.
     pub async fn flush(&self, force: bool) -> Result<usize> {
         self.run_owned(move |e| async move {
-            let mut manifest = e.manifest.lock().await;
-            e.flush_locked(&mut manifest, force).await
+            let _slot = e.flush_slot.lock().await;
+            e.flush_pass(force).await
         })
         .await
     }
 
-    async fn flush_locked(&self, manifest: &mut Manifest, force: bool) -> Result<usize> {
+    /// One flush pass; the caller holds `flush_slot`. Each frozen memtable,
+    /// oldest first per stream, is prepared outside the publication lock and
+    /// published under it; a merge may prepare or publish in between. WAL
+    /// records are reclaimed after the pass, outside the lock.
+    async fn flush_pass(&self, force: bool) -> Result<usize> {
         if let Some(m) = self.fatal.lock().clone() {
             return Err(Error::Fatal(m));
         }
@@ -1083,22 +1129,23 @@ impl Engine {
         };
         let mut written = 0;
         for (key, mt) in work {
-            written += self.flush_memtable(manifest, &key, mt).await?;
+            written += self.flush_memtable(&key, mt).await?;
         }
         self.truncate_wal().await?;
         Ok(written)
     }
 
-    /// Flush one frozen memtable: prepare its segment files, then publish
-    /// them. Both run under the caller's manifest lock (serialized).
-    async fn flush_memtable(
-        &self,
-        manifest: &mut Manifest,
-        key: &StreamKey,
-        mt: Arc<Memtable>,
-    ) -> Result<usize> {
+    /// Flush one frozen memtable: prepare its segment files (no lock), then
+    /// take the publication lock, recheck the fatal state, and publish on
+    /// the latest manifest. After a fatal error the prepared files are left
+    /// for the next open to remove.
+    async fn flush_memtable(&self, key: &StreamKey, mt: Arc<Memtable>) -> Result<usize> {
         match self.prepare_flush(key, mt).await? {
-            Some(p) => self.publish_flush(manifest, p).await,
+            Some(p) => {
+                let mut manifest = self.lock_publish().await;
+                self.check_not_fatal()?;
+                self.publish_flush(&mut manifest, p).await
+            }
             None => Ok(0),
         }
     }
@@ -1134,10 +1181,10 @@ impl Engine {
         let dir = self.cfg.data_dir.clone();
         let opts = self.cfg.segment.clone();
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
-        // Scheduling is serialized: no merge is preparing, so this does not
-        // wait (the shared part can be held only by the blocking worker of an
-        // owned operation whose runtime went away, which made the engine
-        // fatal and refuses this flush first).
+        // Within the flush reserve this does not wait (one flush at a time);
+        // beyond it, it may wait for a preparing merge to abandon. Never
+        // under the publication lock (R2).
+        self.assert_not_publishing();
         let res = self
             .memory
             .reserve_flush(crate::memory::flush_estimate(mt.bytes as u64))
@@ -1324,11 +1371,17 @@ impl Engine {
 
     /// Run one round of size-tiered compaction. Returns the number of merges.
     pub async fn compact(&self) -> Result<usize> {
-        self.run_owned(|e| async move { Ok(e.compact_round(false).await?.merges) })
-            .await
+        self.run_owned(|e| async move {
+            let _slot = e.compaction_slot.lock().await;
+            Ok(e.compact_round(false).await?.merges)
+        })
+        .await
     }
 
-    /// Merge eligible groups, holding the manifest lock, until none is left.
+    /// Merge eligible groups until none is left; the caller holds
+    /// `compaction_slot`. Each merge prepares outside the publication lock
+    /// and publishes under it (`merge`), so a flush can prepare and publish
+    /// meanwhile.
     /// With `yield_to_flush` (background maintenance), stop before starting
     /// another merge once at least one merge has published and a flush is due
     /// (`flush_due`): the caller flushes, then calls again. Every call that
@@ -1343,7 +1396,6 @@ impl Engine {
         if !self.cfg.compaction.enabled {
             return Ok(round);
         }
-        let mut manifest = self.manifest.lock().await;
         self.check_not_fatal()?;
         self.forget_changed_unfit_groups();
         let mut skip: HashSet<GroupKey> = HashSet::new();
@@ -1355,8 +1407,11 @@ impl Engine {
                 round.yielded = true;
                 break;
             }
-            match self.merge(&mut manifest, &key, inputs).await? {
+            match self.merge(&key, inputs).await? {
                 MergeOutcome::Merged => round.merges += 1,
+                // An input was removed meanwhile (retention): the group has
+                // changed, so pick again.
+                MergeOutcome::Stale => {}
                 MergeOutcome::Deferred => {
                     skip.insert(group);
                 }
@@ -1440,8 +1495,9 @@ impl Engine {
         None
     }
 
-    /// One merge: reserve memory for it, prepare the output file, then
-    /// publish it. All under the caller's manifest lock (serialized).
+    /// One merge: reserve memory for it and prepare the output file, outside
+    /// the publication lock; then take the lock and publish on the latest
+    /// manifest (`publish_prepared_merge`).
     ///
     /// Memory (docs/design/concurrent-flush-compaction.md, section 7): the
     /// merge is admitted by estimate (exact compressed input bytes plus the
@@ -1460,7 +1516,6 @@ impl Engine {
     /// at full size with the whole share, and its own footers decide.
     async fn merge(
         &self,
-        manifest: &mut Manifest,
         key: &StreamKey,
         picked: Vec<Arc<SegmentHandle>>,
     ) -> Result<MergeOutcome> {
@@ -1504,6 +1559,7 @@ impl Engine {
                 batch_rows = crate::stream_merge::BATCH_ROWS;
                 share
             };
+            self.assert_not_publishing();
             let Some(res) = self.memory.try_reserve_merge(reserve) else {
                 self.memory.note_merge_deferred();
                 return Ok(MergeOutcome::Deferred);
@@ -1512,10 +1568,7 @@ impl Engine {
                 .prepare_merge(key, inputs.clone(), batch_rows, own.unwrap_or(0), res)
                 .await?
             {
-                Ok(p) => {
-                    self.publish_merge(manifest, p).await?;
-                    return Ok(MergeOutcome::Merged);
-                }
+                Ok(p) => return self.publish_prepared_merge(p).await,
                 Err((Abandon::FlushPriority, _)) => return Ok(MergeOutcome::Deferred),
                 Err((Abandon::Memory { needed }, measured)) => {
                     own = Some(own.unwrap_or(0).max(measured).max(1));
@@ -1632,6 +1685,45 @@ impl Engine {
         }))
     }
 
+    /// Take the publication lock and apply a prepared merge (holding no
+    /// memory reservation) to the latest manifest: after a fatal error,
+    /// return it and change nothing (the output is left for the next open
+    /// to remove); if any input is no longer in the latest manifest
+    /// (retention removed it), delete the never-referenced output while
+    /// holding the lock and publish nothing; otherwise publish.
+    async fn publish_prepared_merge(&self, p: PreparedMerge) -> Result<MergeOutcome> {
+        let mut manifest = self.lock_publish().await;
+        self.check_not_fatal()?;
+        let live: HashSet<u64> = manifest
+            .streams
+            .values()
+            .filter(|e| e.key.as_ref() == Some(&p.key))
+            .flat_map(|e| e.segments.iter().map(|s| s.id))
+            .collect();
+        if !p.inputs.iter().all(|s| live.contains(&s.meta.id)) {
+            let rel_dir = format!(
+                "{SEGMENTS_DIR}/{}/{}",
+                p.key.tenant,
+                p.key.signal().table_name()
+            );
+            let (dir, id) = (self.cfg.data_dir.clone(), p.meta.id);
+            let lease = self.lease.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                remove_unpublished(&dir, &rel_dir, id..id + 1)
+            })
+            .await
+            .map_err(|e| Error::Fatal(format!("compaction task panicked: {e}")))?;
+            self.counters
+                .merge_stale_discards
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::info!(stream = %p.key, segment = id, "discarded a merge whose input was removed meanwhile");
+            return Ok(MergeOutcome::Stale);
+        }
+        self.publish_merge(&mut manifest, p).await?;
+        Ok(MergeOutcome::Merged)
+    }
+
     /// Publication of a prepared merge: replace its inputs with the output
     /// in the manifest, persist that, and only then swap them in visible
     /// state (inputs out, output in, in one update) and mark the inputs
@@ -1680,7 +1772,7 @@ impl Engine {
     }
 
     async fn apply_retention_owned(&self, now_ns: i64) -> Result<usize> {
-        let mut manifest = self.manifest.lock().await;
+        let mut manifest = self.lock_publish().await;
         self.check_not_fatal()?;
         let expired: Vec<(StreamKey, Arc<SegmentHandle>)> = {
             let st = self.state.read();
@@ -1817,8 +1909,15 @@ impl Engine {
                 dest.display()
             )));
         }
-        let mut manifest = self.manifest.lock().await;
-        self.flush_locked(&mut manifest, true).await?;
+        // The forced flush prepares outside the publication lock and
+        // publishes under it; `flush_slot` keeps other flushes out until
+        // the copy is done. The copy holds the lock, so it sees one
+        // published state (manifest and pinned handles agree); a merge
+        // prepared meanwhile publishes after it.
+        let _slot = self.flush_slot.lock().await;
+        self.flush_pass(true).await?;
+        let manifest = self.lock_publish().await;
+        self.check_not_fatal()?;
         // Pin segments so concurrent deletion cannot race the copy.
         let pinned: Vec<Arc<SegmentHandle>> = self
             .state
@@ -1882,6 +1981,7 @@ impl Engine {
             compactions: c.compactions.load(Ordering::Relaxed),
             compaction_bytes_in: c.compaction_bytes_in.load(Ordering::Relaxed),
             compaction_bytes_out: c.compaction_bytes_out.load(Ordering::Relaxed),
+            merge_stale_discards: c.merge_stale_discards.load(Ordering::Relaxed),
             retention_segments_deleted: c.retention_segments_deleted.load(Ordering::Relaxed),
             retention_bytes_deleted: c.retention_bytes_deleted.load(Ordering::Relaxed),
             malloc_trims: c.malloc_trims.load(Ordering::Relaxed),
@@ -2047,8 +2147,8 @@ impl Engine {
                 .ok_or_else(|| Error::Fatal("storage engine dropped".into()))?;
             let e = this.clone();
             tokio::spawn(OwnedRun::new(this, async move {
-                let mut manifest = e.manifest.lock().await;
-                e.flush_locked(&mut manifest, true).await
+                let _slot = e.flush_slot.lock().await;
+                e.flush_pass(true).await
             }))
             .await
             .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
@@ -2062,6 +2162,32 @@ impl Engine {
     }
 }
 
+/// The publication lock (`Engine::lock_publish`): the latest manifest, and
+/// the holder's task id, cleared on release.
+struct PublishGuard<'a> {
+    guard: tokio::sync::MutexGuard<'a, Manifest>,
+    holder: &'a Mutex<Option<tokio::task::Id>>,
+}
+
+impl std::ops::Deref for PublishGuard<'_> {
+    type Target = Manifest;
+    fn deref(&self) -> &Manifest {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for PublishGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Manifest {
+        &mut self.guard
+    }
+}
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        *self.holder.lock() = None;
+    }
+}
+
 /// A compaction group: stream, partition start, level, and the ids of all
 /// its segments.
 type GroupKey = (StreamKey, i64, u32, Vec<u64>);
@@ -2069,6 +2195,9 @@ type GroupKey = (StreamKey, i64, u32, Vec<u64>);
 /// What one `Engine::merge` call did.
 enum MergeOutcome {
     Merged,
+    /// An input was gone from the latest manifest at publication; the
+    /// prepared output was deleted.
+    Stale,
     /// Memory was not free now (or a flush needed it): retried in a later
     /// round.
     Deferred,
@@ -2998,6 +3127,33 @@ mod tests {
         assert_eq!(rows(&engine, &key), expected);
         assert_eq!(files(d.path(), "logs"), live(d.path(), "logs"));
         engine.shutdown().await.unwrap();
+    }
+
+    /// Rule R2: preparing a flush (which takes maintenance memory) while
+    /// holding the publication lock is a debug assertion.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "maintenance memory requested while holding the publication lock")]
+    async fn taking_maintenance_memory_under_the_publication_lock_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        ingest(&engine, 1, BASE, MINUTE / 6).await;
+        let mt = {
+            let mut st = engine.state.write();
+            let sm = st.mem.get_mut(&key).unwrap();
+            sm.freeze();
+            sm.frozen.front().unwrap().clone()
+        };
+        // Like every holder of the lock, inside a task (`run_owned`).
+        let held = tokio::spawn(async move {
+            let _publish = engine.lock_publish().await;
+            let _ = engine.prepare_flush(&key, mt).await;
+        })
+        .await;
+        if let Err(e) = held {
+            std::panic::resume_unwind(e.into_panic());
+        }
     }
 
     /// Ids run out explicitly: the last id is `u64::MAX - 1`, after which
