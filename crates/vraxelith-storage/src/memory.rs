@@ -63,7 +63,8 @@ pub(crate) fn flush_estimate(memtable_bytes: u64) -> u64 {
 /// Estimated decoded-phase memory of a merge of inputs with `rows` rows
 /// each, with `batch_rows`-row batches at `bytes_per_row` Arrow bytes per
 /// row: each input's current batch (at most its rows) plus one more (a
-/// cursor's previous batch is kept until the next output batch), the output
+/// cursor's finished batch, written out before its replacement is decoded;
+/// `stream_merge` never holds more than one batch per input), the output
 /// batch and the Parquet writer's in-progress row group (row groups hold
 /// `batch_rows` rows; at most all rows), sort keys and interleave indices.
 pub(crate) fn merge_decoded_estimate(rows: &[u64], batch_rows: usize, bytes_per_row: u64) -> u64 {
@@ -395,7 +396,8 @@ pub(crate) struct MergeMemory {
     /// Bytes per row from this merge's input footers (uncompressed sizes,
     /// parsed after the CRC check).
     pub(crate) footer_bytes_per_row: u64,
-    /// Largest Arrow bytes per row of an output batch measured so far.
+    /// Largest Arrow bytes per row of the output measured so far, each
+    /// measurement over at least one output batch's worth of rows.
     pub(crate) measured_bytes_per_row: u64,
 }
 
@@ -435,14 +437,8 @@ impl MergeMemory {
     }
 
     /// Checkpoint after an output batch: `decoded` bytes measured for the
-    /// decoded part, of which `out_bytes` (`out_rows` rows) is the output
-    /// batch just written.
-    pub(crate) fn checkpoint(
-        &mut self,
-        decoded: u64,
-        out_bytes: u64,
-        out_rows: usize,
-    ) -> Result<()> {
+    /// decoded part, of which `out_bytes` is the output batch just written.
+    pub(crate) fn checkpoint(&mut self, decoded: u64, out_bytes: u64) -> Result<()> {
         let mut parts = self.parts;
         parts[Part::Decoded as usize] = decoded;
         let total: u64 = parts.iter().sum();
@@ -459,11 +455,15 @@ impl MergeMemory {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        if out_rows > 0 {
-            self.measured_bytes_per_row =
-                self.measured_bytes_per_row.max(out_bytes / out_rows as u64);
-        }
         self.set(Part::Decoded, decoded)
+    }
+
+    /// `bytes` Arrow bytes of output measured over `rows` rows: updates the
+    /// largest bytes per row seen.
+    pub(crate) fn note_output(&mut self, bytes: u64, rows: u64) {
+        if let Some(bpr) = bytes.checked_div(rows) {
+            self.measured_bytes_per_row = self.measured_bytes_per_row.max(bpr);
+        }
     }
 
     fn abandon(&mut self, a: Abandon) -> Result<()> {
@@ -545,10 +545,12 @@ mod tests {
         assert_eq!(m.reserved_bytes(), 5 * MIB);
         // A measured excess beyond one output batch is recorded; the share
         // cannot cover 7 MiB: abandon.
-        let e = mm.checkpoint(3 * MIB, MIB, 1024).unwrap_err();
+        mm.note_output(MIB, 512);
+        mm.note_output(MIB, 1024);
+        let e = mm.checkpoint(3 * MIB, MIB).unwrap_err();
         assert!(matches!(e, Error::ResourceExhausted(_)), "{e}");
         assert_eq!(mm.abandoned, Some(Abandon::Memory { needed: 7 * MIB }));
-        assert_eq!(mm.measured_bytes_per_row, 1024);
+        assert_eq!(mm.measured_bytes_per_row, 2048);
         let s = m.stats();
         assert_eq!(
             (s.merge_overshoots, s.merge_overshoots_above_output_batch),

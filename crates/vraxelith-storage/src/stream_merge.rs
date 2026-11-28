@@ -77,6 +77,8 @@ pub struct StreamStats {
     pub input_file_bytes_held: u64,
     /// Largest Arrow memory of the decoded input batches held at once.
     pub max_held_input_arrow_bytes: u64,
+    /// Most decoded input batches held at once (current and finished).
+    pub max_held_input_batches: u64,
     /// Largest Arrow memory of one output batch.
     pub max_output_batch_arrow_bytes: u64,
     /// Largest in-progress (unflushed row group) size of the Parquet writer.
@@ -389,10 +391,15 @@ pub(crate) fn merge_streaming_with(
         }
         cursors.push(c);
     }
+    st.max_held_input_batches = held.len() as u64;
 
     let mut hashes: Vec<u64> = Vec::new();
     let (mut min_time, mut max_time) = (i64::MAX, i64::MIN);
     let mut rows = 0u64;
+    // Output bytes and rows since bytes per row was last measured: it is
+    // measured over at least `batch_rows` rows, so the small batches
+    // written when an input batch finishes do not inflate it.
+    let (mut window_bytes, mut window_rows) = (0u64, 0u64);
     let rel = format!("{rel_dir}/{id:016}.parquet");
     let path = dir.join(&rel);
     let props = segment::parquet_writer_props(signal, opts, &schema)?;
@@ -413,6 +420,7 @@ pub(crate) fn merge_streaming_with(
             }
             let held_bytes: u64 = held.iter().map(|b| b.get_array_memory_size() as u64).sum();
             st.max_held_input_arrow_bytes = st.max_held_input_arrow_bytes.max(held_bytes);
+            st.max_held_input_batches = st.max_held_input_batches.max(held.len() as u64);
             let t = Instant::now();
             let refs: Vec<&RecordBatch> = held.iter().collect();
             let out = arrow::compute::interleave_record_batch(&refs, idx)?;
@@ -479,7 +487,13 @@ pub(crate) fn merge_streaming_with(
                     + aw.in_progress_size() as u64
                     + keys
                     + (idx.capacity() * std::mem::size_of::<(usize, usize)>()) as u64;
-                m.checkpoint(decoded, out_bytes, out.num_rows())?;
+                m.checkpoint(decoded, out_bytes)?;
+                window_bytes += out_bytes;
+                window_rows += out.num_rows() as u64;
+                if window_rows >= batch_rows as u64 {
+                    m.note_output(window_bytes, window_rows);
+                    (window_bytes, window_rows) = (0, 0);
+                }
             }
             drop(out);
             idx.clear();
@@ -514,31 +528,35 @@ pub(crate) fn merge_streaming_with(
             idx.push((c.slot, c.pos));
             c.pos += 1;
             if c.pos == c.len {
+                // The batch is finished: write out the pending rows (some
+                // point into it) so it is dropped before its replacement is
+                // decoded. Held batches then never exceed one per input.
+                cursors[b].keys = None;
+                emit(&mut held, &mut cursors, &mut idx, st, &mut other)?;
+                let c = &mut cursors[b];
                 let t = Instant::now();
                 let next = next_batch(&mut c.reader, &c.path)?;
                 let dt = t.elapsed().as_secs_f64();
                 st.decode_s += dt;
                 other += dt;
-                match next {
-                    Some(nb) => {
-                        st.input_batches += 1;
-                        let t = Instant::now();
-                        let keys = sort_keys(&conv, signal, &nb)?;
-                        let dt = t.elapsed().as_secs_f64();
-                        st.key_convert_s += dt;
-                        other += dt;
-                        let t = Instant::now();
-                        check_input_order(c, &keys)?;
-                        let dt = t.elapsed().as_secs_f64();
-                        st.order_check_s += dt;
-                        other += dt;
-                        c.keys = Some(keys);
-                        c.len = nb.num_rows();
-                        c.pos = 0;
-                        c.slot = held.len();
-                        held.push(nb);
-                    }
-                    None => c.keys = None,
+                if let Some(nb) = next {
+                    st.input_batches += 1;
+                    let t = Instant::now();
+                    let keys = sort_keys(&conv, signal, &nb)?;
+                    let dt = t.elapsed().as_secs_f64();
+                    st.key_convert_s += dt;
+                    other += dt;
+                    let t = Instant::now();
+                    check_input_order(c, &keys)?;
+                    let dt = t.elapsed().as_secs_f64();
+                    st.order_check_s += dt;
+                    other += dt;
+                    c.keys = Some(keys);
+                    c.len = nb.num_rows();
+                    c.pos = 0;
+                    c.slot = held.len();
+                    held.push(nb);
+                    st.max_held_input_batches = st.max_held_input_batches.max(held.len() as u64);
                 }
             }
             if idx.len() == batch_rows {
@@ -558,6 +576,12 @@ pub(crate) fn merge_streaming_with(
     // close's file sync and rename, which `parquet_close_s` excludes).
     st.select_s = (t_all.elapsed().as_secs_f64() - other).max(0.0);
     st.rows = rows;
+    if let Some(m) = mem.as_deref_mut()
+        && m.measured_bytes_per_row == 0
+    {
+        // Less than one window in all: the whole output.
+        m.note_output(window_bytes, window_rows);
+    }
 
     let t = Instant::now();
     compact_hashes(&mut hashes);
@@ -835,6 +859,97 @@ mod tests {
             assert_filter_has_all_ids(d.path(), meta);
         }
         assert!(me.created_ms > 0);
+    }
+
+    /// Inputs whose batches finish together (round-robin rows of one sorted
+    /// batch, with exact duplicates and equal-key groups across batch
+    /// boundaries): each finished batch is released before its replacement
+    /// is decoded, so at most one batch per input is held, and every row,
+    /// its multiplicity and the stable order survive the boundaries.
+    #[test]
+    fn finished_input_batches_are_released_before_their_replacements_load() {
+        const K: usize = 4;
+        const B: usize = 8;
+        let d = scratch();
+        // One service and 120 rows over 10 ns: groups of equal keys with
+        // different payloads; the first 40 rows again as exact duplicates.
+        let a = logs(3, 120, BASE, 10);
+        let all = segment::sort_batch(Signal::Logs, &concat(&[a.clone(), a.slice(0, 40)])).unwrap();
+        let parts: Vec<RecordBatch> = (0..K)
+            .map(|j| {
+                let take = arrow::array::UInt32Array::from_iter_values(
+                    (j..all.num_rows()).step_by(K).map(|i| i as u32),
+                );
+                arrow::compute::take_record_batch(&all, &take).unwrap()
+            })
+            .collect();
+        let inputs = write_inputs(d.path(), &parts);
+        let read: Vec<RecordBatch> = inputs.iter().map(|(p, _)| read_all(p)).collect();
+        let conv = sort_converter(Signal::Logs).unwrap();
+        assert!(
+            read.iter().all(|b| {
+                let k = sort_keys(&conv, Signal::Logs, b).unwrap();
+                (B..b.num_rows())
+                    .step_by(B)
+                    .any(|i| k.row(i - 1) == k.row(i))
+            }),
+            "every input has an equal-key group across a batch boundary"
+        );
+        // Expected: the inputs in order, then a stable sort by key.
+        let cat = concat(&read);
+        let keys = sort_keys(&conv, Signal::Logs, &cat).unwrap();
+        let mut order: Vec<usize> = (0..cat.num_rows()).collect();
+        order.sort_by(|x, y| keys.row(*x).cmp(&keys.row(*y)));
+        let full = RowConverter::new(
+            cat.schema()
+                .fields()
+                .iter()
+                .map(|f| SortField::new(f.data_type().clone()))
+                .collect(),
+        )
+        .unwrap();
+        let enc = |b: &RecordBatch| -> Vec<Vec<u8>> {
+            full.convert_columns(b.columns())
+                .unwrap()
+                .iter()
+                .map(|r| r.as_ref().to_vec())
+                .collect()
+        };
+        let cat_rows = enc(&cat);
+        let want: Vec<Vec<u8>> = order.iter().map(|&i| cat_rows[i].clone()).collect();
+
+        let mut st = StreamStats::default();
+        let meta = merge_streaming(
+            d.path(),
+            "a",
+            1,
+            Signal::Logs,
+            0,
+            &inputs,
+            &SegmentOptions::default(),
+            1,
+            0,
+            0,
+            B,
+            &mut st,
+        )
+        .unwrap();
+        assert_eq!(st.input_batches, (all.num_rows() / B) as u64);
+        assert!(
+            st.max_held_input_batches <= K as u64,
+            "held {} input batches for {K} inputs",
+            st.max_held_input_batches
+        );
+        let out = read_all(&d.path().join(&meta.path));
+        assert_eq!((meta.rows, out.num_rows()), (160, 160));
+        assert_eq!(enc(&out), want, "every row, in stable order");
+        assert_eq!(multiset(&out), multiset(&all), "duplicates kept");
+        assert_eq!(
+            multiset(&out).windows(2).filter(|w| w[0] == w[1]).count(),
+            40
+        );
+        assert_sorted(&out);
+        assert_filter_has_all_ids(d.path(), &meta);
     }
 
     fn metrics(seed: u64) -> RecordBatch {
