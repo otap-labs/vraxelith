@@ -193,11 +193,45 @@ struct Opened {
     uncompressed_bytes: u64,
 }
 
-fn open_verified(path: &Path, crc: u32, batch_rows: usize) -> Result<Opened> {
-    let bytes = bytes::Bytes::from(std::fs::read(path).map_err(|e| Error::Io {
+/// Read an input whole and check it. With `expected_len` (the manifest's
+/// `file_bytes`), a file of any other length is corruption, found before
+/// it is read, and at most `expected_len + 1` bytes are ever read (a file
+/// growing meanwhile is caught too), so the read stays within what the
+/// merge reserved for it.
+fn open_verified(
+    path: &Path,
+    crc: u32,
+    expected_len: Option<u64>,
+    batch_rows: usize,
+) -> Result<Opened> {
+    let io = |e| Error::Io {
         path: path.to_path_buf(),
         source: e,
-    })?);
+    };
+    let data = match expected_len {
+        None => std::fs::read(path).map_err(io)?,
+        Some(want) => {
+            use std::io::Read;
+            let len_error = |len: u64| {
+                Error::Corruption(format!(
+                    "segment {} has {len} bytes, manifest says {want}",
+                    path.display()
+                ))
+            };
+            let f = std::fs::File::open(path).map_err(io)?;
+            let len = f.metadata().map_err(io)?.len();
+            if len != want {
+                return Err(len_error(len));
+            }
+            let mut data = Vec::with_capacity(want as usize);
+            f.take(want + 1).read_to_end(&mut data).map_err(io)?;
+            if data.len() as u64 != want {
+                return Err(len_error(data.len() as u64));
+            }
+            data
+        }
+    };
+    let bytes = bytes::Bytes::from(data);
     if crc32c::crc32c(&bytes) != crc {
         return Err(Error::Corruption(format!(
             "checksum mismatch in {}",
@@ -266,6 +300,7 @@ pub fn merge_streaming(
         batch_rows,
         st,
         None,
+        None,
     )
 }
 
@@ -276,7 +311,9 @@ pub fn merge_streaming(
 /// (measured decoded batches, output batch, writer, sort keys, indices);
 /// trace-id hashes are reserved before their vector grows, and the trace
 /// filter before it is built. A failed reservation abandons the merge with
-/// `Error::ResourceExhausted` and `mem.abandoned` set.
+/// `Error::ResourceExhausted` and `mem.abandoned` set. With `input_lens`
+/// (the manifest's `file_bytes`, one per input), every read is held to that
+/// length (`open_verified`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_streaming_with(
     dir: &Path,
@@ -292,6 +329,7 @@ pub(crate) fn merge_streaming_with(
     batch_rows: usize,
     st: &mut StreamStats,
     mut mem: Option<&mut MergeMemory>,
+    input_lens: Option<&[u64]>,
 ) -> Result<SegmentMeta> {
     let schema = signal.schema();
     let conv = sort_converter(signal)?;
@@ -301,21 +339,27 @@ pub(crate) fn merge_streaming_with(
     // Every input is read and CRC-checked before any footer is parsed or
     // anything is decoded.
     let mut opened = Vec::with_capacity(inputs.len());
-    for (p, crc) in inputs {
-        let o = timed(&mut st.crc_read_s, || open_verified(p, *crc, batch_rows))?;
+    for (i, (p, crc)) in inputs.iter().enumerate() {
+        let len = input_lens.map(|l| l[i]);
+        let o = timed(&mut st.crc_read_s, || {
+            open_verified(p, *crc, len, batch_rows)
+        })?;
         st.input_file_bytes_held += o.file_bytes;
         opened.push(o);
     }
     if let Some(m) = mem.as_deref_mut() {
+        // This merge's own sizes; the signal-wide hint is not used here.
         let footer_bpr = opened
             .iter()
             .map(|o| o.uncompressed_bytes / o.rows.max(1))
             .max()
             .unwrap_or(0);
+        m.footer_bytes_per_row = footer_bpr;
+        let rows: Vec<u64> = opened.iter().map(|o| o.rows).collect();
         let bpr = footer_bpr.max(m.bytes_per_row_floor);
         m.set(
             Part::Decoded,
-            merge_decoded_estimate(inputs.len(), batch_rows, bpr),
+            merge_decoded_estimate(&rows, batch_rows, bpr),
         )?;
     }
 

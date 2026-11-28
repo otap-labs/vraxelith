@@ -60,15 +60,21 @@ pub(crate) fn flush_estimate(memtable_bytes: u64) -> u64 {
     memtable_bytes.saturating_mul(4)
 }
 
-/// Estimated decoded-phase memory of a merge of `inputs` inputs with
-/// `batch_rows`-row batches at `bytes_per_row` Arrow bytes per row: the
-/// current input batches plus one (a cursor's previous batch is kept until
-/// the next output batch), the output batch, the Parquet writer's
-/// in-progress row group (row groups hold `batch_rows` rows), sort keys and
-/// interleave indices.
-pub(crate) fn merge_decoded_estimate(inputs: usize, batch_rows: usize, bytes_per_row: u64) -> u64 {
-    let (k, rows) = (inputs as u64, batch_rows as u64);
-    (k + 3) * rows * bytes_per_row + (k + 1) * rows * KEY_BYTES_PER_ROW + rows * 16
+/// Estimated decoded-phase memory of a merge of inputs with `rows` rows
+/// each, with `batch_rows`-row batches at `bytes_per_row` Arrow bytes per
+/// row: each input's current batch (at most its rows) plus one more (a
+/// cursor's previous batch is kept until the next output batch), the output
+/// batch and the Parquet writer's in-progress row group (row groups hold
+/// `batch_rows` rows; at most all rows), sort keys and interleave indices.
+pub(crate) fn merge_decoded_estimate(rows: &[u64], batch_rows: usize, bytes_per_row: u64) -> u64 {
+    let b = batch_rows as u64;
+    let current = rows.iter().map(|&r| r.min(b));
+    let held = current.clone().sum::<u64>() + current.max().unwrap_or(0);
+    let out = rows.iter().sum::<u64>().min(b);
+    let rows_held = held + 2 * out;
+    rows_held
+        .saturating_mul(bytes_per_row)
+        .saturating_add(held * KEY_BYTES_PER_ROW + out * 16)
 }
 
 #[derive(Default)]
@@ -118,7 +124,8 @@ pub(crate) struct MaintenanceMemory {
     /// running merges abandon at their next abandon point.
     flush_waiting: AtomicUsize,
     /// Per signal: the largest Arrow bytes per row measured in the most
-    /// recent merge (0: none yet).
+    /// recent completed merge (0: none yet). Only a hint for sizing a
+    /// merge's first attempt: it never makes a group unfit.
     bytes_per_row: [AtomicU64; 3],
     c: Counters,
 }
@@ -382,9 +389,12 @@ pub(crate) struct MergeMemory {
     res: Reservation,
     parts: [u64; 4],
     pub(crate) abandoned: Option<Abandon>,
-    /// Arrow bytes per row assumed before measuring (footer sizes are only
-    /// a lower bound for decoded Arrow).
+    /// This merge's own bytes per row known before it reads (from an
+    /// earlier attempt on the same group), used with its footers.
     pub(crate) bytes_per_row_floor: u64,
+    /// Bytes per row from this merge's input footers (uncompressed sizes,
+    /// parsed after the CRC check).
+    pub(crate) footer_bytes_per_row: u64,
     /// Largest Arrow bytes per row of an output batch measured so far.
     pub(crate) measured_bytes_per_row: u64,
 }
@@ -404,6 +414,7 @@ impl MergeMemory {
             parts,
             abandoned: None,
             bytes_per_row_floor,
+            footer_bytes_per_row: 0,
             measured_bytes_per_row: 0,
         }
     }

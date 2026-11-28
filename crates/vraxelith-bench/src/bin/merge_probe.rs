@@ -11,7 +11,13 @@
 //!   merge every signal used before streaming (reference);
 //! - `stream-diag`: `vraxelith_storage::stream_merge::merge_streaming`
 //!   called directly for the captured signal (keyed by
-//!   `Signal::sort_columns`), the same merge production runs.
+//!   `Signal::sort_columns`), the same merge production runs;
+//! - `engine`: the inputs registered in a fresh data directory (hard links,
+//!   one compaction group) and merged by `Engine::compact`, with the
+//!   engine's maintenance memory budget (`--maintenance-memory-bytes`,
+//!   `--max-input-bytes`): admission, batch shrinking and accounting as in
+//!   the server. The reported time is the `compact()` call. Captures
+//!   without trace filters only (metrics).
 //!
 //! In the in-memory merge, the phase callbacks (`MergePhase`) delimit the
 //! measured phases:
@@ -129,6 +135,14 @@ struct Args {
     /// (`stream_merge::merge_streaming` called directly; diagnostic).
     #[arg(long, default_value = "production")]
     arm: String,
+    /// `engine` arm: `EngineConfig::maintenance_memory_bytes` (default: the
+    /// engine default).
+    #[arg(long)]
+    maintenance_memory_bytes: Option<u64>,
+    /// `engine` arm: `compaction.max_input_bytes` (default: the engine
+    /// default).
+    #[arg(long)]
+    max_input_bytes: Option<u64>,
 }
 
 #[derive(serde::Deserialize, Serialize, Clone)]
@@ -139,6 +153,18 @@ struct Input {
     rows: u64,
     file_bytes: u64,
     crc32c: u32,
+    #[serde(default)]
+    partition_start: i64,
+    #[serde(default)]
+    min_time: i64,
+    #[serde(default)]
+    max_time: i64,
+    #[serde(default)]
+    min_seq: u64,
+    #[serde(default)]
+    max_seq: u64,
+    #[serde(default)]
+    schema_version: u32,
 }
 
 #[derive(serde::Deserialize)]
@@ -377,6 +403,10 @@ struct Report {
     decoded_batches: usize,
     merge_function: &'static str,
     arm: String,
+    /// Rows of each Parquet row group of the output.
+    output_row_group_rows: Vec<i64>,
+    /// `engine` arm: `EngineStats` after the merge.
+    engine_stats: Option<serde_json::Value>,
     stream_stats: Option<stream_merge::StreamStats>,
     phases: Vec<Phase>,
     checks: Checks,
@@ -725,6 +755,88 @@ fn stream_diag(
     Ok(meta)
 }
 
+/// `engine` arm: register the captured inputs in a fresh data directory
+/// (`--scratch`) as one compaction group and run `Engine::compact`. Returns
+/// the output's metadata, `EngineStats` after the merge, and how long
+/// `compact()` took.
+fn engine_merge(
+    args: &Args,
+    cap: &Capture,
+    signal: Signal,
+) -> anyhow::Result<(vraxelith_storage::SegmentMeta, serde_json::Value, Duration)> {
+    use vraxelith_storage::{Engine, Manifest, SegmentMeta, StreamKey};
+    let tenant = cap.stream.split('/').next().unwrap_or("bench").to_string();
+    let key = StreamKey::new(tenant.clone(), signal);
+    let rel_dir = format!("segments/{tenant}/{}", signal.table_name());
+    std::fs::create_dir_all(args.scratch.join(&rel_dir))?;
+    let mut m = Manifest::new();
+    for i in &cap.inputs {
+        let rel = format!("{rel_dir}/{:016}.parquet", i.id);
+        let dst = args.scratch.join(&rel);
+        let src = args.capture.join(&i.file);
+        if std::fs::hard_link(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst)?;
+        }
+        m.stream_mut(&key).segments.push(SegmentMeta {
+            id: i.id,
+            stream: key.clone(),
+            partition_start: i.partition_start,
+            min_time: i.min_time,
+            max_time: i.max_time,
+            rows: i.rows,
+            file_bytes: i.file_bytes,
+            file_crc32c: i.crc32c,
+            path: rel,
+            trace_filter_path: None,
+            trace_filter_crc32c: None,
+            level: i.level,
+            created_ms: 0,
+            min_seq: i.min_seq,
+            max_seq: i.max_seq,
+            schema_version: i.schema_version,
+        });
+    }
+    m.next_segment_id = cap.inputs.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+    m.store(&args.scratch)?;
+    let mut cfg = EngineConfig::new(&args.scratch);
+    cfg.compaction.min_segments = cap.inputs.len();
+    if let Some(b) = args.max_input_bytes {
+        cfg.compaction.max_input_bytes = b;
+    }
+    if let Some(b) = args.maintenance_memory_bytes {
+        cfg.maintenance_memory_bytes = b;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (engine, _) = rt.block_on(Engine::open(cfg))?;
+    let started = Instant::now();
+    let merges = rt.block_on(engine.compact())?;
+    let elapsed = started.elapsed();
+    anyhow::ensure!(merges == 1, "expected one merge, got {merges}");
+    let stats = serde_json::to_value(engine.stats())?;
+    eprintln!(
+        "engine compact {:.2} s; stats {stats}",
+        elapsed.as_secs_f64()
+    );
+    let out = Manifest::load(&args.scratch)?
+        .context("manifest")?
+        .all_segments()
+        .find(|s| s.stream == key)
+        .cloned()
+        .context("merged segment")?;
+    anyhow::ensure!(
+        Manifest::load(&args.scratch)?
+            .unwrap()
+            .all_segments()
+            .count()
+            == 1,
+        "the engine merged only part of the group"
+    );
+    rt.block_on(engine.shutdown())?;
+    Ok((out, stats, elapsed))
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(
@@ -809,41 +921,55 @@ fn main() -> anyhow::Result<()> {
     let mut clock = PhaseClock::start();
     let mut n_batches = 0;
     let mut stream_stats = None;
+    let mut engine_stats = None;
+    let mut engine_elapsed = None;
+    let engine_arm = args.arm == "engine";
     let merge = match args.arm.as_str() {
+        "engine" => merge_segment_files,
         "production" => merge_segment_files,
         "in-memory" => merge_segment_files_in_memory,
         "stream-diag" => stream_diag,
         a => anyhow::bail!("unknown --arm {a}"),
     };
-    let meta = merge(
-        &args.scratch,
-        rel_dir,
-        1,
-        signal,
-        0,
-        &paths,
-        &opts,
-        cap.output_level,
-        0,
-        0,
-        &mut |phase| match phase {
-            MergePhase::Decoded(b) => {
-                n_batches = b.len();
-                clock.close("decode", arrow_bytes(b));
-            }
-            MergePhase::Concatenated(b) => clock.close("concat", b.get_array_memory_size() as u64),
-            MergePhase::Sorted(b) => clock.close("sort", b.get_array_memory_size() as u64),
-            MergePhase::Written(_) => clock.close("write", 0),
-            MergePhase::Filtered => clock.close("filter", 0),
-            MergePhase::Streamed(st) => {
-                n_batches = st.input_batches as usize;
-                clock.close("stream_merge", 0);
-                eprintln!("stream stats: {st:?}");
-                stream_stats = Some(st.clone());
-            }
-        },
-    )?;
-    let total = t0.elapsed().as_secs_f64();
+    let meta = if engine_arm {
+        let (meta, stats, elapsed) = engine_merge(&args, &cap, signal)?;
+        engine_elapsed = Some(elapsed);
+        engine_stats = Some(stats);
+        clock.close("engine_compact", 0);
+        meta
+    } else {
+        merge(
+            &args.scratch,
+            rel_dir,
+            1,
+            signal,
+            0,
+            &paths,
+            &opts,
+            cap.output_level,
+            0,
+            0,
+            &mut |phase| match phase {
+                MergePhase::Decoded(b) => {
+                    n_batches = b.len();
+                    clock.close("decode", arrow_bytes(b));
+                }
+                MergePhase::Concatenated(b) => {
+                    clock.close("concat", b.get_array_memory_size() as u64)
+                }
+                MergePhase::Sorted(b) => clock.close("sort", b.get_array_memory_size() as u64),
+                MergePhase::Written(_) => clock.close("write", 0),
+                MergePhase::Filtered => clock.close("filter", 0),
+                MergePhase::Streamed(st) => {
+                    n_batches = st.input_batches as usize;
+                    clock.close("stream_merge", 0);
+                    eprintln!("stream stats: {st:?}");
+                    stream_stats = Some(st.clone());
+                }
+            },
+        )?
+    };
+    let total = engine_elapsed.unwrap_or_else(|| t0.elapsed()).as_secs_f64();
     phases
         .lock()
         .unwrap()
@@ -936,7 +1062,18 @@ fn main() -> anyhow::Result<()> {
         output_rows,
         output_file_bytes: written_bytes,
         decoded_batches: n_batches,
+        output_row_group_rows: {
+            let f = std::fs::File::open(&out_path)?;
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f)?
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|g| g.num_rows())
+                .collect()
+        },
+        engine_stats,
         merge_function: match args.arm.as_str() {
+            "engine" => "vraxelith_storage::Engine::compact (budgeted Engine::merge)",
             "in-memory" => "vraxelith_storage::merge_segment_files_in_memory",
             "stream-diag" => "vraxelith_storage::stream_merge::merge_streaming (diagnostic)",
             _ => "vraxelith_storage::merge_segment_files",

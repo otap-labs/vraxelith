@@ -109,7 +109,7 @@ impl EngineConfig {
         }
         self.compaction.max_input_bytes
             + crate::memory::merge_decoded_estimate(
-                2,
+                &[crate::memory::MIN_MERGE_BATCH_ROWS as u64; 2],
                 crate::memory::MIN_MERGE_BATCH_ROWS,
                 crate::memory::DEFAULT_BYTES_PER_ROW,
             )
@@ -1445,22 +1445,31 @@ impl Engine {
     ///
     /// Memory (docs/design/concurrent-flush-compaction.md, section 7): the
     /// merge is admitted by estimate (exact compressed input bytes plus the
-    /// decoded estimate at the signal's bytes per row), shrinking first its
+    /// decoded estimate from each input's row count), shrinking first its
     /// batch rows (down to `MIN_MERGE_BATCH_ROWS`), then its inputs (down to
     /// two, a prefix by id), until the estimate fits the merge share. It
     /// never waits for memory: if the bytes are not free now, it is
-    /// deferred. If preparation abandons (a checkpoint could not top up),
-    /// the next attempt shrinks the same way. A group whose smallest form
-    /// cannot fit the share is unfit; its inputs stay live and readable.
+    /// deferred. If preparation abandons (its footer estimate or a
+    /// checkpoint could not be reserved), the next attempt is smaller.
+    ///
+    /// Only this group's own evidence makes it unfit: its exact compressed
+    /// bytes, or the bytes per row its own footers or checkpoints showed.
+    /// Before an attempt has read the group, the estimate uses the signal's
+    /// bytes per row from the most recent completed merge, a hint: if the
+    /// hint alone says even the smallest form cannot fit, the merge is tried
+    /// at full size with the whole share, and its own footers decide.
     async fn merge(
         &self,
         manifest: &mut Manifest,
         key: &StreamKey,
-        mut inputs: Vec<Arc<SegmentHandle>>,
+        picked: Vec<Arc<SegmentHandle>>,
     ) -> Result<MergeOutcome> {
         use crate::memory::{Abandon, MIN_MERGE_BATCH_ROWS, merge_decoded_estimate};
         let share = self.memory.merge_share_bytes();
+        let mut inputs = picked.clone();
         let mut batch_rows = crate::stream_merge::BATCH_ROWS;
+        // This group's own bytes per row, once an attempt has read it.
+        let mut own: Option<u64> = None;
         let shrink = |inputs: &mut Vec<Arc<SegmentHandle>>, batch_rows: &mut usize| {
             if *batch_rows > MIN_MERGE_BATCH_ROWS {
                 *batch_rows = (*batch_rows / 2).max(MIN_MERGE_BATCH_ROWS);
@@ -1472,33 +1481,45 @@ impl Engine {
                 false
             }
         };
+        let compressed =
+            |inputs: &[Arc<SegmentHandle>]| inputs.iter().map(|s| s.meta.file_bytes).sum::<u64>();
         loop {
-            let bpr = self.memory.bytes_per_row(key.signal());
-            let estimate = |inputs: &[Arc<SegmentHandle>], rows| {
-                inputs.iter().map(|s| s.meta.file_bytes).sum::<u64>()
-                    + merge_decoded_estimate(inputs.len(), rows, bpr)
+            let bpr = own.unwrap_or_else(|| self.memory.bytes_per_row(key.signal()));
+            let estimate = |inputs: &[Arc<SegmentHandle>], batch_rows| {
+                let rows: Vec<u64> = inputs.iter().map(|s| s.meta.rows).collect();
+                compressed(inputs) + merge_decoded_estimate(&rows, batch_rows, bpr)
             };
             let mut needed = estimate(&inputs, batch_rows);
-            while needed > share {
-                if !shrink(&mut inputs, &mut batch_rows) {
-                    return Ok(MergeOutcome::Unfit { needed, share });
-                }
+            while needed > share && shrink(&mut inputs, &mut batch_rows) {
                 needed = estimate(&inputs, batch_rows);
             }
-            let Some(res) = self.memory.try_reserve_merge(needed) else {
+            let reserve = if needed <= share {
+                needed
+            } else if own.is_some() || compressed(&inputs) > share {
+                return Ok(MergeOutcome::Unfit { needed, share });
+            } else {
+                // Only the signal-wide hint says it cannot fit: read this
+                // group's own sizes, from its full form.
+                inputs = picked.clone();
+                batch_rows = crate::stream_merge::BATCH_ROWS;
+                share
+            };
+            let Some(res) = self.memory.try_reserve_merge(reserve) else {
                 self.memory.note_merge_deferred();
                 return Ok(MergeOutcome::Deferred);
             };
             match self
-                .prepare_merge(key, inputs.clone(), batch_rows, res)
+                .prepare_merge(key, inputs.clone(), batch_rows, own.unwrap_or(0), res)
                 .await?
             {
                 Ok(p) => {
                     self.publish_merge(manifest, p).await?;
                     return Ok(MergeOutcome::Merged);
                 }
-                Err(Abandon::FlushPriority) => return Ok(MergeOutcome::Deferred),
-                Err(Abandon::Memory { needed }) => {
+                Err((Abandon::FlushPriority, _)) => return Ok(MergeOutcome::Deferred),
+                Err((Abandon::Memory { needed }, measured)) => {
+                    own = Some(own.unwrap_or(0).max(measured).max(1));
+                    // Always smaller than the attempt that abandoned.
                     if !shrink(&mut inputs, &mut batch_rows) {
                         return Ok(if needed > share {
                             MergeOutcome::Unfit { needed, share }
@@ -1516,27 +1537,32 @@ impl Engine {
     /// inputs into one segment file (and trace filter), written and synced,
     /// with `batch_rows` rows per batch and row group, counting its memory
     /// against `res` (which covers the compressed inputs and the decoded
-    /// estimate). Changes neither the manifest nor in-memory state: the
-    /// inputs stay visible, and the output is an orphan until published.
+    /// estimate). `bytes_per_row_floor` is this group's own bytes per row
+    /// from an earlier attempt (0: none). Every input is read with exactly
+    /// its manifest length. Changes neither the manifest nor in-memory
+    /// state: the inputs stay visible, and the output is an orphan until
+    /// published.
     ///
     /// `res` moves into the blocking worker and is released when the worker
     /// ends (written, failed or abandoned), so before publication, and not
-    /// before the worker has dropped what it covers. `Ok(Err(_))`: the merge
-    /// abandoned for memory; its partial output is removed.
+    /// before the worker has dropped what it covers. `Ok(Err((why, bpr)))`:
+    /// the merge abandoned for memory, having seen `bpr` bytes per row of its
+    /// own (footers or checkpoints); its partial output is removed. Only a
+    /// completed merge updates the signal's bytes-per-row hint.
     async fn prepare_merge(
         &self,
         key: &StreamKey,
         inputs: Vec<Arc<SegmentHandle>>,
         batch_rows: usize,
+        bytes_per_row_floor: u64,
         res: crate::memory::Reservation,
-    ) -> Result<std::result::Result<PreparedMerge, crate::memory::Abandon>> {
+    ) -> Result<std::result::Result<PreparedMerge, (crate::memory::Abandon, u64)>> {
         let id = self.reserve_segment_ids(1)?.start;
         let signal = key.signal();
         let dir = self.cfg.data_dir.clone();
         let mut opts = self.cfg.segment.clone();
         opts.max_row_group_rows = opts.max_row_group_rows.min(batch_rows);
         let input_bytes: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
-        let bpr = self.memory.bytes_per_row(signal);
         let decoded_estimate = res.bytes().saturating_sub(input_bytes);
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
         let partition_start = inputs[0].meta.partition_start;
@@ -1547,11 +1573,17 @@ impl Engine {
             .iter()
             .map(|s| (s.path.clone(), s.meta.file_crc32c))
             .collect();
+        let lens: Vec<u64> = inputs.iter().map(|s| s.meta.file_bytes).collect();
         let lease = self.lease.clone();
         let memory = self.memory.clone();
         let (r, abandoned) = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let mut mm = crate::memory::MergeMemory::new(res, input_bytes, decoded_estimate, bpr);
+            let mut mm = crate::memory::MergeMemory::new(
+                res,
+                input_bytes,
+                decoded_estimate,
+                bytes_per_row_floor,
+            );
             let mut st = crate::stream_merge::StreamStats::default();
             let r = crate::stream_merge::merge_streaming_with(
                 &dir,
@@ -1567,9 +1599,13 @@ impl Engine {
                 batch_rows,
                 &mut st,
                 Some(&mut mm),
+                Some(&lens),
             );
-            memory.set_bytes_per_row(signal, mm.measured_bytes_per_row);
-            let abandoned = mm.abandoned;
+            if r.is_ok() {
+                memory.set_bytes_per_row(signal, mm.measured_bytes_per_row);
+            }
+            let own = mm.footer_bytes_per_row.max(mm.measured_bytes_per_row);
+            let abandoned = mm.abandoned.map(|a| (a, own));
             // Preparation has ended: the merge's buffers are freed.
             drop(mm);
             let r = r.inspect_err(|_| remove_unpublished(&dir, &rel_dir, id..id + 1));
@@ -2632,7 +2668,7 @@ mod tests {
         // The merge reserves on its first poll; the flush after splitting.
         let res = engine.memory.try_reserve_merge(64 << 20).unwrap();
         let (pm, pf) = tokio::join!(
-            engine.prepare_merge(&key, inputs, crate::stream_merge::BATCH_ROWS, res),
+            engine.prepare_merge(&key, inputs, crate::stream_merge::BATCH_ROWS, 0, res),
             engine.prepare_flush(&key, mt)
         );
         let (pm, pf) = (pm.unwrap().unwrap(), pf.unwrap().unwrap());
@@ -2710,23 +2746,60 @@ mod tests {
         assert!(refused(&c));
     }
 
+    /// A logs request of `rows` rows whose bodies are distinct
+    /// `body_bytes`-byte strings (wide rows).
+    fn wide_logs(seed: u64, rows: usize, body_bytes: usize, base: u64) -> ExportLogsServiceRequest {
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+        let mut r = synth::logs_request(seed, 1, rows, base, MINUTE / 6);
+        let mut i = 0u64;
+        for rl in &mut r.resource_logs {
+            for sl in &mut rl.scope_logs {
+                for lr in &mut sl.log_records {
+                    let mut body = format!("{seed}-{i:08}-");
+                    body.extend(std::iter::repeat_n('x', body_bytes));
+                    lr.body = Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(body)),
+                    });
+                    i += 1;
+                }
+            }
+        }
+        r
+    }
+
+    async fn ingest_request(engine: &Engine, r: ExportLogsServiceRequest) -> usize {
+        let n = convert_logs(&r, 0).unwrap().batch.num_rows();
+        engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+        n
+    }
+
+    fn row_groups(path: &Path) -> Vec<i64> {
+        let f = fs::File::open(path).unwrap();
+        let b = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(f).unwrap();
+        b.metadata()
+            .row_groups()
+            .iter()
+            .map(|g| g.num_rows())
+            .collect()
+    }
+
     /// Admitted by an estimate far below what the inputs' footers then
     /// show, the merge cannot reserve the footer-based estimate and abandons
     /// before decoding; each retry halves its batch rows until it fits. The
-    /// merged rows are exact and nothing stays reserved or on disk.
+    /// merged rows are exact, the output's row groups hold the smaller
+    /// batch, and nothing stays reserved or on disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_merge_that_cannot_reserve_what_it_needs_abandons_and_retries_smaller() {
         let d = tempfile::tempdir().unwrap();
         let mut cfg = config(d.path());
-        cfg.memtable_flush_bytes = 256 << 10;
-        cfg.max_record_bytes = 1 << 20;
         cfg.compaction.max_input_bytes = 8 << 20;
-        cfg.maintenance_memory_bytes = cfg.flush_reserve_bytes() + (64 << 20);
+        cfg.maintenance_memory_bytes = cfg.flush_reserve_bytes() + (40 << 20);
         let key = StreamKey::new("t", Signal::Logs);
         let (engine, _) = Engine::open(cfg).await.unwrap();
         let mut expected = 0;
         for i in 0..3 {
-            expected += ingest(&engine, i, BASE, MINUTE / 6).await;
+            let r = synth::logs_request(i, 1, 20_000, BASE, MINUTE / 6);
+            expected += ingest_request(&engine, r).await;
             engine.flush(true).await.unwrap();
         }
         engine.memory.set_bytes_per_row(Signal::Logs, 1);
@@ -2738,7 +2811,14 @@ mod tests {
         assert_eq!(s.maintenance_reserved_bytes, 0);
         assert!(s.maintenance_reserved_peak_bytes <= s.maintenance_memory_budget_bytes);
         assert!(engine.memory.bytes_per_row(Signal::Logs) > 1, "measured");
-        assert_eq!(engine.snapshot(&key).segments.len(), 1);
+        let segs = engine.snapshot(&key).segments;
+        assert_eq!(segs.len(), 1);
+        let groups = row_groups(&segs[0].path);
+        assert!(
+            groups.len() > 1 && groups.iter().all(|&n| n < 32 * 1024),
+            "shrunk batches: {groups:?}"
+        );
+        drop(segs);
         assert_eq!(rows(&engine, &key), expected);
         assert_eq!(files(d.path(), "logs"), live(d.path(), "logs"));
         let report = engine.verify().await.unwrap();
@@ -2746,51 +2826,103 @@ mod tests {
         engine.shutdown().await.unwrap();
     }
 
-    /// A group whose smallest merge cannot fit the merge share is marked
-    /// unfit: its segments stay live and readable, another group merges in
-    /// the same round, and the unfit group is not tried again (no id, no
+    /// A group whose own rows are too wide for even its smallest merge
+    /// (two inputs, 4K-row batches) in the merge share is marked unfit: its
+    /// segments stay live and readable, another group merges in the same
+    /// round, and the unfit group is not tried again (no id, no
     /// reservation) until a segment joins it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unfit_merge_group_stays_readable_and_other_groups_keep_merging() {
         let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        cfg.compaction.max_input_bytes = 4 << 20;
+        cfg.maintenance_memory_bytes =
+            cfg.flush_reserve_bytes() + cfg.min_merge_bytes() + (1 << 20);
         let logs = StreamKey::new("t", Signal::Logs);
         let traces = StreamKey::new("t", Signal::Traces);
-        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        let (engine, _) = Engine::open(cfg).await.unwrap();
         let (mut n_logs, mut n_traces) = (0, 0);
         for i in 0..3 {
-            n_logs += ingest(&engine, i, BASE, MINUTE / 6).await;
+            // 4096 rows of about 2 KiB each.
+            n_logs += ingest_request(&engine, wide_logs(i, 4096, 2048, BASE)).await;
             let (r, _) = synth::traces_request(i, 10, 3, BASE, MINUTE / 6);
             n_traces += convert_spans(&r, 0).unwrap().batch.num_rows();
             engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
             engine.flush(true).await.unwrap();
         }
-        // Rows wide enough that two 4K-row inputs exceed the share.
-        engine.memory.set_bytes_per_row(Signal::Logs, 1 << 30);
         assert_eq!(engine.compact().await.unwrap(), 1, "the traces group");
         let s = engine.stats();
-        assert_eq!(s.compaction_unfit_groups, 1);
+        assert_eq!(s.compaction_unfit_groups, 1, "{s:?}");
         assert_eq!(s.maintenance_reserved_bytes, 0);
         assert_eq!(engine.snapshot(&logs).segments.len(), 3);
         assert_eq!(engine.snapshot(&traces).segments.len(), 1);
         assert_eq!(rows(&engine, &logs), n_logs);
         assert_eq!(rows(&engine, &traces), n_traces);
+        assert_eq!(files(d.path(), "logs"), live(d.path(), "logs"));
 
-        // Not tried again while the group is unchanged, even if it would
-        // fit now.
-        engine
-            .memory
-            .set_bytes_per_row(Signal::Logs, crate::memory::DEFAULT_BYTES_PER_ROW);
+        // Not tried again while the group is unchanged.
         let next = engine.segment_ids.next.load(Ordering::Acquire);
+        let abandons = engine.stats().merge_memory_abandons;
         assert_eq!(engine.compact().await.unwrap(), 0);
         assert_eq!(engine.segment_ids.next.load(Ordering::Acquire), next);
+        assert_eq!(engine.stats().merge_memory_abandons, abandons);
 
-        // A segment joins the group: it is evaluated again, and merges.
-        n_logs += ingest(&engine, 9, BASE, MINUTE / 6).await;
+        // A segment joins the group: it is evaluated again (and is still
+        // unfit); its rows stay readable.
+        n_logs += ingest_request(&engine, wide_logs(9, 4096, 2048, BASE)).await;
         engine.flush(true).await.unwrap();
-        assert_eq!(engine.compact().await.unwrap(), 1);
-        assert_eq!(engine.stats().compaction_unfit_groups, 0);
-        assert_eq!(engine.snapshot(&logs).segments.len(), 1);
+        assert_eq!(engine.compact().await.unwrap(), 0);
+        let s = engine.stats();
+        assert!(s.merge_memory_abandons > abandons, "evaluated again");
+        assert_eq!(s.compaction_unfit_groups, 1);
+        assert_eq!(engine.snapshot(&logs).segments.len(), 4);
         assert_eq!(rows(&engine, &logs), n_logs);
+        let report = engine.verify().await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        engine.shutdown().await.unwrap();
+    }
+
+    /// One merge of very wide rows leaves the signal's bytes-per-row hint
+    /// high. A narrow group of the same signal, which that hint says cannot
+    /// fit even its smallest form, is still merged in the same round, from
+    /// its own footers, without any segment joining it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wide_merge_does_not_disqualify_a_narrow_group_of_the_same_signal() {
+        let d = tempfile::tempdir().unwrap();
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        let share = engine.memory.merge_share_bytes();
+        let mut expected = 0;
+        // Partition 1 (picked first): two rows of 200 KiB per segment.
+        for i in 0..3 {
+            expected += ingest_request(&engine, wide_logs(i, 2, 200 << 10, BASE)).await;
+            engine.flush(true).await.unwrap();
+        }
+        // Partition 2: 5000 narrow rows per segment.
+        for i in 0..3 {
+            let r = synth::logs_request(10 + i, 1, 5000, BASE + 2 * MINUTE, MINUTE / 6);
+            expected += ingest_request(&engine, r).await;
+            engine.flush(true).await.unwrap();
+        }
+        assert_eq!(engine.compact().await.unwrap(), 2);
+        let s = engine.stats();
+        assert_eq!(s.compaction_unfit_groups, 0, "{s:?}");
+        assert_eq!(s.maintenance_reserved_bytes, 0);
+        assert_eq!(engine.snapshot(&key).segments.len(), 2);
+        assert_eq!(rows(&engine, &key), expected);
+
+        // The hint the wide merge left did say the narrow group cannot fit.
+        let wide = 200 << 10;
+        let hinted = crate::memory::merge_decoded_estimate(
+            &[5000, 5000],
+            crate::memory::MIN_MERGE_BATCH_ROWS,
+            wide,
+        );
+        assert!(hinted > share, "{hinted} <= {share}");
+        assert!(
+            engine.memory.bytes_per_row(Signal::Logs) < 4096,
+            "narrow merge measured last"
+        );
         let report = engine.verify().await.unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         engine.shutdown().await.unwrap();
@@ -2846,10 +2978,10 @@ mod tests {
             "no merge starts"
         );
         let r = engine
-            .prepare_merge(&key, inputs, crate::stream_merge::BATCH_ROWS, res)
+            .prepare_merge(&key, inputs, crate::stream_merge::BATCH_ROWS, 0, res)
             .await
             .unwrap();
-        assert!(matches!(r, Err(crate::memory::Abandon::FlushPriority)));
+        assert!(matches!(r, Err((crate::memory::Abandon::FlushPriority, _))));
         let pf = tokio::time::timeout(Duration::from_secs(10), flush)
             .await
             .expect("the flush proceeds")

@@ -436,9 +436,20 @@ storage-engine.md F38):
   the trace-id hash vector grows, an estimate before the filter is built.
   Every one of these is an abandon point. Shrunk merges write row groups
   of their batch rows.
-- "The largest bytes per row measured for the signal" is taken from the
-  most recent merge of that signal, so one unusual merge does not shrink
-  or mark unfit every later one.
+- Decoded estimates use each input's row count (a batch holds at most
+  its input's rows), so a few very wide rows are not costed as full
+  64K-row batches.
+- "The largest bytes per row measured for the signal" is only a hint for
+  sizing a merge's first attempt. It comes from the most recent completed
+  merge of the signal, and it never makes a group unfit: only the group's
+  own evidence does (its exact compressed bytes, or the bytes per row its
+  own footers or checkpoints show). If the hint alone says even the
+  smallest form cannot fit, the merge is tried at full size with the
+  whole merge share, and its own footers decide.
+- The merge holds each input to its manifest `file_bytes` at the read
+  itself: a file of another length is corruption before it is read, and
+  at most `file_bytes + 1` bytes are read, so the exact input reservation
+  bounds what the read can allocate.
 - **R2 under serialized scheduling.** Preparation still runs under the
   manifest lock. Merges never wait for memory. A flush waits only for
   memory a merge holds, and no merge prepares while a flush runs, except

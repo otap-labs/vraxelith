@@ -273,8 +273,14 @@ In `PLAN.md` order:
            and filter; they shrink, are deferred, or are marked unfit and
            stay readable while other groups merge. Reservations end with
            preparation, including on errors, and stay with a blocking
-           worker until it finishes. Worker scheduling and the 75k A/B
-           remain. No capacity claim changes; R-28 stays open.
+           worker until it finishes. Only a group's own evidence makes it
+           unfit (not the bytes-per-row hint another merge left), and the
+           merge read is held to each input's manifest length (F39).
+           Offline, on the saved level-3 metrics fixture with a 200 MiB
+           merge share: 16K-row batches
+           (`bench-results/2026-11-27-merge-shrink-offline/`). Worker
+           scheduling and the 75k A/B remain. No capacity claim changes;
+           R-28 stays open.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

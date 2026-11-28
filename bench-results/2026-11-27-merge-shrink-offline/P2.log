@@ -1,0 +1,6 @@
+headroom before start: {"cgroup_headroom_gib":null,"mem_available_gib":29.234798431396484}
+stream_merge: 16.81 s, arrow out 0 MB, live heap 0 -> 0 MB (peak 359 MB), RSS 368 MB
+stream stats: StreamStats { crc_read_s: 0.019267866, decode_s: 4.417028499000001, key_convert_s: 0.20345893999999995, order_check_s: 0.043774379, select_s: 0.5757821579999689, interleave_s: 3.307169168, parquet_write_s: 8.208421936, parquet_close_s: 0.033152284, filter_hash_s: 0.0, filter_build_write_s: 3e-7, input_batches: 165, output_batches: 163, rows: 10662505, input_file_bytes_held: 9366628, max_held_input_arrow_bytes: 239883712, max_output_batch_arrow_bytes: 32114816, max_writer_in_progress_bytes: 51403, max_pending_hashes: 0, distinct_trace_ids: 0 }
+merge 16.81 s, peak live heap 359 MB
+checks: length+crc true rows 10662505 (equal true) sorted true full rows equal inputs true ties 25565 groups (10662505 rows, 2508 differing) filter has all None (0 ids, 0 distinct) identical to reference Some(true) keys equal None moved None
+total 16.81 s; wrote P2.json

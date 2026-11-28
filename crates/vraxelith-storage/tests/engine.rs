@@ -703,3 +703,74 @@ fn oversized_and_exclusive_flushes_save_every_acknowledged_row() {
         assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
     }
 }
+
+/// The merge holds each input to its manifest length at the read itself. A
+/// segment enlarged after startup (here by 64 MiB, sparse) is refused as
+/// corruption before it is read and before publication: the manifest and
+/// the live inputs are unchanged, and nothing is left reserved or on disk.
+#[test]
+fn compaction_refuses_an_input_enlarged_after_startup() {
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let key = StreamKey::new("t", Signal::Logs);
+    let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    rt.block_on(async {
+        for i in 0..3 {
+            let r = synth::logs_request(i, 1, 50, BASE, 10_000_000_000);
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            engine.flush(true).await.unwrap();
+        }
+    });
+    let segs = engine.snapshot(&key).segments;
+    assert_eq!(segs.len(), 3);
+    let target = segs[1].path.clone();
+    let len = std::fs::metadata(&target).unwrap().len();
+    assert_eq!(len, segs[1].meta.file_bytes);
+    let paths: Vec<_> = segs.iter().map(|s| s.path.clone()).collect();
+    drop(segs);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_len(len + (64 << 20))
+        .unwrap();
+    let manifest = std::fs::read(d.path().join("MANIFEST")).unwrap();
+    let files_before: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+
+    match rt.block_on(engine.compact()) {
+        Err(Error::Corruption(msg)) => {
+            let name = target.file_name().unwrap().to_string_lossy();
+            assert!(msg.contains(name.as_ref()), "{msg}");
+            assert!(
+                msg.contains(&format!(
+                    "has {} bytes, manifest says {len}",
+                    len + (64 << 20)
+                )),
+                "refused on length, before reading: {msg}"
+            );
+        }
+        other => panic!("compaction must refuse the enlarged input, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(d.path().join("MANIFEST")).unwrap(), manifest);
+    let s = engine.stats();
+    assert_eq!((s.maintenance_reserved_bytes, s.compactions), (0, 0));
+    let live: Vec<_> = engine
+        .snapshot(&key)
+        .segments
+        .iter()
+        .map(|s| s.path.clone())
+        .collect();
+    assert_eq!(live, paths, "inputs still live");
+    assert!(paths.iter().all(|p| p.exists()));
+    let mut files_after: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let mut files_before = files_before;
+    files_before.sort();
+    files_after.sort();
+    assert_eq!(files_after, files_before, "no output left behind");
+}
