@@ -122,7 +122,7 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.partition_duration` | `1h` | Time partition size for segments |
 | `storage.compaction*` | - | Size-tiered compaction within partitions |
 | `storage.maintenance_memory_bytes` | 1.5 GiB | Byte budget for flush and merge preparation. A part, the flush reserve (4 x (`memtable_flush_bytes` + max record size)), only flushes take; merges use the rest, shrinking or waiting for a later round when it is short. Startup refuses a budget below the flush reserve plus a minimum merge (`compaction_max_input_bytes` plus two 4K-row inputs). It counts reservations and checkpointed measurements, not RSS. See (3) |
-| `storage.compaction_malloc_trim` | `true` | After a compaction round that merged, flush anything that became due, then return free allocator memory to the OS (`malloc_trim`). Linux with glibc only; ignored elsewhere. See (2) |
+| `storage.compaction_malloc_trim` | `true` | After a compaction round that merged, and after it released its slot and memory, wake the flush worker if a flush is due (it runs concurrently), then return free allocator memory to the OS (`malloc_trim`). Linux with glibc only; ignored elsewhere. See (2) |
 
 1. `always`: fsync before acknowledging. `interval`: acknowledge after
    write, fsync every `wal_sync_interval`. With `interval`, queries can also

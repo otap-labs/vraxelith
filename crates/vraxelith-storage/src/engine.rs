@@ -447,6 +447,7 @@ struct Counters {
     flushed_rows: AtomicU64,
     flushed_bytes: AtomicU64,
     compactions: AtomicU64,
+    compaction_rounds: AtomicU64,
     compaction_bytes_in: AtomicU64,
     compaction_bytes_out: AtomicU64,
     merge_stale_discards: AtomicU64,
@@ -467,6 +468,8 @@ pub struct EngineStats {
     pub flushed_rows: u64,
     pub flushed_bytes: u64,
     pub compactions: u64,
+    /// Compaction rounds started (background and explicit), merging or not.
+    pub compaction_rounds: u64,
     pub compaction_bytes_in: u64,
     pub compaction_bytes_out: u64,
     /// Prepared merges discarded at publication because an input was
@@ -575,7 +578,15 @@ pub struct Engine {
     owned: Mutex<OwnedGate>,
     /// Notified when the last admitted owned operation ends.
     owned_idle: Notify,
-    flush_needed: Notify,
+    /// Notified when the last maintenance worker exits.
+    workers_idle: Notify,
+    /// Wakes the flush worker: a memtable froze, a memtable got its first
+    /// row (a new age deadline), a compaction round ended with a flush due,
+    /// or shutdown began.
+    flush_needed: Arc<Notify>,
+    /// Wakes the compaction worker: a flush published segments, or
+    /// shutdown began.
+    compaction_wake: Arc<Notify>,
     counters: Counters,
     /// Ids for prepared segment files.
     segment_ids: SegmentIds,
@@ -744,7 +755,9 @@ impl Engine {
             closing: AtomicBool::new(false),
             owned: Mutex::new(OwnedGate::default()),
             owned_idle: Notify::new(),
-            flush_needed: Notify::new(),
+            workers_idle: Notify::new(),
+            flush_needed: Arc::new(Notify::new()),
+            compaction_wake: Arc::new(Notify::new()),
             counters: Counters::default(),
             lease,
         });
@@ -895,7 +908,12 @@ impl Engine {
     fn insert_mem(&self, key: StreamKey, seq: u64, batch: RecordBatch) -> bool {
         let mut st = self.state.write();
         let sm = st.mem.entry(key).or_default();
+        let first = sm.active.is_empty();
         let added = sm.active.push(seq, batch);
+        if first {
+            // A new age deadline for the flush worker.
+            self.flush_needed.notify_one();
+        }
         let freeze = sm.active.bytes >= self.cfg.memtable_flush_bytes;
         if freeze {
             sm.freeze();
@@ -1085,6 +1103,19 @@ impl Engine {
         .map_err(|e| self.set_fatal(format!("storage maintenance task failed: {e}")))?
     }
 
+    /// Wait until no maintenance worker is running.
+    async fn workers_idle(&self) {
+        loop {
+            let notified = self.workers_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.owned.lock().workers == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Wait until no admitted owned operation is running.
     async fn owned_idle(&self) {
         loop {
@@ -1129,7 +1160,11 @@ impl Engine {
         };
         let mut written = 0;
         for (key, mt) in work {
-            written += self.flush_memtable(&key, mt).await?;
+            let n = self.flush_memtable(&key, mt).await?;
+            if n > 0 {
+                self.compaction_wake.notify_one();
+            }
+            written += n;
         }
         self.truncate_wal().await?;
         Ok(written)
@@ -1373,7 +1408,7 @@ impl Engine {
     pub async fn compact(&self) -> Result<usize> {
         self.run_owned(|e| async move {
             let _slot = e.compaction_slot.lock().await;
-            Ok(e.compact_round(false).await?.merges)
+            Ok(e.compact_round().await?.merges)
         })
         .await
     }
@@ -1381,18 +1416,17 @@ impl Engine {
     /// Merge eligible groups until none is left; the caller holds
     /// `compaction_slot`. Each merge prepares outside the publication lock
     /// and publishes under it (`merge`), so a flush can prepare and publish
-    /// meanwhile.
-    /// With `yield_to_flush` (background maintenance), stop before starting
-    /// another merge once at least one merge has published and a flush is due
-    /// (`flush_due`): the caller flushes, then calls again. Every call that
-    /// finds an eligible group that fits the merge memory share completes at
-    /// least one merge, so compaction keeps making progress however often
-    /// flushes become due. A group whose merge is deferred (memory not free
-    /// now) is skipped for the rest of the round; one whose smallest form
-    /// cannot fit the share is marked unfit and skipped until it changes.
-    /// Other groups keep merging either way.
-    async fn compact_round(&self, yield_to_flush: bool) -> Result<CompactionRound> {
+    /// meanwhile; flushes never wait for the round. A group whose merge is
+    /// deferred (memory not free now) is skipped for the rest of the round;
+    /// one whose smallest form cannot fit the share is marked unfit and
+    /// skipped until it changes. Other groups keep merging either way. Once
+    /// shutdown has begun, no further merge starts (the one in progress
+    /// completes).
+    async fn compact_round(&self) -> Result<CompactionRound> {
         let mut round = CompactionRound::default();
+        self.counters
+            .compaction_rounds
+            .fetch_add(1, Ordering::Relaxed);
         if !self.cfg.compaction.enabled {
             return Ok(round);
         }
@@ -1403,8 +1437,7 @@ impl Engine {
             let Some((group, key, inputs)) = self.pick_compaction(&skip) else {
                 break;
             };
-            if yield_to_flush && round.merges > 0 && self.flush_due() {
-                round.yielded = true;
+            if self.closing.load(Ordering::SeqCst) {
                 break;
             }
             match self.merge(&key, inputs).await? {
@@ -1979,6 +2012,7 @@ impl Engine {
             flushed_rows: c.flushed_rows.load(Ordering::Relaxed),
             flushed_bytes: c.flushed_bytes.load(Ordering::Relaxed),
             compactions: c.compactions.load(Ordering::Relaxed),
+            compaction_rounds: c.compaction_rounds.load(Ordering::Relaxed),
             compaction_bytes_in: c.compaction_bytes_in.load(Ordering::Relaxed),
             compaction_bytes_out: c.compaction_bytes_out.load(Ordering::Relaxed),
             merge_stale_discards: c.merge_stale_discards.load(Ordering::Relaxed),
@@ -2013,98 +2047,136 @@ impl Engine {
         }
     }
 
-    /// Background maintenance loop: flush, compaction, retention. Runs until
-    /// [`Engine::shutdown`] is called.
+    /// Background maintenance: a flush worker and a compaction worker, each
+    /// on its own task, scheduled independently (design section 4.2). Both
+    /// are tracked by the engine: `shutdown` wakes them and waits for both
+    /// to exit. Returns when both have exited (after `shutdown`, or after a
+    /// fatal error). Aborting the returned future does not stop them.
+    ///
+    /// - **Flush worker.** Wakes when a memtable freezes or gets its first
+    ///   row, when a compaction round ends with a flush due, at the oldest
+    ///   active memtable's age deadline, and at least every `tick`. If a
+    ///   flush is due, it runs one pass (`flush_slot`). After a failed pass
+    ///   it waits a full `tick` before retrying.
+    /// - **Compaction worker.** Wakes when a flush publishes segments and
+    ///   every `tick`, and runs one round (`compaction_slot`). After a round
+    ///   that merged, holding no slot or reservation, it notifies the flush
+    ///   worker if a flush is due, then trims (`after_round`). It runs
+    ///   retention every 60 s. Between rounds it always waits for a wake,
+    ///   so idle or deferred compaction does not spin.
     pub async fn run_maintenance(self: Arc<Self>, tick: Duration) {
-        let mut last_retention = Instant::now() - Duration::from_secs(3600);
-        let mut again = false;
-        loop {
-            // After a round yielded to a due flush, start the next pass at
-            // once: it flushes first, then resumes compaction.
-            if !std::mem::take(&mut again) {
-                tokio::select! {
-                    _ = self.flush_needed.notified() => {}
-                    _ = tokio::time::sleep(tick) => {}
-                }
-            }
-            if self.closing.load(Ordering::SeqCst) || self.fatal.lock().is_some() {
-                break;
-            }
-            match self.maintenance_pass().await {
-                MaintenancePass::FlushFailed => continue,
-                MaintenancePass::YieldedToFlush => again = true,
-                MaintenancePass::Done => {}
-            }
-            if last_retention.elapsed() >= Duration::from_secs(60) {
-                last_retention = Instant::now();
-                if let Err(e) = self.apply_retention(now_ns()).await
-                    && !matches!(e, Error::ShuttingDown)
-                {
-                    tracing::error!(error = %e, "retention failed");
-                }
-            }
-        }
-    }
-
-    /// One flush and compaction pass of the maintenance loop (retention runs
-    /// on its own schedule). If the flush fails, compaction is skipped. The
-    /// compaction round yields to a due flush between merges; then the
-    /// caller should run the next pass right away.
-    #[doc(hidden)]
-    pub async fn maintenance_pass(&self) -> MaintenancePass {
-        if let Err(e) = self.flush(false).await {
-            if !matches!(e, Error::ShuttingDown) {
-                tracing::error!(error = %e, "flush failed");
-            }
-            return MaintenancePass::FlushFailed;
-        }
-        match self
-            .run_owned(|e| async move { e.compact_round(true).await })
-            .await
         {
-            Ok(round) => {
-                if round.merges > 0 {
-                    self.after_compaction().await;
-                }
-                if round.yielded {
-                    return MaintenancePass::YieldedToFlush;
-                }
-            }
-            Err(Error::ShuttingDown) => {}
-            Err(e) => tracing::error!(error = %e, "compaction failed"),
-        }
-        MaintenancePass::Done
-    }
-
-    /// After a compaction round that completed at least one merge, with the
-    /// manifest lock released, if `CompactionOptions::malloc_trim` is set
-    /// and supported (Linux with glibc):
-    ///
-    /// 1. if a memtable became due during the round (same criteria as the
-    ///    maintenance flush), run one flush pass first, so the trim does not
-    ///    delay it. A failed flush keeps its memtables for the next pass,
-    ///    as usual;
-    /// 2. unless the engine is shutting down or read-only, return free
-    ///    allocator memory to the OS with `malloc_trim(0)` on a blocking
-    ///    thread, holding no engine lock.
-    ///
-    /// Otherwise does nothing: the next maintenance pass flushes, as before.
-    #[doc(hidden)]
-    pub async fn after_compaction(&self) {
-        if !(self.cfg.compaction.malloc_trim && alloc::TRIM_SUPPORTED) || self.stopping() {
-            return;
-        }
-        if self.flush_due() {
-            #[cfg(feature = "failpoints")]
-            fail::fail_point!("maintenance-pre-trim-flush");
-            if let Err(e) = self.flush(false).await
-                && !matches!(e, Error::ShuttingDown)
-            {
-                tracing::error!(error = %e, "flush before malloc_trim failed");
-            }
-            if self.stopping() {
+            // The same lock as shutdown's start: workers are counted before
+            // shutdown closes the gate, or not started.
+            let mut g = self.owned.lock();
+            if g.closed {
                 return;
             }
+            g.workers += 2;
+        }
+        // The workers hold the engine weakly between steps: dropping every
+        // other reference (without shutdown, as a crash test does) lets
+        // them exit at their next wake instead of keeping the engine and
+        // its directory lock alive.
+        let weak = Arc::downgrade(&self);
+        let flush = tokio::spawn(flush_worker(
+            WorkerRun(weak.clone()),
+            self.flush_needed.clone(),
+            tick,
+        ));
+        let compaction = tokio::spawn(compaction_worker(
+            WorkerRun(weak),
+            self.compaction_wake.clone(),
+            tick,
+        ));
+        drop(self);
+        let _ = flush.await;
+        let _ = compaction.await;
+    }
+
+    /// One step of the flush worker: a pass if a flush is due. Returns how
+    /// long to sleep (unless woken): a full `tick` after a failure, else
+    /// until the next age deadline, at most `tick`.
+    async fn flush_step(&self, tick: Duration) -> Duration {
+        if self.flush_due() {
+            match self.flush(false).await {
+                Ok(_) | Err(Error::ShuttingDown) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "flush failed");
+                    return tick;
+                }
+            }
+        }
+        match self.next_age_deadline() {
+            Some(due) => tick
+                .min(due.saturating_duration_since(Instant::now()))
+                .max(Duration::from_millis(1)),
+            None => tick,
+        }
+    }
+
+    /// When the next memtable becomes due by age: now if one is frozen, else
+    /// the oldest active memtable's `created + memtable_max_age`.
+    fn next_age_deadline(&self) -> Option<Instant> {
+        let st = self.state.read();
+        let mut next: Option<Instant> = None;
+        for sm in st.mem.values() {
+            let due = if sm.frozen.is_empty() {
+                sm.active.created.map(|c| c + self.cfg.memtable_max_age)
+            } else {
+                Some(Instant::now())
+            };
+            next = match (next, due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        next
+    }
+
+    /// One step of the compaction worker: a round (`compaction_slot`, on an
+    /// owned task), `after_round` if it merged, and retention if 60 s have
+    /// passed since the last.
+    async fn compaction_step(&self, last_retention: &mut Instant) {
+        match self
+            .run_owned(|e| async move {
+                let _slot = e.compaction_slot.lock().await;
+                e.compact_round().await
+            })
+            .await
+        {
+            // The owned task has returned: `compaction_slot` and every merge
+            // reservation are released.
+            Ok(round) if round.merges > 0 => self.after_round().await,
+            Ok(_) | Err(Error::ShuttingDown) => {}
+            Err(e) => tracing::error!(error = %e, "compaction failed"),
+        }
+        if self.stopping() {
+            return;
+        }
+        if last_retention.elapsed() >= Duration::from_secs(60) {
+            *last_retention = Instant::now();
+            if let Err(e) = self.apply_retention(now_ns()).await
+                && !matches!(e, Error::ShuttingDown)
+            {
+                tracing::error!(error = %e, "retention failed");
+            }
+        }
+    }
+
+    /// After a compaction round that merged, holding no slot, lock or
+    /// reservation: if a flush became due, wake the flush worker (it runs
+    /// the flush with its own slot and reservation; this worker never
+    /// flushes and never waits for it). Then, if
+    /// `CompactionOptions::malloc_trim` is set and supported (Linux with
+    /// glibc) and the engine is not stopping, return free allocator memory
+    /// to the OS with `malloc_trim(0)` on a blocking thread.
+    async fn after_round(&self) {
+        if self.flush_due() {
+            self.flush_needed.notify_one();
+        }
+        if !(self.cfg.compaction.malloc_trim && alloc::TRIM_SUPPORTED) || self.stopping() {
+            return;
         }
         #[cfg(feature = "failpoints")]
         fail::fail_point!("maintenance-before-malloc-trim");
@@ -2133,9 +2205,13 @@ impl Engine {
             g.closed = true;
             self.closing.store(true, Ordering::SeqCst);
         }
+        // Wake both maintenance workers: each finishes the operation it is in
+        // (or has it refused) and exits.
         self.flush_needed.notify_one();
+        self.compaction_wake.notify_one();
         // Wait for in-flight ingests to finish sequencing.
         drop(self.ingest_order.lock().await);
+        self.workers_idle().await;
         // Wait for every admitted flush, compaction, retention and backup.
         self.owned_idle().await;
         let flush_result = if self.fatal.lock().is_none() {
@@ -2287,6 +2363,8 @@ impl<F> Drop for OwnedRun<F> {
 struct OwnedGate {
     closed: bool,
     active: usize,
+    /// Running maintenance workers (`run_maintenance`).
+    workers: usize,
 }
 
 /// An admitted owned operation. Dropped when its task ends, however it
@@ -2307,21 +2385,63 @@ impl Drop for Admitted {
 #[derive(Debug, Default, Clone, Copy)]
 struct CompactionRound {
     merges: usize,
-    /// Stopped before another merge because a flush was due.
-    yielded: bool,
 }
 
-/// Outcome of [`Engine::maintenance_pass`].
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaintenancePass {
-    /// The flush failed; compaction was skipped.
-    FlushFailed,
-    /// Flushed and compacted everything eligible.
-    Done,
-    /// Compaction stopped between merges for a due flush; run the next pass
-    /// now.
-    YieldedToFlush,
+/// The flush worker (`Engine::run_maintenance`): sleeps until woken or its
+/// deadline, then runs one `flush_step`, holding the engine only for it.
+async fn flush_worker(run: WorkerRun, wake: Arc<Notify>, tick: Duration) {
+    let mut wait = Duration::ZERO;
+    loop {
+        if !wait.is_zero() {
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        let Some(e) = run.0.upgrade() else { break };
+        if e.stopping() {
+            break;
+        }
+        wait = e.flush_step(tick).await;
+    }
+}
+
+/// The compaction worker (`Engine::run_maintenance`): a round at start,
+/// then one `compaction_step` per wake (a flush publication or the tick);
+/// it always waits for a wake between rounds.
+async fn compaction_worker(run: WorkerRun, wake: Arc<Notify>, tick: Duration) {
+    let mut last_retention = Instant::now() - Duration::from_secs(3600);
+    let mut first = true;
+    loop {
+        if !std::mem::take(&mut first) {
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(tick) => {}
+            }
+        }
+        let Some(e) = run.0.upgrade() else { break };
+        if e.stopping() {
+            break;
+        }
+        e.compaction_step(&mut last_retention).await;
+    }
+}
+
+/// A running maintenance worker (`Engine::run_maintenance`), holding the
+/// engine weakly. Dropped when its task ends, however it ends; `shutdown`
+/// waits for none to remain.
+struct WorkerRun(Weak<Engine>);
+
+impl Drop for WorkerRun {
+    fn drop(&mut self) {
+        if let Some(e) = self.0.upgrade() {
+            let mut g = e.owned.lock();
+            g.workers -= 1;
+            if g.workers == 0 {
+                e.workers_idle.notify_waiters();
+            }
+        }
+    }
 }
 
 /// A step of a compaction merge, reported to the observer of
@@ -3154,6 +3274,48 @@ mod tests {
         if let Err(e) = held {
             std::panic::resume_unwind(e.into_panic());
         }
+    }
+
+    /// Background compaction deferred for memory (the whole merge share is
+    /// held) waits for a wake between rounds instead of spinning; once the
+    /// memory is free, the next wake merges.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_background_compaction_waits_for_a_wake() {
+        let d = tempfile::tempdir().unwrap();
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        for i in 0..3 {
+            ingest(&engine, i, BASE, MINUTE / 6).await;
+            engine.flush(true).await.unwrap();
+        }
+        let held = engine
+            .memory
+            .try_reserve_merge(engine.memory.merge_share_bytes())
+            .unwrap();
+        let maint = tokio::spawn(engine.clone().run_maintenance(Duration::from_millis(200)));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let s = engine.stats();
+        assert_eq!(s.compactions, 0);
+        assert!(s.merge_memory_deferred >= 1, "{s:?}");
+        assert!(
+            s.compaction_rounds <= 8 && s.merge_memory_deferred <= s.compaction_rounds,
+            "{} rounds, {} deferrals in 1.1 s at a 200 ms tick",
+            s.compaction_rounds,
+            s.merge_memory_deferred
+        );
+        drop(held);
+        let t = Instant::now();
+        while engine.stats().compactions == 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "merged at the next wake"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        engine.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), maint)
+            .await
+            .expect("workers joined")
+            .unwrap();
     }
 
     /// Ids run out explicitly: the last id is `u64::MAX - 1`, after which

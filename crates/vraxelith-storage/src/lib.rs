@@ -27,7 +27,7 @@ pub use engine::{
     OtlpRequest, RecoveryInfo, SegmentHandle, StreamSnapshot, validate_tenant,
 };
 #[doc(hidden)]
-pub use engine::{MaintenancePass, MergePhase, merge_segment_files, merge_segment_files_in_memory};
+pub use engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};
 pub use error::{Error, Result};
 pub use manifest::{Manifest, SegmentMeta, StreamKey};
 pub use segment::{SegmentOptions, TraceFilter};

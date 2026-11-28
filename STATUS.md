@@ -283,10 +283,18 @@ In `PLAN.md` order:
            `compaction_slot` and a publication lock. A flush publishes
            while a prepared merge waits (design 9.1; timed out on
            `9a804f4`); retention, fatal publication and backup during a
-           paused merge are covered. The background loop still runs flush
-           and compaction one after the other; the two-worker scheduler
-           (design 4.2) and the 75k A/B remain. No capacity claim
-           changes; R-28 stays open.
+           paused merge are covered.
+         - Two background workers (F41): `run_maintenance` runs a flush
+           worker and a compaction worker independently; a background
+           flush publishes while the background merge is paused (design
+           9.2; timed out on `47c8940`). Age deadlines wake the flush
+           worker when ingest goes quiet; idle or deferred compaction
+           waits for a wake; the trim runs after the round released its
+           slot and memory. Shutdown wakes and joins both workers and
+           waits for a merge in progress (merges do not abandon at
+           shutdown). The 75k A/B (design 10) remains; its criteria are
+           to be checked against this implementation first. No capacity
+           claim changes; R-28 stays open.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

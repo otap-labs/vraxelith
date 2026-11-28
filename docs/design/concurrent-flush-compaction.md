@@ -10,10 +10,10 @@ held across both phases (storage-engine.md F36); and the shared
 segment-id allocator (section 4.4, F37); and the maintenance memory
 reservations (section 7, F38). The first overlap milestone is
 implemented for explicit calls (sections 4.1, 4.3, 4.5, 4.7, 5 and 9.1;
-storage-engine.md F40); the background workers (4.2) are not. See
-"Implementation status" below.
+storage-engine.md F40), and the two background workers (4.2, 9.2; F41).
+See "Implementation status" below.
 
-## Implementation status (first overlap milestone)
+## Implementation status (overlap and background workers)
 
 **Now overlaps.**
 - `flush_slot` and `compaction_slot` exist. The manifest mutex is the
@@ -31,16 +31,49 @@ storage-engine.md F40); the background workers (4.2) are not. See
   lock is a debug assertion (R2). Flush priority (an oversized flush asks
   a preparing merge to abandon) is now reachable.
 
+**Background workers, as shipped.** `run_maintenance(tick)` starts a
+flush worker and a compaction worker on their own tasks. They are counted
+under the same lock as the start of shutdown (none starts once shutdown
+has begun) and `run_maintenance` returns when both have exited. Aborting
+the `run_maintenance` future does not stop them; `shutdown()` does. They
+hold the engine weakly between steps, so dropping every other reference
+without shutdown (a crash test) releases the engine and its directory
+lock; each worker then exits at its next wake.
+- **Flush worker.** Wakes on `flush_needed` (a memtable froze, a memtable
+  got its first row, a compaction round ended with a flush due, shutdown
+  began) or at the earlier of the next `tick` and the oldest active
+  memtable's age deadline (`created + memtable_max_age`), so age-based
+  flushes happen on time when ingest goes quiet. If `flush_due()`, it runs
+  one pass under `flush_slot`. After a failed pass it waits a full `tick`
+  before retrying. It never takes `compaction_slot`.
+- **Compaction worker.** Runs a round at start, then on each wake: a
+  flush publication (any flush pass that published) or the `tick`. It
+  always waits for a wake between rounds, so idle or deferred compaction
+  does not spin. The round runs on an owned task under
+  `compaction_slot`; when that task returns, the slot and every merge
+  reservation are released, and only then (`after_round`) does the worker
+  notify the flush worker if a flush is due and run `malloc_trim` on a
+  blocking thread. Retention runs from this worker every 60 s.
+- **Removed:** the single loop, `maintenance_pass`, the `yield_to_flush`
+  rule and the pre-trim flush. Explicit `compact()` runs a whole round,
+  as before.
+- **Shutdown, as shipped.** It closes the admission gate and sets
+  `closing`, wakes both workers, waits for in-flight ingest sequencing,
+  then for both workers to exit, then for every admitted owned operation,
+  then runs the final flush under `flush_slot` (skipped if fatal) and
+  closes the WAL. A worker asleep is woken, so it cannot strand shutdown.
+  A worker in an operation finishes it: a flush pass completes; a
+  compaction round completes the merge in progress and starts no further
+  merge. Merges do not abandon at shutdown (section 4.6, step 2, is not
+  implemented); shutdown waits for the merge in progress, with no fixed
+  bound.
+
 **Still serialized.**
 - One flush pass at a time and one compaction round at a time.
 - Every publication, retention and backup copy, under the lock.
-- The background loop (`run_maintenance`) is one task: flush, then a
-  compaction round that yields to a due flush, then the pre-trim flush.
-  Background flushes therefore do not yet overlap background merges
-  (section 4.2 is the next slice), and the 75k A/B (section 10) waits
-  for it.
-- `shutdown()` still waits for an admitted `compact()` to finish; merges
-  do not yet abandon at shutdown (section 4.6, step 2).
+
+**Next.** The follow-up 75k A/B (section 10). Its criteria are to be
+checked against this implementation before any measured run.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**

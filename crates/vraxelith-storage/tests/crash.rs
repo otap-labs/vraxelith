@@ -1238,11 +1238,12 @@ fn cancelled_compaction_then_flush(pause_at: &str, via_maintenance: bool) {
     .unwrap();
 
     let e = engine.clone();
-    // The server aborts its maintenance task on shutdown, so both entry
-    // points are cancelled the same way.
+    // Cancelling `compact()` cancels its caller only. Cancelling
+    // `run_maintenance` (the server aborts its task) does not stop the
+    // workers it started: the compaction worker's round continues.
     let compaction = rt_c.spawn(async move {
         if via_maintenance {
-            e.maintenance_pass().await;
+            e.run_maintenance(Duration::from_secs(3600)).await;
             Ok(0)
         } else {
             e.compact().await
@@ -1270,6 +1271,12 @@ fn cancelled_compaction_then_flush(pause_at: &str, via_maintenance: bool) {
         .block_on(async { tokio::time::timeout(BOUND, flush).await })
         .expect("flush did not settle")
         .unwrap();
+    if via_maintenance {
+        // Shutdown joins the workers (still running on `rt_c`).
+        rt.block_on(async { tokio::time::timeout(BOUND, engine.shutdown()).await })
+            .expect("shutdown joins the workers")
+            .unwrap();
+    }
     // Settle any worker left behind by the cancelled caller (bounded).
     rt_c.shutdown_timeout(BOUND);
     fail::remove(pause_at);
@@ -2772,4 +2779,174 @@ fn a_backup_completes_while_a_prepared_merge_waits_to_publish() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     model.check(&copy);
     rt.block_on(copy.shutdown()).unwrap();
+}
+
+/// Poll `f` every 10 ms until it returns `Some`, for at most `bound`.
+fn poll<T>(bound: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let t = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if t.elapsed() > bound {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn manifest_ids(dir: &std::path::Path, key: &StreamKey) -> Vec<u64> {
+    stream_ids(&Manifest::load(dir).unwrap().unwrap(), key)
+}
+
+/// Ingest `t/logs` (or `t/spans`) requests until at least `bytes` of
+/// memtable-accounted bytes went into that stream (with `bytes` >=
+/// `memtable_flush_bytes`, one of its memtables froze), recording them;
+/// `dup` acknowledges each request twice (duplicate rows). Counts what it
+/// ingests rather than watching buffered bytes, which a concurrent flush
+/// drains.
+fn ingest_until_grown(
+    rt: &tokio::runtime::Runtime,
+    engine: &Engine,
+    model: &mut Model,
+    spans: bool,
+    bytes: u64,
+    seed: &mut u64,
+    dup: bool,
+) {
+    let times = if dup { 2 } else { 1 };
+    let mut added = 0u64;
+    rt.block_on(async {
+        while added < bytes {
+            *seed += 1;
+            let (key, batch, req) = if spans {
+                let (r, _) = synth::traces_request(*seed, 20, 3, BASE, 1_000_000_000);
+                let b = convert_spans(&r, 0).unwrap().batch;
+                (
+                    StreamKey::new("t", vraxelith_model::Signal::Traces),
+                    b,
+                    OtlpRequest::Traces(r),
+                )
+            } else {
+                let r = synth::logs_request(*seed, 1, 50, BASE, 1_000_000_000);
+                let b = convert_logs(&r, 0).unwrap().batch;
+                (
+                    StreamKey::new("t", vraxelith_model::Signal::Logs),
+                    b,
+                    OtlpRequest::Logs(r),
+                )
+            };
+            for _ in 0..times {
+                model.add(&key, &batch);
+                added += vraxelith_storage::segment::batch_bytes(&batch) as u64;
+                engine.ingest("t", req.clone()).await.unwrap();
+            }
+        }
+    });
+}
+
+/// Design 9.2, the real background loop: only ingest and
+/// `run_maintenance`, no explicit `flush()` or `compact()`. Background
+/// flushes create three `t/logs` segments; the background merge of them is
+/// paused after preparing (`compaction-prepared`). Spans ingested until a
+/// memtable is due must appear as a segment in the on-disk manifest within
+/// 10 s while the merge is still paused. Released, the merge publishes;
+/// further ingest (duplicates included) is flushed by the flush worker;
+/// `shutdown()` returns with both workers joined. After a reopen: the
+/// manifest loads, `verify` passes, no orphans, exact rows. On `47c8940`
+/// (one maintenance loop) the spans segment never appears while the merge
+/// is paused.
+#[test]
+fn the_background_flush_worker_publishes_while_the_background_merge_is_paused() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = config(d.path());
+    cfg.memtable_hard_limit_bytes = 256 << 20;
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let spans = StreamKey::new("t", vraxelith_model::Signal::Traces);
+    let rt = rt();
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let pause = Pause::first_hit("compaction-prepared");
+    let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_millis(50)));
+    let mut model = Model::default();
+    let mut seed = 0;
+
+    // Background flushes publish three logs segments (one partition).
+    let flush_bytes = cfg.memtable_flush_bytes as u64;
+    while manifest_ids(d.path(), &logs).len() < 3 {
+        let dup = seed % 3 == 0;
+        ingest_until_grown(&rt, &engine, &mut model, false, 1, &mut seed, dup);
+        assert!(seed < 10_000, "background flushes never published");
+    }
+    // ... and the background merge of them reaches its pause.
+    pause.wait_reached();
+    let inputs = manifest_ids(d.path(), &logs);
+    assert!(inputs.len() >= 3);
+
+    // A spans memtable becomes due; its segment must be published within
+    // 10 s while the merge stays paused.
+    ingest_until_grown(
+        &rt,
+        &engine,
+        &mut model,
+        true,
+        flush_bytes,
+        &mut seed,
+        false,
+    );
+    let published = poll(Duration::from_secs(10), || {
+        (!manifest_ids(d.path(), &spans).is_empty()).then_some(())
+    });
+    assert!(
+        published.is_some(),
+        "no spans segment within 10 s while the background merge was paused"
+    );
+    assert_eq!(
+        manifest_ids(d.path(), &logs),
+        inputs,
+        "the merge is still paused"
+    );
+
+    pause.release();
+    let merged = poll(Duration::from_secs(10), || {
+        let ids = manifest_ids(d.path(), &logs);
+        (!inputs.iter().any(|i| ids.contains(i))).then_some(ids)
+    })
+    .expect("the released merge publishes");
+    fail::remove("compaction-prepared");
+
+    // More rows, duplicates included: the flush worker publishes them.
+    ingest_until_grown(
+        &rt,
+        &engine,
+        &mut model,
+        false,
+        flush_bytes,
+        &mut seed,
+        true,
+    );
+    poll(Duration::from_secs(10), || {
+        let ids = manifest_ids(d.path(), &logs);
+        ids.iter().any(|i| !merged.contains(i)).then_some(())
+    })
+    .expect("further ingest is flushed by the flush worker");
+    model.check(&engine);
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), engine.shutdown())
+            .await
+            .expect("shutdown returns")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), maint)
+            .await
+            .expect("both workers joined by shutdown")
+            .unwrap();
+    });
+    drop(engine);
+    let (engine, info) = reopen_when_unlocked(&rt, &cfg);
+    assert_eq!(info.orphan_files_removed, 0);
+    let report = rt.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    model.check(&engine);
+    rt.block_on(engine.shutdown()).unwrap();
 }
