@@ -1,0 +1,243 @@
+{
+ "base": "s-pr-base-1/segments/bench/logs/0000000000000055.parquet",
+ "new": "s-pr-new-1/segments/bench/logs/0000000000000055.parquet",
+ "file_bytes": [
+  2910426,
+  2880806
+ ],
+ "rows": [
+  2119211,
+  2119211
+ ],
+ "schema_equal": true,
+ "key_value_metadata_equal": true,
+ "created_by": [
+  "vraxelith 0.1.0",
+  "vraxelith 0.1.0"
+ ],
+ "decoded_equal_row_by_row": true,
+ "row_groups": [
+  33,
+  33
+ ],
+ "row_group_rows_equal": true,
+ "encodings_equal": true,
+ "columns": {
+  "timestamp": {
+   "base_compressed": 205557,
+   "new_compressed": 205449,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "observed_timestamp": {
+   "base_compressed": 38439,
+   "new_compressed": 38383,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "service_name": {
+   "base_compressed": 11698,
+   "new_compressed": 11568,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "severity_number": {
+   "base_compressed": 44287,
+   "new_compressed": 44198,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "severity_text": {
+   "base_compressed": 46004,
+   "new_compressed": 45364,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "body": {
+   "base_compressed": 333958,
+   "new_compressed": 333503,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "body_type": {
+   "base_compressed": 9177,
+   "new_compressed": 9141,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "trace_id": {
+   "base_compressed": 494622,
+   "new_compressed": 494775,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "span_id": {
+   "base_compressed": 309249,
+   "new_compressed": 309402,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "flags": {
+   "base_compressed": 9177,
+   "new_compressed": 9141,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "event_name": {
+   "base_compressed": 10340,
+   "new_compressed": 10230,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "attributes.entries.keys": {
+   "base_compressed": 21898,
+   "new_compressed": 21851,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "attributes.entries.values": {
+   "base_compressed": 655064,
+   "new_compressed": 630016,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "attribute_types.entries.keys": {
+   "base_compressed": 13847,
+   "new_compressed": 13775,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "attribute_types.entries.values": {
+   "base_compressed": 13319,
+   "new_compressed": 13247,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "dropped_attributes_count": {
+   "base_compressed": 9177,
+   "new_compressed": 9141,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "resource_attributes.entries.keys": {
+   "base_compressed": 21337,
+   "new_compressed": 21407,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 19
+  },
+  "resource_attributes.entries.values": {
+   "base_compressed": 20684,
+   "new_compressed": 20747,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "resource_attribute_types.entries.keys": {
+   "base_compressed": 12411,
+   "new_compressed": 12267,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "resource_attribute_types.entries.values": {
+   "base_compressed": 12411,
+   "new_compressed": 12267,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "resource_dropped_attributes_count": {
+   "base_compressed": 9177,
+   "new_compressed": 9141,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "resource_schema_url": {
+   "base_compressed": 10340,
+   "new_compressed": 10230,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_name": {
+   "base_compressed": 11413,
+   "new_compressed": 11279,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_version": {
+   "base_compressed": 11413,
+   "new_compressed": 11279,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_attributes.entries.keys": {
+   "base_compressed": 12411,
+   "new_compressed": 12267,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_attributes.entries.values": {
+   "base_compressed": 12411,
+   "new_compressed": 12267,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_attribute_types.entries.keys": {
+   "base_compressed": 12411,
+   "new_compressed": 12267,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_attribute_types.entries.values": {
+   "base_compressed": 12411,
+   "new_compressed": 12267,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  },
+  "scope_dropped_attributes_count": {
+   "base_compressed": 9177,
+   "new_compressed": 9141,
+   "base_pages": 259,
+   "new_pages": 259,
+   "chunks_differing": 18
+  },
+  "scope_schema_url": {
+   "base_compressed": 10340,
+   "new_compressed": 10230,
+   "base_pages": 259,
+   "new_pages": 257,
+   "chunks_differing": 19
+  }
+ },
+ "data_pages": [
+  7770,
+  7742
+ ],
+ "column_chunks_differing": 561,
+ "column_chunks": 990
+}

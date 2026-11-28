@@ -123,7 +123,10 @@ the replacement. Same capture, three alternating fresh-process pairs:
 - **4 large inputs:** the excess fell from 20.2 MB to none, the measured
   peak from 256 to 188 MB, and the time from 1.21 to 1.16 s.
 
-## 4. Recommendation (not applied)
+## 4. Recommendation
+
+Promoted in `de1afdc`, with bytes per row measured over whole-batch
+windows. See `promotion/README.md`.
 
 **Smallest correction supported by the measurements: release on
 refill.**
