@@ -547,6 +547,8 @@ fn refuses_input_out_of_sort_order_at_a_batch_boundary(signal: Signal) {
     // One flush = one segment, even for the large one.
     cfg.memtable_flush_bytes = 1 << 30;
     cfg.memtable_hard_limit_bytes = 2 << 30;
+    // A budget for that flush reserve plus a full-size merge.
+    cfg.maintenance_memory_bytes = cfg.flush_reserve_bytes() + (2 << 30);
     let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
     rt.block_on(async {
         // Three segments in one partition; the second has more rows than
@@ -615,8 +617,10 @@ fn refuses_input_out_of_sort_order_at_a_batch_boundary(signal: Signal) {
             }
             other => panic!("compaction must refuse the unsorted input, got {other:?}"),
         }
-        // Nothing published; the engine stays writable.
+        // Nothing published; the engine stays writable; the refused merge
+        // released its memory reservation.
         assert_eq!(std::fs::read(d.path().join("MANIFEST")).unwrap(), manifest);
+        assert_eq!(engine.stats().maintenance_reserved_bytes, 0);
         let (r, b) = ordered_request(signal, 999, 5);
         model.add(&key, &b);
         engine.ingest("t", r).await.unwrap();
@@ -646,4 +650,56 @@ fn refuses_input_out_of_sort_order_at_a_batch_boundary(signal: Signal) {
     assert!(!tmp.exists());
     assert_eq!(engine.snapshot(&key).segments.len(), 3);
     model.check(&engine);
+}
+
+/// A flush whose estimate exceeds the flush reserve (oversized) takes the
+/// excess from the shared part; one that exceeds the whole maintenance
+/// budget (exclusive) takes all of it. Both save every acknowledged row.
+#[test]
+fn oversized_and_exclusive_flushes_save_every_acknowledged_row() {
+    for exclusive in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        // A tiny flush reserve: 4 x (1 KiB + 8 KiB). Each 20-row request
+        // (about 4 KiB encoded) converts to more than 9 KiB, so each
+        // memtable is oversized.
+        cfg.memtable_flush_bytes = 1 << 10;
+        cfg.max_record_bytes = 8 << 10;
+        if exclusive {
+            // A budget of only the flush reserve.
+            cfg.compaction.enabled = false;
+            cfg.maintenance_memory_bytes = cfg.flush_reserve_bytes();
+        }
+        let key = StreamKey::new("t", Signal::Logs);
+        let mut model = Model::default();
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        rt.block_on(async {
+            for i in 0..3 {
+                let r = synth::logs_request(i, 1, 20, BASE + i * 1_000, 1_000);
+                model.add(&key, &convert_logs(&r, 0).unwrap().batch);
+                engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            }
+            assert!(engine.flush(true).await.unwrap() >= 1);
+        });
+        let s = engine.stats();
+        assert!(
+            s.flush_memory_oversized >= 1,
+            "exclusive={exclusive}: {s:?}"
+        );
+        if exclusive {
+            assert!(s.flush_memory_exclusive >= 1 && s.flush_memory_overshoot_max_bytes > 0);
+        } else {
+            assert_eq!(s.flush_memory_exclusive, 0);
+        }
+        assert_eq!(s.maintenance_reserved_bytes, 0);
+        assert_eq!(s.memtable_bytes, 0, "everything flushed");
+        model.check(&engine);
+        rt.block_on(engine.shutdown()).unwrap();
+        drop(engine);
+        let (engine, info) = rt.block_on(Engine::open(cfg)).unwrap();
+        assert_eq!(info.wal_records_replayed, 0, "rows came from segments");
+        model.check(&engine);
+        assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+    }
 }

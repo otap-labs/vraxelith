@@ -263,8 +263,18 @@ In `PLAN.md` order:
            written. Publication never moves `next_segment_id` backward;
            abandoned ids are gaps; a restart reuses an id only after its
            orphans are removed; a preparation that fails in process removes
-           its own files; exhaustion is refused without wrapping (F37). Memory budgeting, worker scheduling and the 75k A/B
-           remain. No capacity claim changes.
+           its own files; exhaustion is refused without wrapping (F37).
+         - Maintenance memory reservations (F38): one byte budget
+           (`storage.maintenance_memory_bytes`, 1.5 GiB) with a
+           flush-only reserve. A flush reserves before it concatenates and
+           splits; oversized flushes take shared memory, and flushes
+           larger than the budget run alone; none is skipped. Merges
+           account inputs, decoded batches, output batch, writer, hashes
+           and filter; they shrink, are deferred, or are marked unfit and
+           stay readable while other groups merge. Reservations end with
+           preparation, including on errors, and stay with a blocking
+           worker until it finishes. Worker scheduling and the 75k A/B
+           remain. No capacity claim changes; R-28 stays open.
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

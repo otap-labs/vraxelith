@@ -46,6 +46,7 @@ use vraxelith_model::schema::col;
 
 use crate::error::{Error, Result};
 use crate::manifest::{SegmentMeta, StreamKey};
+use crate::memory::{FILTER_BYTES_PER_TRACE, MergeMemory, Part, merge_decoded_estimate};
 use crate::segment::{self, SegmentOptions};
 
 /// Rows per decoded input batch and per output batch (one Parquet row group
@@ -183,11 +184,16 @@ fn next_batch(reader: &mut ParquetRecordBatchReader, path: &Path) -> Result<Opti
     }
 }
 
-fn open_verified(
-    path: &Path,
-    crc: u32,
-    batch_rows: usize,
-) -> Result<(ParquetRecordBatchReader, u64)> {
+/// An input read whole and checked, with its footer's row count and
+/// uncompressed size (parsed only after the CRC check).
+struct Opened {
+    reader: ParquetRecordBatchReader,
+    file_bytes: u64,
+    rows: u64,
+    uncompressed_bytes: u64,
+}
+
+fn open_verified(path: &Path, crc: u32, batch_rows: usize) -> Result<Opened> {
     let bytes = bytes::Bytes::from(std::fs::read(path).map_err(|e| Error::Io {
         path: path.to_path_buf(),
         source: e,
@@ -198,13 +204,29 @@ fn open_verified(
             path.display()
         )));
     }
-    let n = bytes.len() as u64;
-    let reader = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .and_then(|b| b.with_batch_size(batch_rows).build())
-    }))
-    .map_err(|_| Error::Corruption(format!("{}: Parquet decoder panicked", path.display())))??;
-    Ok((reader, n))
+    let file_bytes = bytes.len() as u64;
+    let (reader, rows, uncompressed_bytes) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ParquetRecordBatchReaderBuilder::try_new(bytes).and_then(|b| {
+                let md = b.metadata();
+                let rows = md.file_metadata().num_rows().max(0) as u64;
+                let unc: i64 = md.row_groups().iter().map(|g| g.total_byte_size()).sum();
+                Ok((
+                    b.with_batch_size(batch_rows).build()?,
+                    rows,
+                    unc.max(0) as u64,
+                ))
+            })
+        }))
+        .map_err(|_| {
+            Error::Corruption(format!("{}: Parquet decoder panicked", path.display()))
+        })??;
+    Ok(Opened {
+        reader,
+        file_bytes,
+        rows,
+        uncompressed_bytes,
+    })
 }
 
 fn compact_hashes(h: &mut Vec<u64>) {
@@ -230,16 +252,77 @@ pub fn merge_streaming(
     batch_rows: usize,
     st: &mut StreamStats,
 ) -> Result<SegmentMeta> {
+    merge_streaming_with(
+        dir,
+        rel_dir,
+        id,
+        signal,
+        partition_start,
+        inputs,
+        opts,
+        level,
+        min_seq,
+        max_seq,
+        batch_rows,
+        st,
+        None,
+    )
+}
+
+/// `merge_streaming`, with its memory counted against a maintenance memory
+/// reservation (`mem`). The compressed inputs are counted by the caller
+/// before this reads them. After every input's CRC is checked, the
+/// footers give the decoded estimate; each output batch is a checkpoint
+/// (measured decoded batches, output batch, writer, sort keys, indices);
+/// trace-id hashes are reserved before their vector grows, and the trace
+/// filter before it is built. A failed reservation abandons the merge with
+/// `Error::ResourceExhausted` and `mem.abandoned` set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_streaming_with(
+    dir: &Path,
+    rel_dir: &str,
+    id: u64,
+    signal: Signal,
+    partition_start: i64,
+    inputs: &[(PathBuf, u32)],
+    opts: &SegmentOptions,
+    level: u32,
+    min_seq: u64,
+    max_seq: u64,
+    batch_rows: usize,
+    st: &mut StreamStats,
+    mut mem: Option<&mut MergeMemory>,
+) -> Result<SegmentMeta> {
     let schema = signal.schema();
     let conv = sort_converter(signal)?;
     let has_trace_ids = schema.index_of(col::TRACE_ID).is_ok();
     let time_col = signal.time_column();
 
+    // Every input is read and CRC-checked before any footer is parsed or
+    // anything is decoded.
+    let mut opened = Vec::with_capacity(inputs.len());
+    for (p, crc) in inputs {
+        let o = timed(&mut st.crc_read_s, || open_verified(p, *crc, batch_rows))?;
+        st.input_file_bytes_held += o.file_bytes;
+        opened.push(o);
+    }
+    if let Some(m) = mem.as_deref_mut() {
+        let footer_bpr = opened
+            .iter()
+            .map(|o| o.uncompressed_bytes / o.rows.max(1))
+            .max()
+            .unwrap_or(0);
+        let bpr = footer_bpr.max(m.bytes_per_row_floor);
+        m.set(
+            Part::Decoded,
+            merge_decoded_estimate(inputs.len(), batch_rows, bpr),
+        )?;
+    }
+
     let mut held: Vec<RecordBatch> = Vec::new();
     let mut cursors: Vec<Cursor> = Vec::with_capacity(inputs.len());
-    for (p, crc) in inputs {
-        let (mut reader, n) = timed(&mut st.crc_read_s, || open_verified(p, *crc, batch_rows))?;
-        st.input_file_bytes_held += n;
+    for (o, (p, _)) in opened.into_iter().zip(inputs) {
+        let mut reader = o.reader;
         let first = timed(&mut st.decode_s, || next_batch(&mut reader, p))?;
         let mut c = Cursor {
             reader,
@@ -292,9 +375,8 @@ pub fn merge_streaming(
             let dt = t.elapsed().as_secs_f64();
             st.interleave_s += dt;
             *other += dt;
-            st.max_output_batch_arrow_bytes = st
-                .max_output_batch_arrow_bytes
-                .max(out.get_array_memory_size() as u64);
+            let out_bytes = out.get_array_memory_size() as u64;
+            st.max_output_batch_arrow_bytes = st.max_output_batch_arrow_bytes.max(out_bytes);
             let ts = out
                 .column_by_name(time_col)
                 .ok_or_else(|| Error::InvalidArgument("missing time column".into()))?
@@ -306,6 +388,15 @@ pub fn merge_streaming(
             if has_trace_ids {
                 let t = Instant::now();
                 if let Some(c) = out.column_by_name(col::TRACE_ID) {
+                    // Reserve before the vector grows (exact: 8 bytes each).
+                    let need = hashes.len() + c.len();
+                    if need > hashes.capacity() {
+                        let cap = need.max(hashes.capacity() * 2);
+                        if let Some(m) = mem.as_deref_mut() {
+                            m.set(Part::Hashes, cap as u64 * 8)?;
+                        }
+                        hashes.reserve_exact(cap - hashes.len());
+                    }
                     hashes.extend(
                         c.as_string::<i32>()
                             .iter()
@@ -331,6 +422,21 @@ pub fn merge_streaming(
             st.max_writer_in_progress_bytes = st
                 .max_writer_in_progress_bytes
                 .max(aw.in_progress_size() as u64);
+            if let Some(m) = mem.as_deref_mut() {
+                // Checkpoint (and abandon point): what the decoded part
+                // holds now.
+                let keys: u64 = cursors
+                    .iter()
+                    .filter_map(|c| c.keys.as_ref())
+                    .map(|k| k.size() as u64)
+                    .sum();
+                let decoded = held_bytes
+                    + out_bytes
+                    + aw.in_progress_size() as u64
+                    + keys
+                    + (idx.capacity() * std::mem::size_of::<(usize, usize)>()) as u64;
+                m.checkpoint(decoded, out_bytes, out.num_rows())?;
+            }
             drop(out);
             idx.clear();
             // Keep only each cursor's current batch.
@@ -415,6 +521,9 @@ pub fn merge_streaming(
     let (trace_filter_path, trace_filter_crc32c) = if hashes.is_empty() {
         (None, None)
     } else {
+        if let Some(m) = mem {
+            m.set(Part::Filter, hashes.len() as u64 * FILTER_BYTES_PER_TRACE)?;
+        }
         let bytes = segment::trace_filter_from_hashes(&hashes)?;
         drop(hashes);
         let frel = format!("{rel_dir}/{id:016}.tfilter");

@@ -16,6 +16,7 @@
 mod engine;
 mod error;
 pub mod manifest;
+pub(crate) mod memory;
 pub mod payload;
 pub mod segment;
 #[doc(hidden)]

@@ -303,6 +303,8 @@ fn segment_write_fault_fails_the_flush_before_publication(action: &str, errno: i
             Err(e) => assert!(e.to_string().contains(&os_error), "{action}: {e}"),
             Ok(n) => panic!("{action}: flush must fail with {os_error:?}, wrote {n} segments"),
         }
+        // The failed preparation released its memory reservation.
+        assert_eq!(engine.stats().maintenance_reserved_bytes, 0, "{action}");
         before
     });
     // Nothing was published: same live segments, same flush checkpoint.
@@ -2075,6 +2077,15 @@ fn retained_engine_after_runtime_shutdown_cannot_collide_with_an_orphaned_writer
     // Runtime A goes away: its tasks are dropped, the paused blocking
     // writer is not (bounded wait, then return).
     rt_a.shutdown_timeout(Duration::from_millis(500));
+    // The orphaned worker still holds the merge's memory reservation, at
+    // least the compressed inputs it holds whole.
+    let inputs: u64 = Manifest::load(d.path())
+        .unwrap()
+        .unwrap()
+        .all_segments()
+        .map(|s| s.file_bytes)
+        .sum();
+    assert!(engine.stats().maintenance_reserved_bytes >= inputs);
 
     // The retained engine, from runtime B.
     let e = engine.clone();
@@ -2104,6 +2115,12 @@ fn retained_engine_after_runtime_shutdown_cannot_collide_with_an_orphaned_writer
             "a flush published {n} segment(s) while an orphaned compaction writer \
              could still write"
         ),
+    }
+    // The reservation is released when the worker finishes, not before.
+    let t = Instant::now();
+    while engine.stats().maintenance_reserved_bytes > 0 {
+        assert!(t.elapsed() < Duration::from_secs(10), "reservation kept");
+        std::thread::sleep(Duration::from_millis(10));
     }
     let _ = rt_b.block_on(engine.shutdown());
     drop(engine);
@@ -2358,4 +2375,71 @@ fn an_ambiguous_manifest_store_leaves_potentially_referenced_output_in_place() {
         model.check(&engine);
         rt.block_on(engine.shutdown()).unwrap();
     }
+}
+
+/// Maintenance memory is reserved before preparation work starts and
+/// released when preparation ends, before publication. A flush holds at
+/// least its estimate (4 x the memtable's accounted bytes) before the
+/// memtable is concatenated and split (`flush-before-split`); a merge holds
+/// at least its compressed inputs before writing (`compaction-before-write`).
+/// At `flush-prepared` and `compaction-prepared` (files synced, nothing
+/// published) nothing is reserved.
+#[test]
+fn maintenance_memory_is_reserved_before_preparation_and_released_before_publication() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path());
+    let mut model = Model::default();
+    let rt_b = rt();
+    let (engine, _) = rt_b.block_on(Engine::open(cfg.clone())).unwrap();
+    three_segments_and_a_memtable(&rt_b, &engine, &mut model);
+    let inputs: u64 = Manifest::load(d.path())
+        .unwrap()
+        .unwrap()
+        .all_segments()
+        .map(|s| s.file_bytes)
+        .sum();
+    let memtable = engine.stats().memtable_bytes;
+    assert!(memtable > 0);
+
+    let rt_a = rt();
+    for (start, prepared, merge) in [
+        ("flush-before-split", "flush-prepared", false),
+        ("compaction-before-write", "compaction-prepared", true),
+    ] {
+        let at_start = Pause::first_hit(start);
+        let at_prepared = Pause::first_hit(prepared);
+        let e = engine.clone();
+        let task = rt_a.spawn(async move {
+            if merge {
+                e.compact().await.map(|_| ())
+            } else {
+                e.flush(true).await.map(|_| ())
+            }
+        });
+        at_start.wait_reached();
+        let reserved = engine.stats().maintenance_reserved_bytes;
+        let floor = if merge { inputs } else { 4 * memtable };
+        assert!(reserved >= floor, "{start}: {reserved} < {floor}");
+        at_start.release();
+        at_prepared.wait_reached();
+        let version = Manifest::load(d.path()).unwrap().unwrap().version;
+        assert_eq!(
+            engine.stats().maintenance_reserved_bytes,
+            0,
+            "{prepared}: released before publication"
+        );
+        at_prepared.release();
+        rt_a.block_on(task).unwrap().unwrap();
+        fail::remove(start);
+        fail::remove(prepared);
+        assert!(Manifest::load(d.path()).unwrap().unwrap().version > version);
+        assert_eq!(engine.stats().maintenance_reserved_bytes, 0);
+    }
+    let s = engine.stats();
+    assert!(s.compactions >= 1 && s.maintenance_reserved_peak_bytes >= inputs);
+    model.check(&engine);
+    let report = rt_b.block_on(engine.verify()).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    rt_b.block_on(engine.shutdown()).unwrap();
 }

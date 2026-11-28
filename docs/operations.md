@@ -121,6 +121,7 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.memtable_hard_limit_bytes` | 1 GiB | Above this, ingestion returns retryable `UNAVAILABLE`/503 |
 | `storage.partition_duration` | `1h` | Time partition size for segments |
 | `storage.compaction*` | - | Size-tiered compaction within partitions |
+| `storage.maintenance_memory_bytes` | 1.5 GiB | Byte budget for flush and merge preparation. A part, the flush reserve (4 x (`memtable_flush_bytes` + max record size)), only flushes take; merges use the rest, shrinking or waiting for a later round when it is short. Startup refuses a budget below the flush reserve plus a minimum merge (`compaction_max_input_bytes` plus two 4K-row inputs). It counts reservations and checkpointed measurements, not RSS. See (3) |
 | `storage.compaction_malloc_trim` | `true` | After a compaction round that merged, flush anything that became due, then return free allocator memory to the OS (`malloc_trim`). Linux with glibc only; ignored elsewhere. See (2) |
 
 1. `always`: fsync before acknowledging. `interval`: acknowledge after
@@ -132,6 +133,16 @@ defaults are in the Default column ("-" = none listed). An example file is
    5 GB after load; with it, about 1 GB between rounds and 0.4-0.5 GB idle,
    for about 2% CPU (`bench-results/2026-11-23-trim-streaming-50k/`). It
    does not cap memory inside a compaction round (RISKS R-28).
+3. Reservations are claims taken before allocating; their sum never
+   exceeds the budget. Allocations are measured at checkpoints and can
+   exceed reservations between them; the excess is reported
+   (`vraxelith_engine_*_overshoot*`). A flush larger than the reserve takes
+   memory from the merge part, and one larger than the whole budget runs
+   alone (`flush_memory_exclusive`); flushes are never skipped. A merge
+   group that cannot fit even in its smallest form stays unmerged and
+   queryable (`compaction_unfit_groups`, with a warning) until a segment
+   joins or leaves it. Allocator overhead and RSS are not bounded (RISKS
+   R-28).
 
 ### `query`, `retention`, `logging`
 
@@ -260,7 +271,10 @@ one JSON object per row, keyed by column name.
 * engine gauges (`vraxelith_engine_*`): ingested/rejected rows, memtable
   bytes, segments, WAL segments, compactions, `malloc_trims` and
   `malloc_trim_micros` (count and total duration of the trims after
-  compaction), `vraxelith_engine_fatal`;
+  compaction), maintenance memory (`maintenance_reserved_bytes`, its peak,
+  flush and merge overshoot counters, `merge_memory_abandons`,
+  `merge_memory_deferred`, `compaction_unfit_groups`),
+  `vraxelith_engine_fatal`;
 * ingest request counters by transport/signal/outcome;
 * latency summaries;
 * auth failures.

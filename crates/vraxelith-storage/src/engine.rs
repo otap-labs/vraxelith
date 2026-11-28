@@ -66,6 +66,10 @@ pub struct EngineConfig {
     pub compaction: CompactionOptions,
     /// Retention per signal; `None` keeps data forever.
     pub retention: HashMap<Signal, Duration>,
+    /// Byte budget for flush and merge preparation (reservations, see
+    /// `flush_reserve_bytes`). Must hold the flush reserve plus a minimum
+    /// merge.
+    pub maintenance_memory_bytes: u64,
 }
 
 impl EngineConfig {
@@ -82,7 +86,33 @@ impl EngineConfig {
             segment: SegmentOptions::default(),
             compaction: CompactionOptions::default(),
             retention: HashMap::new(),
+            maintenance_memory_bytes: 3 << 29,
         }
+    }
+
+    /// The part of `maintenance_memory_bytes` only flushes may take: the
+    /// flush estimate for the largest regular memtable (a memtable freezes
+    /// at `memtable_flush_bytes`, and one more record can pass it).
+    pub fn flush_reserve_bytes(&self) -> u64 {
+        crate::memory::flush_estimate(
+            self.memtable_flush_bytes as u64 + self.max_record_bytes as u64,
+        )
+    }
+
+    /// The smallest merge the budget must fit beside the flush reserve:
+    /// `compaction.max_input_bytes` of compressed inputs held whole, two
+    /// inputs and an output batch of the minimum batch rows, at the default
+    /// bytes per row.
+    pub fn min_merge_bytes(&self) -> u64 {
+        if !self.compaction.enabled {
+            return 0;
+        }
+        self.compaction.max_input_bytes
+            + crate::memory::merge_decoded_estimate(
+                2,
+                crate::memory::MIN_MERGE_BATCH_ROWS,
+                crate::memory::DEFAULT_BYTES_PER_ROW,
+            )
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -103,6 +133,23 @@ impl EngineConfig {
         }
         if !(1..=22).contains(&self.segment.zstd_level) {
             return Err(Error::Config("segment.zstd_level must be in 1..=22".into()));
+        }
+        let (budget, reserve, merge) = (
+            self.maintenance_memory_bytes,
+            self.flush_reserve_bytes(),
+            self.min_merge_bytes(),
+        );
+        if budget / 1024 > u32::MAX as u64 {
+            return Err(Error::Config(
+                "maintenance_memory_bytes must be below 4 TiB".into(),
+            ));
+        }
+        if budget < reserve.saturating_add(merge) {
+            return Err(Error::Config(format!(
+                "maintenance_memory_bytes ({budget}) must be >= the flush reserve \
+                 ({reserve}: 4 x (memtable_flush_bytes + max_record_bytes)) plus a minimum \
+                 merge ({merge}: compaction.max_input_bytes plus two 4K-row inputs)"
+            )));
         }
         Ok(())
     }
@@ -433,6 +480,39 @@ pub struct EngineStats {
     pub wal_segments: u64,
     pub wal_committed_seq: u64,
     pub manifest_version: u64,
+    /// Maintenance memory (`EngineConfig::maintenance_memory_bytes`):
+    /// reservations are claims taken before allocating, and their sum never
+    /// exceeds the budget; measured allocations are sampled at checkpoints
+    /// and can exceed reservations between them (overshoot). Neither bounds
+    /// RSS (R-28).
+    pub maintenance_memory_budget_bytes: u64,
+    pub maintenance_flush_reserve_bytes: u64,
+    /// Reserved now, and the largest sum of reservations so far.
+    pub maintenance_reserved_bytes: u64,
+    pub maintenance_reserved_peak_bytes: u64,
+    /// Largest measured allocation of one flush or merge at a checkpoint.
+    pub maintenance_measured_peak_bytes: u64,
+    /// Flushes that needed more than the flush reserve, and those that
+    /// needed more than the whole budget (run alone, exclusive mode).
+    pub flush_memory_oversized: u64,
+    pub flush_memory_exclusive: u64,
+    /// Flush checkpoints that measured more than the flush held, and the
+    /// largest excess (exclusive mode counts its unreserved excess too).
+    pub flush_memory_overshoots: u64,
+    pub flush_memory_overshoot_max_bytes: u64,
+    /// Merges abandoned for memory (then retried smaller), or for a flush
+    /// waiting for memory; merges deferred because memory was not free.
+    pub merge_memory_abandons: u64,
+    pub merge_flush_priority_abandons: u64,
+    pub merge_memory_deferred: u64,
+    /// Merge checkpoints that measured more than the merge held, the
+    /// largest excess, and those whose excess was larger than the output
+    /// batch measured at the same checkpoint.
+    pub merge_memory_overshoots: u64,
+    pub merge_memory_overshoot_max_bytes: u64,
+    pub merge_memory_overshoots_above_output_batch: u64,
+    /// Compaction groups whose smallest merge cannot fit the merge share.
+    pub compaction_unfit_groups: u64,
     pub fatal: Option<String>,
 }
 
@@ -482,6 +562,11 @@ pub struct Engine {
     counters: Counters,
     /// Ids for prepared segment files.
     segment_ids: SegmentIds,
+    /// Byte budget for flush and merge preparation.
+    memory: Arc<crate::memory::MaintenanceMemory>,
+    /// Merge groups whose smallest form does not fit the merge share, keyed
+    /// by every segment of the group; skipped until the group changes.
+    unfit_merges: Mutex<HashSet<GroupKey>>,
     /// The data-directory lock. Declared after `wal`, so the WAL writer
     /// thread is joined before the engine's lease is released.
     lease: DirLease,
@@ -616,6 +701,10 @@ impl Engine {
         }
         info.manifest_version = manifest.version;
 
+        let memory = crate::memory::MaintenanceMemory::new(
+            cfg.maintenance_memory_bytes,
+            cfg.flush_reserve_bytes(),
+        );
         let engine = Arc::new_cyclic(|this| Engine {
             this: this.clone(),
             manifest_version: AtomicU64::new(manifest.version),
@@ -627,6 +716,8 @@ impl Engine {
                 mem_bytes: 0,
             }),
             segment_ids: SegmentIds::new(&manifest),
+            memory,
+            unfit_merges: Mutex::new(HashSet::new()),
             manifest: tokio::sync::Mutex::new(manifest),
             ingest_order: tokio::sync::Mutex::new(()),
             fatal: Mutex::new(None),
@@ -1013,10 +1104,18 @@ impl Engine {
     }
 
     /// Preparation of a flush: once the memtable's WAL records are durable,
-    /// split it by partition, reserve one id per partition, then write and
-    /// sync the segment files (and trace filters). Changes neither the manifest nor in-memory state: the
-    /// rows stay visible in the memtable, and the files are orphans until
+    /// reserve maintenance memory for it, split it by partition, reserve one
+    /// id per partition, then write and sync the segment files (and trace
+    /// filters). Changes neither the manifest nor in-memory state: the rows
+    /// stay visible in the memtable, and the files are orphans until
     /// published. `None` for an empty memtable.
+    ///
+    /// The memory reservation is taken before the memtable is concatenated
+    /// and split, travels with the work into each blocking worker, and is
+    /// released when the files are written or the preparation fails, so
+    /// before publication. A worker that outlives this future keeps it
+    /// until it finishes. An oversized flush still runs (its rows exist only
+    /// in memory and the WAL): see `MaintenanceMemory::reserve_flush`.
     async fn prepare_flush(
         &self,
         key: &StreamKey,
@@ -1035,22 +1134,50 @@ impl Engine {
         let dir = self.cfg.data_dir.clone();
         let opts = self.cfg.segment.clone();
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
+        // Scheduling is serialized: no merge is preparing, so this does not
+        // wait (the shared part can be held only by the blocking worker of an
+        // owned operation whose runtime went away, which made the engine
+        // fatal and refuses this flush first).
+        let res = self
+            .memory
+            .reserve_flush(crate::memory::flush_estimate(mt.bytes as u64))
+            .await;
         let mt2 = mt.clone();
-        let parts = tokio::task::spawn_blocking(move || {
-            let batches: Vec<RecordBatch> = mt2.entries.iter().map(|(_, b)| b.clone()).collect();
-            let all = segment::concat(signal, &batches)?;
-            segment::split_by_partition(signal, &all, partition_ns)
-        })
+        let (parts, res) = tokio::task::spawn_blocking(
+            move || -> Result<(BTreeMap<i64, RecordBatch>, crate::memory::Reservation)> {
+                let mut res = res;
+                crate::failpoint!("flush-before-split");
+                let batches: Vec<RecordBatch> =
+                    mt2.entries.iter().map(|(_, b)| b.clone()).collect();
+                let all = segment::concat(signal, &batches)?;
+                let parts = segment::split_by_partition(signal, &all, partition_ns)?;
+                // One partition shares the concatenated buffers.
+                let copies: usize = if parts.len() > 1 {
+                    parts.values().map(segment::batch_bytes).sum()
+                } else {
+                    0
+                };
+                res.flush_checkpoint((segment::batch_bytes(&all) + copies) as u64);
+                Ok((parts, res))
+            },
+        )
         .await
         .map_err(|e| Error::Fatal(format!("flush task panicked: {e}")))??;
         let ids = self.reserve_segment_ids(parts.len() as u64)?;
         let lease = self.lease.clone();
         let mut metas = tokio::task::spawn_blocking(move || -> Result<Vec<SegmentMeta>> {
             let _lease = lease;
-            let write = || -> Result<Vec<SegmentMeta>> {
+            let mut res = res;
+            let sizes: Vec<u64> = parts
+                .values()
+                .map(|b| segment::batch_bytes(b) as u64)
+                .collect();
+            let write = |res: &mut crate::memory::Reservation| -> Result<Vec<SegmentMeta>> {
                 create_dir_durable(&dir.join(&rel_dir))?;
                 let mut out = Vec::new();
-                for (id, (partition_start, part)) in ids.clone().zip(parts) {
+                for (i, (id, (partition_start, part))) in ids.clone().zip(parts).enumerate() {
+                    // Partitions not yet written, plus this one's sorted copy.
+                    let pending: u64 = sizes[i..].iter().sum();
                     out.push(write_segment(
                         &dir,
                         &rel_dir,
@@ -1062,13 +1189,20 @@ impl Engine {
                         0,
                         min_seq,
                         max_seq,
-                        &mut |_| {},
+                        &mut |phase| {
+                            if let MergePhase::Sorted(b) = phase {
+                                res.flush_checkpoint(pending + segment::batch_bytes(b) as u64);
+                            }
+                        },
                     )?);
                 }
                 Ok(out)
             };
-            let out = write().inspect_err(|_| remove_unpublished(&dir, &rel_dir, ids))?;
-            // Files written and synced; nothing published yet.
+            let out = write(&mut res);
+            // Preparation has ended: its copies are freed.
+            drop(res);
+            let out = out.inspect_err(|_| remove_unpublished(&dir, &rel_dir, ids))?;
+            // Files written and synced, memory released; nothing published.
             crate::failpoint!("flush-prepared");
             Ok(out)
         })
@@ -1198,8 +1332,12 @@ impl Engine {
     /// With `yield_to_flush` (background maintenance), stop before starting
     /// another merge once at least one merge has published and a flush is due
     /// (`flush_due`): the caller flushes, then calls again. Every call that
-    /// finds an eligible group completes at least one merge, so compaction
-    /// keeps making progress however often flushes become due.
+    /// finds an eligible group that fits the merge memory share completes at
+    /// least one merge, so compaction keeps making progress however often
+    /// flushes become due. A group whose merge is deferred (memory not free
+    /// now) is skipped for the rest of the round; one whose smallest form
+    /// cannot fit the share is marked unfit and skipped until it changes.
+    /// Other groups keep merging either way.
     async fn compact_round(&self, yield_to_flush: bool) -> Result<CompactionRound> {
         let mut round = CompactionRound::default();
         if !self.cfg.compaction.enabled {
@@ -1207,25 +1345,45 @@ impl Engine {
         }
         let mut manifest = self.manifest.lock().await;
         self.check_not_fatal()?;
+        self.forget_changed_unfit_groups();
+        let mut skip: HashSet<GroupKey> = HashSet::new();
         loop {
-            let Some((key, inputs)) = self.pick_compaction() else {
+            let Some((group, key, inputs)) = self.pick_compaction(&skip) else {
                 break;
             };
             if yield_to_flush && round.merges > 0 && self.flush_due() {
                 round.yielded = true;
                 break;
             }
-            self.merge(&mut manifest, &key, inputs).await?;
-            round.merges += 1;
+            match self.merge(&mut manifest, &key, inputs).await? {
+                MergeOutcome::Merged => round.merges += 1,
+                MergeOutcome::Deferred => {
+                    skip.insert(group);
+                }
+                MergeOutcome::Unfit { needed, share } => {
+                    tracing::warn!(
+                        stream = %key,
+                        segments = group.3.len(),
+                        needed_bytes = needed,
+                        merge_share_bytes = share,
+                        "compaction group cannot fit the maintenance memory budget; \
+                         its segments stay unmerged (and queryable) until the group changes"
+                    );
+                    self.unfit_merges.lock().insert(group.clone());
+                    skip.insert(group);
+                }
+            }
         }
         Ok(round)
     }
 
-    fn pick_compaction(&self) -> Option<(StreamKey, Vec<Arc<SegmentHandle>>)> {
+    /// Every compaction group now: (stream, partition, level) and its
+    /// segments, sorted by id.
+    fn compaction_groups(&self) -> Vec<(GroupKey, StreamKey, Vec<Arc<SegmentHandle>>)> {
         let st = self.state.read();
-        let opts = &self.cfg.compaction;
         let mut keys: Vec<&StreamKey> = st.segments.keys().collect();
         keys.sort();
+        let mut out = Vec::new();
         for key in keys {
             let mut groups: BTreeMap<(i64, u32), Vec<Arc<SegmentHandle>>> = BTreeMap::new();
             for s in &st.segments[key] {
@@ -1234,53 +1392,152 @@ impl Engine {
                     .or_default()
                     .push(s.clone());
             }
-            for (_, mut g) in groups {
-                if g.len() < opts.min_segments {
-                    continue;
-                }
+            for ((partition, level), mut g) in groups {
                 g.sort_by_key(|s| s.meta.id);
-                let mut chosen = Vec::new();
-                let mut bytes = 0;
-                for s in g {
-                    if !chosen.is_empty() && bytes + s.meta.file_bytes > opts.max_input_bytes {
-                        break;
-                    }
-                    bytes += s.meta.file_bytes;
-                    chosen.push(s);
+                let ids = g.iter().map(|s| s.meta.id).collect();
+                out.push(((key.clone(), partition, level, ids), key.clone(), g));
+            }
+        }
+        out
+    }
+
+    /// Unfit groups that no longer exist as they were (a segment joined or
+    /// left) are evaluated again.
+    fn forget_changed_unfit_groups(&self) {
+        let mut unfit = self.unfit_merges.lock();
+        if unfit.is_empty() {
+            return;
+        }
+        let now: HashSet<GroupKey> = self.compaction_groups().into_iter().map(|g| g.0).collect();
+        unfit.retain(|g| now.contains(g));
+    }
+
+    /// The first eligible group not in `skip` and not unfit, and the inputs
+    /// to merge from it (a prefix by id within `max_input_bytes`).
+    fn pick_compaction(
+        &self,
+        skip: &HashSet<GroupKey>,
+    ) -> Option<(GroupKey, StreamKey, Vec<Arc<SegmentHandle>>)> {
+        let opts = &self.cfg.compaction;
+        let unfit = self.unfit_merges.lock().clone();
+        for (group, key, g) in self.compaction_groups() {
+            if g.len() < opts.min_segments || skip.contains(&group) || unfit.contains(&group) {
+                continue;
+            }
+            let mut chosen = Vec::new();
+            let mut bytes = 0;
+            for s in g {
+                if !chosen.is_empty() && bytes + s.meta.file_bytes > opts.max_input_bytes {
+                    break;
                 }
-                if chosen.len() >= 2 {
-                    return Some((key.clone(), chosen));
-                }
+                bytes += s.meta.file_bytes;
+                chosen.push(s);
+            }
+            if chosen.len() >= 2 {
+                return Some((group, key, chosen));
             }
         }
         None
     }
 
-    /// One merge: prepare the output file, then publish it. Both run under
-    /// the caller's manifest lock (serialized).
+    /// One merge: reserve memory for it, prepare the output file, then
+    /// publish it. All under the caller's manifest lock (serialized).
+    ///
+    /// Memory (docs/design/concurrent-flush-compaction.md, section 7): the
+    /// merge is admitted by estimate (exact compressed input bytes plus the
+    /// decoded estimate at the signal's bytes per row), shrinking first its
+    /// batch rows (down to `MIN_MERGE_BATCH_ROWS`), then its inputs (down to
+    /// two, a prefix by id), until the estimate fits the merge share. It
+    /// never waits for memory: if the bytes are not free now, it is
+    /// deferred. If preparation abandons (a checkpoint could not top up),
+    /// the next attempt shrinks the same way. A group whose smallest form
+    /// cannot fit the share is unfit; its inputs stay live and readable.
     async fn merge(
         &self,
         manifest: &mut Manifest,
         key: &StreamKey,
-        inputs: Vec<Arc<SegmentHandle>>,
-    ) -> Result<()> {
-        let p = self.prepare_merge(key, inputs).await?;
-        self.publish_merge(manifest, p).await
+        mut inputs: Vec<Arc<SegmentHandle>>,
+    ) -> Result<MergeOutcome> {
+        use crate::memory::{Abandon, MIN_MERGE_BATCH_ROWS, merge_decoded_estimate};
+        let share = self.memory.merge_share_bytes();
+        let mut batch_rows = crate::stream_merge::BATCH_ROWS;
+        let shrink = |inputs: &mut Vec<Arc<SegmentHandle>>, batch_rows: &mut usize| {
+            if *batch_rows > MIN_MERGE_BATCH_ROWS {
+                *batch_rows = (*batch_rows / 2).max(MIN_MERGE_BATCH_ROWS);
+                true
+            } else if inputs.len() > 2 {
+                inputs.pop();
+                true
+            } else {
+                false
+            }
+        };
+        loop {
+            let bpr = self.memory.bytes_per_row(key.signal());
+            let estimate = |inputs: &[Arc<SegmentHandle>], rows| {
+                inputs.iter().map(|s| s.meta.file_bytes).sum::<u64>()
+                    + merge_decoded_estimate(inputs.len(), rows, bpr)
+            };
+            let mut needed = estimate(&inputs, batch_rows);
+            while needed > share {
+                if !shrink(&mut inputs, &mut batch_rows) {
+                    return Ok(MergeOutcome::Unfit { needed, share });
+                }
+                needed = estimate(&inputs, batch_rows);
+            }
+            let Some(res) = self.memory.try_reserve_merge(needed) else {
+                self.memory.note_merge_deferred();
+                return Ok(MergeOutcome::Deferred);
+            };
+            match self
+                .prepare_merge(key, inputs.clone(), batch_rows, res)
+                .await?
+            {
+                Ok(p) => {
+                    self.publish_merge(manifest, p).await?;
+                    return Ok(MergeOutcome::Merged);
+                }
+                Err(Abandon::FlushPriority) => return Ok(MergeOutcome::Deferred),
+                Err(Abandon::Memory { needed }) => {
+                    if !shrink(&mut inputs, &mut batch_rows) {
+                        return Ok(if needed > share {
+                            MergeOutcome::Unfit { needed, share }
+                        } else {
+                            self.memory.note_merge_deferred();
+                            MergeOutcome::Deferred
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Preparation of a merge: reserve an id, then read, check and merge the
-    /// inputs into one segment file (and trace filter), written and synced.
-    /// Changes neither the manifest nor in-memory state: the inputs stay
-    /// visible, and the output is an orphan until published.
+    /// inputs into one segment file (and trace filter), written and synced,
+    /// with `batch_rows` rows per batch and row group, counting its memory
+    /// against `res` (which covers the compressed inputs and the decoded
+    /// estimate). Changes neither the manifest nor in-memory state: the
+    /// inputs stay visible, and the output is an orphan until published.
+    ///
+    /// `res` moves into the blocking worker and is released when the worker
+    /// ends (written, failed or abandoned), so before publication, and not
+    /// before the worker has dropped what it covers. `Ok(Err(_))`: the merge
+    /// abandoned for memory; its partial output is removed.
     async fn prepare_merge(
         &self,
         key: &StreamKey,
         inputs: Vec<Arc<SegmentHandle>>,
-    ) -> Result<PreparedMerge> {
+        batch_rows: usize,
+        res: crate::memory::Reservation,
+    ) -> Result<std::result::Result<PreparedMerge, crate::memory::Abandon>> {
         let id = self.reserve_segment_ids(1)?.start;
         let signal = key.signal();
         let dir = self.cfg.data_dir.clone();
-        let opts = self.cfg.segment.clone();
+        let mut opts = self.cfg.segment.clone();
+        opts.max_row_group_rows = opts.max_row_group_rows.min(batch_rows);
+        let input_bytes: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
+        let bpr = self.memory.bytes_per_row(signal);
+        let decoded_estimate = res.bytes().saturating_sub(input_bytes);
         let rel_dir = format!("{SEGMENTS_DIR}/{}/{}", key.tenant, signal.table_name());
         let partition_start = inputs[0].meta.partition_start;
         let level = inputs.iter().map(|s| s.meta.level).max().unwrap_or(0) + 1;
@@ -1291,9 +1548,12 @@ impl Engine {
             .map(|s| (s.path.clone(), s.meta.file_crc32c))
             .collect();
         let lease = self.lease.clone();
-        let mut meta = tokio::task::spawn_blocking(move || -> Result<SegmentMeta> {
+        let memory = self.memory.clone();
+        let (r, abandoned) = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let meta = merge_segment_files(
+            let mut mm = crate::memory::MergeMemory::new(res, input_bytes, decoded_estimate, bpr);
+            let mut st = crate::stream_merge::StreamStats::default();
+            let r = crate::stream_merge::merge_streaming_with(
                 &dir,
                 &rel_dir,
                 id,
@@ -1304,21 +1564,36 @@ impl Engine {
                 level,
                 min_seq,
                 max_seq,
-                &mut |_| {},
-            )
-            .inspect_err(|_| remove_unpublished(&dir, &rel_dir, id..id + 1))?;
-            // File written and synced; nothing published yet.
-            crate::failpoint!("compaction-prepared");
-            Ok(meta)
+                batch_rows,
+                &mut st,
+                Some(&mut mm),
+            );
+            memory.set_bytes_per_row(signal, mm.measured_bytes_per_row);
+            let abandoned = mm.abandoned;
+            // Preparation has ended: the merge's buffers are freed.
+            drop(mm);
+            let r = r.inspect_err(|_| remove_unpublished(&dir, &rel_dir, id..id + 1));
+            if r.is_ok() {
+                // File written and synced, memory released; nothing
+                // published yet.
+                crate::failpoint!("compaction-prepared");
+            }
+            Ok::<_, Error>((r, abandoned))
         })
         .await
         .map_err(|e| Error::Fatal(format!("compaction task panicked: {e}")))??;
+        let mut meta = match (r, abandoned) {
+            (Ok(meta), _) => meta,
+            (Err(_), Some(a)) => return Ok(Err(a)),
+            (Err(e), None) => return Err(e),
+        };
         meta.stream = key.clone();
-        Ok(PreparedMerge {
+        meta.created_ms = now_ms();
+        Ok(Ok(PreparedMerge {
             key: key.clone(),
             inputs,
             meta,
-        })
+        }))
     }
 
     /// Publication of a prepared merge: replace its inputs with the output
@@ -1550,6 +1825,7 @@ impl Engine {
 
     pub fn stats(&self) -> EngineStats {
         let c = &self.counters;
+        let m = self.memory.stats();
         let st = self.state.read();
         let segs = st.segments.values().flatten();
         let (mut n, mut bytes, mut rows) = (0u64, 0u64, 0u64);
@@ -1581,6 +1857,22 @@ impl Engine {
             wal_segments: self.wal.segment_count() as u64,
             wal_committed_seq: self.wal.committed_seq(),
             manifest_version: self.manifest_version.load(Ordering::SeqCst),
+            maintenance_memory_budget_bytes: m.budget_bytes,
+            maintenance_flush_reserve_bytes: m.flush_reserve_bytes,
+            maintenance_reserved_bytes: m.reserved_bytes,
+            maintenance_reserved_peak_bytes: m.reserved_peak_bytes,
+            maintenance_measured_peak_bytes: m.measured_peak_bytes,
+            flush_memory_oversized: m.flush_oversized,
+            flush_memory_exclusive: m.flush_exclusive,
+            flush_memory_overshoots: m.flush_overshoots,
+            flush_memory_overshoot_max_bytes: m.flush_overshoot_max_bytes,
+            merge_memory_abandons: m.merge_abandons,
+            merge_flush_priority_abandons: m.merge_flush_abandons,
+            merge_memory_deferred: m.merge_deferred,
+            merge_memory_overshoots: m.merge_overshoots,
+            merge_memory_overshoot_max_bytes: m.merge_overshoot_max_bytes,
+            merge_memory_overshoots_above_output_batch: m.merge_overshoots_above_output_batch,
+            compaction_unfit_groups: self.unfit_merges.lock().len() as u64,
             fatal: self.fatal.lock().clone(),
         }
     }
@@ -1732,6 +2024,23 @@ impl Engine {
         tokio::task::block_in_place(|| wal.close())?;
         flush_result
     }
+}
+
+/// A compaction group: stream, partition start, level, and the ids of all
+/// its segments.
+type GroupKey = (StreamKey, i64, u32, Vec<u64>);
+
+/// What one `Engine::merge` call did.
+enum MergeOutcome {
+    Merged,
+    /// Memory was not free now (or a flush needed it): retried in a later
+    /// round.
+    Deferred,
+    /// Even the smallest form needs more than the merge share.
+    Unfit {
+        needed: u64,
+        share: u64,
+    },
 }
 
 /// A flush whose segment files are written and synced but not yet in the
@@ -2321,11 +2630,12 @@ mod tests {
         };
         assert_eq!(inputs.len(), 3);
         // The merge reserves on its first poll; the flush after splitting.
+        let res = engine.memory.try_reserve_merge(64 << 20).unwrap();
         let (pm, pf) = tokio::join!(
-            engine.prepare_merge(&key, inputs),
+            engine.prepare_merge(&key, inputs, crate::stream_merge::BATCH_ROWS, res),
             engine.prepare_flush(&key, mt)
         );
-        let (pm, pf) = (pm.unwrap(), pf.unwrap().unwrap());
+        let (pm, pf) = (pm.unwrap().unwrap(), pf.unwrap().unwrap());
         let flush_ids: Vec<u64> = pf.metas.iter().map(|m| m.id).collect();
         assert!(flush_ids.len() >= 2, "multi-partition flush: {flush_ids:?}");
         let mut all = flush_ids.clone();
@@ -2361,6 +2671,200 @@ mod tests {
         assert_eq!(info.orphan_files_removed, 0);
         assert_eq!(rows(&engine, &key), expected);
         assert_eq!(engine.segment_ids.next.load(Ordering::Acquire), highest + 1);
+        engine.shutdown().await.unwrap();
+    }
+
+    fn files(dir: &Path, signal: &str) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir.join("segments/t").join(signal))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn live(dir: &Path, signal: &str) -> Vec<String> {
+        let m = Manifest::load(dir).unwrap().unwrap();
+        let mut v: Vec<String> = m
+            .all_segments()
+            .flat_map(|s| std::iter::once(&s.path).chain(&s.trace_filter_path))
+            .filter(|p| p.starts_with(&format!("segments/t/{signal}/")))
+            .map(|p| p.rsplit('/').next().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn the_maintenance_budget_must_hold_the_flush_reserve_and_a_minimum_merge() {
+        let mut c = EngineConfig::new("unused");
+        c.validate().unwrap();
+        assert_eq!(c.flush_reserve_bytes(), 4 * (128 << 20));
+        c.maintenance_memory_bytes = c.flush_reserve_bytes() + c.min_merge_bytes() - 1;
+        let refused = |c: &EngineConfig| matches!(c.validate(), Err(Error::Config(m)) if m.contains("maintenance_memory_bytes"));
+        assert!(refused(&c));
+        // Without compaction only the flush reserve is needed.
+        c.compaction.enabled = false;
+        c.validate().unwrap();
+        c.maintenance_memory_bytes = c.flush_reserve_bytes() - 1;
+        assert!(refused(&c));
+    }
+
+    /// Admitted by an estimate far below what the inputs' footers then
+    /// show, the merge cannot reserve the footer-based estimate and abandons
+    /// before decoding; each retry halves its batch rows until it fits. The
+    /// merged rows are exact and nothing stays reserved or on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_that_cannot_reserve_what_it_needs_abandons_and_retries_smaller() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        cfg.memtable_flush_bytes = 256 << 10;
+        cfg.max_record_bytes = 1 << 20;
+        cfg.compaction.max_input_bytes = 8 << 20;
+        cfg.maintenance_memory_bytes = cfg.flush_reserve_bytes() + (64 << 20);
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(cfg).await.unwrap();
+        let mut expected = 0;
+        for i in 0..3 {
+            expected += ingest(&engine, i, BASE, MINUTE / 6).await;
+            engine.flush(true).await.unwrap();
+        }
+        engine.memory.set_bytes_per_row(Signal::Logs, 1);
+        assert_eq!(engine.compact().await.unwrap(), 1);
+        let s = engine.stats();
+        assert!(s.merge_memory_abandons >= 1, "{s:?}");
+        assert_eq!(s.merge_memory_deferred, 0);
+        assert_eq!(s.compaction_unfit_groups, 0);
+        assert_eq!(s.maintenance_reserved_bytes, 0);
+        assert!(s.maintenance_reserved_peak_bytes <= s.maintenance_memory_budget_bytes);
+        assert!(engine.memory.bytes_per_row(Signal::Logs) > 1, "measured");
+        assert_eq!(engine.snapshot(&key).segments.len(), 1);
+        assert_eq!(rows(&engine, &key), expected);
+        assert_eq!(files(d.path(), "logs"), live(d.path(), "logs"));
+        let report = engine.verify().await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        engine.shutdown().await.unwrap();
+    }
+
+    /// A group whose smallest merge cannot fit the merge share is marked
+    /// unfit: its segments stay live and readable, another group merges in
+    /// the same round, and the unfit group is not tried again (no id, no
+    /// reservation) until a segment joins it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfit_merge_group_stays_readable_and_other_groups_keep_merging() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = StreamKey::new("t", Signal::Logs);
+        let traces = StreamKey::new("t", Signal::Traces);
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        let (mut n_logs, mut n_traces) = (0, 0);
+        for i in 0..3 {
+            n_logs += ingest(&engine, i, BASE, MINUTE / 6).await;
+            let (r, _) = synth::traces_request(i, 10, 3, BASE, MINUTE / 6);
+            n_traces += convert_spans(&r, 0).unwrap().batch.num_rows();
+            engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
+            engine.flush(true).await.unwrap();
+        }
+        // Rows wide enough that two 4K-row inputs exceed the share.
+        engine.memory.set_bytes_per_row(Signal::Logs, 1 << 30);
+        assert_eq!(engine.compact().await.unwrap(), 1, "the traces group");
+        let s = engine.stats();
+        assert_eq!(s.compaction_unfit_groups, 1);
+        assert_eq!(s.maintenance_reserved_bytes, 0);
+        assert_eq!(engine.snapshot(&logs).segments.len(), 3);
+        assert_eq!(engine.snapshot(&traces).segments.len(), 1);
+        assert_eq!(rows(&engine, &logs), n_logs);
+        assert_eq!(rows(&engine, &traces), n_traces);
+
+        // Not tried again while the group is unchanged, even if it would
+        // fit now.
+        engine
+            .memory
+            .set_bytes_per_row(Signal::Logs, crate::memory::DEFAULT_BYTES_PER_ROW);
+        let next = engine.segment_ids.next.load(Ordering::Acquire);
+        assert_eq!(engine.compact().await.unwrap(), 0);
+        assert_eq!(engine.segment_ids.next.load(Ordering::Acquire), next);
+
+        // A segment joins the group: it is evaluated again, and merges.
+        n_logs += ingest(&engine, 9, BASE, MINUTE / 6).await;
+        engine.flush(true).await.unwrap();
+        assert_eq!(engine.compact().await.unwrap(), 1);
+        assert_eq!(engine.stats().compaction_unfit_groups, 0);
+        assert_eq!(engine.snapshot(&logs).segments.len(), 1);
+        assert_eq!(rows(&engine, &logs), n_logs);
+        let report = engine.verify().await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        engine.shutdown().await.unwrap();
+    }
+
+    /// Flush priority. A merge holds the whole merge share; an oversized
+    /// flush (more than the flush reserve) then waits for shared memory,
+    /// no new merge can start, and the running merge abandons at its next
+    /// abandon point. That releases its memory, the flush completes, and
+    /// the merge leaves no output behind. Production never runs these
+    /// concurrently (scheduling is serialized); this drives the steps
+    /// directly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_flush_makes_a_running_merge_abandon() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        cfg.memtable_flush_bytes = 1 << 10;
+        cfg.max_record_bytes = 8 << 10;
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(cfg.clone()).await.unwrap();
+        let mut expected = 0;
+        for i in 0..3 {
+            let r = synth::logs_request(i, 1, 20, BASE, 1_000);
+            expected += convert_logs(&r, 0).unwrap().batch.num_rows();
+            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+            engine.flush(true).await.unwrap();
+        }
+        let r = synth::logs_request(7, 1, 20, BASE, 1_000);
+        expected += convert_logs(&r, 0).unwrap().batch.num_rows();
+        engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+        let (inputs, mt) = {
+            let mut st = engine.state.write();
+            let sm = st.mem.get_mut(&key).unwrap();
+            sm.freeze();
+            let mt = sm.frozen.front().unwrap().clone();
+            (st.segments[&key].clone(), mt)
+        };
+        assert!(crate::memory::flush_estimate(mt.bytes as u64) > cfg.flush_reserve_bytes());
+
+        let res = engine
+            .memory
+            .try_reserve_merge(engine.memory.merge_share_bytes())
+            .unwrap();
+        let (e, k) = (engine.clone(), key.clone());
+        let flush = tokio::spawn(async move { e.prepare_flush(&k, mt).await });
+        let t = Instant::now();
+        while !engine.memory.flush_waiting() {
+            assert!(t.elapsed() < Duration::from_secs(10), "flush never waited");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            engine.memory.try_reserve_merge(1).is_none(),
+            "no merge starts"
+        );
+        let r = engine
+            .prepare_merge(&key, inputs, crate::stream_merge::BATCH_ROWS, res)
+            .await
+            .unwrap();
+        assert!(matches!(r, Err(crate::memory::Abandon::FlushPriority)));
+        let pf = tokio::time::timeout(Duration::from_secs(10), flush)
+            .await
+            .expect("the flush proceeds")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut guard = engine.manifest.lock().await;
+        engine.publish_flush(&mut guard, pf).await.unwrap();
+        drop(guard);
+        let s = engine.stats();
+        assert_eq!(s.merge_flush_priority_abandons, 1);
+        assert!(s.flush_memory_oversized >= 1);
+        assert_eq!(s.maintenance_reserved_bytes, 0);
+        assert_eq!(rows(&engine, &key), expected);
+        assert_eq!(files(d.path(), "logs"), live(d.path(), "logs"));
         engine.shutdown().await.unwrap();
     }
 

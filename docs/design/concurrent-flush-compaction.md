@@ -7,8 +7,8 @@ separate slices: writer ownership (section 4.8); the split of flush and
 merge into preparation (write and sync the output) and publication (store
 the manifest, then update in-memory state), still under one manifest lock
 held across both phases (storage-engine.md F36); and the shared
-segment-id allocator (section 4.4, F37). Memory budgeting and worker
-scheduling are not implemented.
+segment-id allocator (section 4.4, F37); and the maintenance memory
+reservations (section 7, F38). Worker scheduling is not implemented.
 
 Recorded decisions this design does not revisit:
 - **Sustained 75k is unmet.**
@@ -418,6 +418,34 @@ byte budget.
   hold at most `budget - flush_reserve_bytes`.
 - **Config validation** refuses a budget that cannot fit the flush
   reserve plus a minimum merge (section 7.3).
+
+**Implemented** (with scheduling still serialized; `memory.rs`,
+storage-engine.md F38):
+- The budget is two semaphores in KiB units: the flush reserve and the
+  shared rest. `flush_reserve_bytes` is derived, not configured:
+  `4 x (memtable_flush_bytes + max_record_bytes)` (three copies plus a
+  writer bound of one more). Validation refuses a budget below the
+  reserve plus `max_input_bytes` and two 4K-row inputs at 1 KiB per row.
+- A flush reserves before it concatenates and splits the memtable. The
+  reservation moves into each blocking worker, is checked at two
+  checkpoints (after the split; at each partition's sorted copy) and is
+  dropped when the files are written or the preparation fails.
+- A merge is admitted by estimate and never waits: shrink, defer or mark
+  unfit (7.4, 7.5). Inside the merge: the footer estimate after every CRC
+  check, a checkpoint after each output batch, an exact reservation before
+  the trace-id hash vector grows, an estimate before the filter is built.
+  Every one of these is an abandon point. Shrunk merges write row groups
+  of their batch rows.
+- "The largest bytes per row measured for the signal" is taken from the
+  most recent merge of that signal, so one unusual merge does not shrink
+  or mark unfit every later one.
+- **R2 under serialized scheduling.** Preparation still runs under the
+  manifest lock. Merges never wait for memory. A flush waits only for
+  memory a merge holds, and no merge prepares while a flush runs, except
+  the blocking worker of an owned operation whose runtime went away; that
+  makes the engine fatal, which refuses the flush first. The debug
+  assertion of section 9.3 belongs to the scheduling slice, when
+  preparation leaves the lock.
 
 ### 7.0 Terms: reservations and measured allocations
 
