@@ -21,8 +21,10 @@ and the ADRs in `docs/adr/`. For byte-level and algorithm detail, see
 - **Read path:** SQL -> DataFusion over a consistent snapshot of each table
   (memtables + segments), with time and trace-id pruning. Snapshots are per
   table scan, not per query (RISKS R-31).
-- **Background:** one maintenance loop flushes, compacts (size-tiered within
-  a time partition) and applies retention (drops whole segments).
+- **Background:** two workers. The flush worker writes memtables to
+  segments. The compaction worker merges segments (size-tiered within a
+  time partition) and applies retention (drops whole segments). Both
+  prepare files at the same time and take turns publishing to the manifest.
 
 ## Contents
 
@@ -88,7 +90,8 @@ flowchart TB
         eng["Engine.ingest"]
         mem["Memtables<br/>per tenant + signal"]
         flush["Flush<br/>sort, partition,<br/>encode"]
-        maint["Maintenance loop<br/>flush, compact,<br/>retention"]
+        fw["Flush worker"]
+        cw["Compaction worker<br/>merge, retention"]
     end
 
     walc["WAL (vraxelith-wal)<br/>CRC32C, group<br/>commit, fsync"]
@@ -109,9 +112,9 @@ flowchart TB
     eng --> walc --> wf
     eng --> mem --> flush --> sg
     flush -->|"atomic publish"| mf
-    maint --> flush
-    maint --> sg
-    maint --> mf
+    fw --> flush
+    cw -->|"merge"| sg
+    cw -->|"atomic publish"| mf
     auth -->|"query"| df
     df -->|"snapshot"| mem
     df -->|"snapshot"| sg
@@ -126,7 +129,7 @@ flowchart TB
 | Memtables | Recent rows as Arrow batches, per (tenant, signal) | `vraxelith-storage` |
 | Flush | Sort, split by time partition, write Parquet + trace filter | `vraxelith-storage` |
 | Manifest | Checksummed list of live segments + per-stream `flushed_seq` | `vraxelith-storage` |
-| Maintenance | Flush, compaction, retention | `vraxelith-storage` |
+| Maintenance workers | Flush worker: flush due memtables. Compaction worker: merge segments, apply retention | `vraxelith-storage` |
 | Query engine | SQL over `logs`, `spans`, `metrics`; pruning; limits | `vraxelith-query` |
 
 ---
@@ -195,7 +198,7 @@ Key properties:
 | Throughput | Group commit: one fsync covers many concurrent requests |
 | No dirty reads (default) | Queries only see memtable entries with `seq <= committed_seq`; see note below |
 | Ordering | A short `ingest_order` lock assigns the sequence number and inserts into the memtable together |
-| Backpressure | Memtable hard limit -> retryable `RESOURCE_EXHAUSTED` / HTTP 429 |
+| Backpressure | Memtable hard limit -> retryable gRPC `UNAVAILABLE` / HTTP 503 with `Retry-After: 1` (see [`otlp.md`](design/otlp.md#responses-by-situation)) |
 | Bad records | Rejected per record and reported via OTLP partial success; the rest is stored |
 
 ### 4.2 Memtable life cycle
@@ -357,31 +360,51 @@ stateDiagram-v2
 
 ## 7. Background maintenance
 
-One maintenance task runs per engine. It wakes on a timer or when ingest
-signals that a memtable should be flushed.
+Two workers run per engine, each on its own task, started by
+`Engine::run_maintenance`:
+
+- **Flush worker.** Wakes when a memtable freezes or gets its first row,
+  at the oldest memtable's age deadline, when a compaction round ends with
+  a flush due, and at least every tick. If a flush is due, it runs one
+  flush pass.
+- **Compaction worker.** Runs a compaction round when a flush publishes
+  segments and every tick, then waits for the next wake. It applies
+  retention every 60 s and never flushes.
+
+Each worker prepares its files (decode, sort, write, `fsync`) outside the
+manifest lock, so a flush is not held up by a long merge. Changes are then
+published one at a time under that lock: store the new manifest, then
+update the in-memory state.
 
 ```mermaid
 %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
-    wake["Wake: timer tick or<br/>flush_needed signal"] --> stop{"closing or<br/>fatal error?"}
-    stop -->|"yes"| exit["exit loop"]
-    stop -->|"no"| fl["flush frozen / due<br/>memtables"]
-    fl -->|"error"| wake
-    fl --> cp["compact: merge<br/>groups of small<br/>segments in a time<br/>partition"]
-    cp --> rt{"60 s since last<br/>retention?"}
-    rt -->|"yes"| ret["retention: publish<br/>manifest<br/>without expired<br/>segments"]
-    rt -->|"no"| wake
-    ret --> wake
+    subgraph fwk["Flush worker (flush_slot)"]
+        fwake["Wake: memtable froze<br/>or got first row,<br/>age deadline, tick"] --> fprep["Prepare: sort,<br/>write and fsync<br/>segment files"]
+    end
+    subgraph cwk["Compaction worker (compaction_slot)"]
+        cwake["Wake: flush published,<br/>tick"] --> cprep["Prepare: merge a<br/>group of small<br/>segments, fsync"]
+        cprep --> ret["Every 60 s:<br/>retention"]
+    end
+    mem["Maintenance memory<br/>budget (1.5 GiB)"] -.->|"reserve before<br/>preparing"| fprep
+    mem -.->|"reserve before<br/>preparing"| cprep
+    fprep --> pub["Publication lock:<br/>store MANIFEST,<br/>update state<br/>(one change at a time)"]
+    cprep --> pub
+    ret --> pub
 ```
 
 | Task | Rule |
 |---|---|
-| Compaction | Size-tiered: when `(stream, partition, level)` has `min_segments` (default 4) segments, merge the oldest (up to `max_input_bytes`) into one at `level + 1` |
+| Flush | One pass at a time (`flush_slot`); frozen memtables are flushed oldest first per stream |
+| Compaction | One round at a time (`compaction_slot`). Size-tiered: when `(stream, partition, level)` has `min_segments` (default 4) segments, merge the oldest (up to `max_input_bytes`) into one at `level + 1` |
 | Retention | Drop segments whose `max_time` is older than `now - retention(signal)` |
+| Memory | Flush and merge preparation reserve memory from one budget (`storage.maintenance_memory_bytes`, default 1.5 GiB) before they start. This bounds counted maintenance memory, not the process's RSS ([R-28](../RISKS.md#r-28)) |
+| Publication | Every manifest change (flush, merge, retention) and a backup's copy happen under one lock, so each publishes a consistent manifest. Nothing waits for memory while holding it |
 | Safe deletion | Files are deleted only after the last query holding them finishes |
 
-Flush, compaction, retention and backup are serialized by one manifest mutex,
-so each publishes a consistent manifest.
+`shutdown` wakes both workers and waits for them. A merge in progress
+completes, and then a final flush runs. Details, invariants and tests:
+[`docs/design/concurrent-flush-compaction.md`](design/concurrent-flush-compaction.md).
 
 ---
 
@@ -457,7 +480,8 @@ flowchart LR
     subgraph tokio["Tokio runtime"]
         g["gRPC server task"]
         h["HTTP server task"]
-        m["Maintenance task"]
+        fwt["Flush worker task"]
+        cwt["Compaction worker task"]
         q["DataFusion query<br/>tasks"]
     end
     subgraph blocking["Tokio blocking pool"]
@@ -466,14 +490,16 @@ flowchart LR
     wt["WAL writer<br/>(dedicated OS<br/>thread)"]
     g --> wt
     h --> wt
-    m --> io
+    fwt --> io
+    cwt --> io
 ```
 
 | Shared state | Protection |
 |---|---|
 | Memtables and segment lists | `parking_lot::RwLock`, held only for in-memory updates |
 | Sequence assignment + memtable insert | Short `ingest_order` mutex (no I/O inside) |
-| Manifest changes | Async manifest mutex (one publisher at a time) |
+| Flush passes / compaction rounds | `flush_slot` / `compaction_slot`: one of each at a time, so a flush and a merge can prepare concurrently |
+| Manifest changes | Async manifest mutex, the publication lock: one publisher at a time, taken last and only to publish |
 | Readers | Snapshots of `Arc`-shared Arrow batches and segment handles; never block ingest |
 
 ---
