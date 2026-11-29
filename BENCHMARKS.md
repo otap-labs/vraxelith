@@ -6,8 +6,8 @@ reproducible from the raw JSON/logs in `bench-results/`.
 > **New here?** Start with [`docs/benchmarks.md`](docs/benchmarks.md), a
 > three-minute guide to the latest result (75,000 records/s through the
 > Collector, 2026-11-28) and how to check it. This file is the full log;
-> the 2026-11-28 reports are in `bench-results/` and not yet summarized
-> below.
+> the latest entry is
+> [Concurrent flush and compaction at 75k](#concurrent-flush-and-compaction-at-75k-two-ab-experiments-2026-11-28).
 
 > **No competitor comparisons have been run yet**; nothing here supports a
 > claim relative to other systems.
@@ -743,6 +743,40 @@ byte (`promotion/` in the same directory). Decisions as recorded: the
   2.0 GB bound.
 - Q2: 75k not met. Memtables reach the limit in every run, and logs merges
   are now the largest source of flush waits.
+
+### Concurrent flush and compaction at 75k: two A/B experiments (2026-11-28)
+
+Setup:
+- A = `d4fc6ad` (serialized maintenance) against a concurrent build B,
+  in the order A, B, B, A; 75,000 records/s for 1800 s of load plus 300 s
+  of drain; the same pinned gRPC workload, Collector, durable settings and
+  guards as the backlog runs; record-only diagnostic builds;
+- criteria committed before any run, reused unchanged by the follow-up;
+- **original**, results in `cc0b92d`: B = `f852202` (memory reservations,
+  flush and merge preparation outside the publication lock, two background
+  workers):
+  [`bench-results/2026-11-28-concurrency-ab-75k/`](bench-results/2026-11-28-concurrency-ab-75k/README.md);
+- **follow-up**, results in `6d55b63`: B = `de1afdc` (the same, plus
+  release of finished input batches before their replacements load):
+  [`bench-results/2026-11-28-concurrency-ab-75k-early-release/`](bench-results/2026-11-28-concurrency-ab-75k-early-release/README.md).
+
+| | Original, B = `f852202` | Follow-up, B = `de1afdc` |
+|---|---|---|
+| Sustained 75k, C1-C6 (both B runs) | **Met** | **Met** |
+| B rejections / Collector retries | 0 / 0 | 0 / 0 |
+| Post-drain row counts against offered counts, per signal (all runs) | Matched | Matched |
+| Longest due -> publication, B (A) | 2.0, 1.9 s (70.4, 47.7 s) | 1.8, 1.8 s (46.8, 66.2 s) |
+| Merge memory accounting (Question A, part 4) | **Failed**: 95 and 184 output-batch checkpoints over by more than their batch; largest excess over the reservation 288.8 MB | **Passed**: 0 of 12,767 and 0 of 13,360 |
+| Question A overall | **No** | **Yes** |
+
+- **Peak server RSS** (reported, not judged): original B 12.0 and 12.6 GB
+  (A 6.9 and 5.3 GB); follow-up B 10.5 and 11.3 GB (A 5.0 and 7.1 GB).
+  R-28 stays open, and the 2.0 GB span-RSS criterion stays recorded as
+  failed.
+- The original verdicts stand. The follow-up ran at another time, so the
+  difference between the two B builds is not a controlled comparison of
+  early release alone.
+- Limits: two runs per build, diagnostic builds, one host.
 
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 

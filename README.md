@@ -25,22 +25,18 @@ binary.
 
 ## Quick start: store and query one log record
 
-You will build the server, start it on localhost with a throwaway data
-directory, send it one log record, read that record back with SQL, and
-stop it. Run every command from the repository root, in **one terminal**:
-later steps use shell variables set by earlier ones.
+Build the server, start it on localhost with a throwaway data directory,
+send one log record, read it back with SQL, then stop the server. Run the
+steps in order in **one terminal**, from the repository root. Later steps
+use the shell variables `QS` and `SERVER_PID`.
 
-**Prerequisites** (checked on Linux):
+**You need:** Linux, Git, `curl`, Python 3 (standard library only), Rust
+1.94 or newer ([rustup](https://rustup.rs)), a C compiler
+(`build-essential` on Debian and Ubuntu), about 3 GB of free disk, and
+ports 4317 and 4318 free. The first build downloads dependencies and took
+about 8 minutes on 16 vCPUs.
 
-- Git, `curl`, and Python 3 (standard library only, nothing to install).
-- Rust 1.94 or newer, for example from [rustup](https://rustup.rs).
-- A C compiler and linker, because two dependencies build C code
-  (`build-essential` on Debian and Ubuntu).
-- Network access and about 3 GB of free disk for the first build. It
-  took about 8 minutes on 16 vCPUs.
-- Ports 4317 and 4318 free on localhost.
-
-1. Get the code and build the server:
+1. **Build.** The binary is `target/release/vraxelith`.
 
    ```bash
    git clone https://github.com/otap-labs/vraxelith.git
@@ -49,11 +45,9 @@ later steps use shell variables set by earlier ones.
    cargo build --release --locked -p vraxelith-server
    ```
 
-   The binary is `target/release/vraxelith`.
-
-2. Write a configuration with a temporary data directory. It listens on
-   `127.0.0.1` only and turns authentication off, which is for local
-   trials only:
+2. **Configure.** The server uses a temporary data directory and listens
+   on `127.0.0.1` only. Authentication is off, which is safe only for a
+   local trial.
 
    ```bash
    QS=$(mktemp -d)
@@ -69,7 +63,9 @@ later steps use shell variables set by earlier ones.
    EOF
    ```
 
-3. Start the server in the background and wait until it is ready:
+3. **Start** the server in the background. Expect `ready`. If it does not
+   appear, read `$QS/server.log`. A warning there that authentication is
+   disabled is expected.
 
    ```bash
    ./target/release/vraxelith serve --config "$QS/vraxelith.toml" > "$QS/server.log" 2>&1 &
@@ -77,57 +73,19 @@ later steps use shell variables set by earlier ones.
    for _ in $(seq 30); do curl -sf http://127.0.0.1:4318/health/ready && break; sleep 1; done; echo
    ```
 
-   Expected output: `ready`. If it does not appear, read
-   `"$QS/server.log"`. A warning there that authentication is disabled is
-   expected.
-
-4. Send one log record. OTLP over HTTP accepts protobuf only (JSON is not
-   implemented yet), so this short script encodes one record by hand with
-   the Python standard library. Real applications use an OpenTelemetry SDK
-   or Collector instead (see
-   [Sending data](docs/operations.md#sending-data)).
+4. **Send one log record.** Expect `200 accepted`. The server replies
+   only after the record is `fsync`ed to its write-ahead log.
 
    ```bash
-   python3 - <<'EOF'
-   import time, urllib.request
-
-   def varint(n):
-       out = bytearray()
-       while n > 0x7F:
-           out.append(n & 0x7F | 0x80)
-           n >>= 7
-       return bytes(out + bytes([n]))
-
-   def field(number, payload):  # a length-delimited protobuf field
-       return varint(number << 3 | 2) + varint(len(payload)) + payload
-
-   def text(s):  # AnyValue { string_value }
-       return field(1, s.encode())
-
-   record = (                                                      # LogRecord
-       varint(1 << 3 | 1) + time.time_ns().to_bytes(8, "little")   # time_unix_nano
-       + varint(2 << 3) + varint(9)                                # severity_number: INFO
-       + field(3, b"INFO")                                         # severity_text
-       + field(5, text("hello from the quick start"))              # body
-   )
-   service = field(1, b"service.name") + field(2, text("quickstart"))  # KeyValue
-   resource_logs = field(1, field(1, service)) + field(2, field(2, record))
-   request = field(1, resource_logs)                     # ExportLogsServiceRequest
-
-   req = urllib.request.Request(
-       "http://127.0.0.1:4318/v1/logs", data=request,
-       headers={"Content-Type": "application/x-protobuf"})
-   with urllib.request.urlopen(req) as resp:
-       body = resp.read()
-       print(resp.status, "accepted" if not body else f"partial success: {body!r}")
-   EOF
+   python3 examples/send_one_log.py
    ```
 
-   Expected output: `200 accepted`. With the default settings, the server
-   replies only after the record is written to its log on disk and
-   `fsync`ed.
+   [`examples/send_one_log.py`](examples/send_one_log.py) encodes one
+   OTLP record by hand, because OTLP over HTTP accepts protobuf only (JSON
+   is not implemented yet). Real applications use an OpenTelemetry SDK or
+   Collector; see [Sending data](docs/operations.md#sending-data).
 
-5. Query it with SQL:
+5. **Query** it with SQL:
 
    ```bash
    curl -s http://127.0.0.1:4318/api/v1/query \
@@ -141,19 +99,17 @@ later steps use shell variables set by earlier ones.
    {"row_count":1,"elapsed_ms":5.284,"rows":[{"service_name":"quickstart","severity_text":"INFO","body":"hello from the quick start"}]}
    ```
 
-   The tables are `logs`, `spans`, and `metrics`; their columns are in
+   The tables are `logs`, `spans` and `metrics`. Their columns are in
    [`docs/design/data-model.md`](docs/design/data-model.md).
 
-6. Stop the server and delete the temporary directory:
+6. **Stop** the server and delete the temporary directory. On `SIGTERM`
+   the server flushes its in-memory data and exits with status 0.
+   `Ctrl-C` stops a server running in the foreground.
 
    ```bash
    kill "$SERVER_PID"; wait "$SERVER_PID"
    rm -rf "$QS"
    ```
-
-   `kill` sends `SIGTERM`; the server flushes its in-memory data and exits
-   with status 0 (`shutting down` and `shutdown complete` in its log).
-   `Ctrl-C` also stops a server running in the foreground.
 
 ## Where to go next
 
@@ -237,12 +193,12 @@ flowchart LR
     sql["SQL API"] --> auth
     auth -->|"ingest"| wal["WAL<br/>checksums, fsync,<br/>group commit"]
     wal --> mem["Memtables"]
-    mem -->|"flush"| seg["Parquet segments"]
+    mem -->|"flush worker"| seg["Parquet segments"]
     seg -->|"listed in"| man["Manifest"]
     auth -->|"query"| df["DataFusion"]
     df -->|"reads snapshot"| mem
     df -->|"reads snapshot"| seg
-    bg["Background tasks<br/>compaction and<br/>retention"] --> seg
+    bg["Compaction worker<br/>merges, retention"] --> seg
     bg --> man
 ```
 
@@ -254,8 +210,10 @@ flowchart LR
   `wal_sync = "always"`, queries see only fsynced data; with `interval`,
   they can also see written but not yet fsynced records that a crash can
   lose.
-- **Background:** compaction merges segments; retention drops whole expired
-  segments.
+- **Background:** two workers. The flush worker writes memtables to
+  segments. The compaction worker merges small segments and, through
+  retention, drops whole expired ones. Both prepare files at the same time
+  and take turns publishing changes to the manifest.
 
 For the detailed architecture (components, write and read paths, storage
 layout, recovery, security, and diagrams for each project phase), see

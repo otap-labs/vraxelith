@@ -37,9 +37,9 @@ first. The walkthrough below follows the log record it sends.
 3. **Storage.** The engine appends the request to the write-ahead log
    ([`crates/vraxelith-wal`](crates/vraxelith-wal/src/lib.rs)), adds the rows
    to an in-memory table (a *memtable*), and replies only after the log is
-   `fsync`ed. Later, background maintenance (`run_maintenance`) flushes
-   memtables to Parquet files (`flush_memtable`, `write_segment`) and lists
-   them in the manifest
+   `fsync`ed. Later, the background flush worker (started by
+   `run_maintenance`) writes memtables to Parquet files (`flush_memtable`,
+   `write_segment`) and lists them in the manifest
    ([`manifest.rs`](crates/vraxelith-storage/src/manifest.rs)).
 4. **Query visibility.** `POST /api/v1/query` reaches `query` in
    `http.rs`, which calls `QueryEngine::sql` in

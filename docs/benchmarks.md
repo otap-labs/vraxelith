@@ -15,8 +15,7 @@ code on `main`) sustained 75,000 records/s for 30 minutes of load in both
 of its runs:**
 
 - no refused writes and no retries;
-- every acknowledged record was stored, checked by exact counts after
-  the drain;
+- post-drain row counts matched the offered counts for each signal;
 - every predeclared sustained-load criterion passed.
 
 Scope:
@@ -51,7 +50,7 @@ two runs; A's runs are in the last rows.
 | Build B | `f852202`: memory reservations, flush and merge preparation outside the publication lock, two background workers | `de1afdc`: the same, plus releasing each finished input batch before its replacement loads |
 | Sustained 75k (C1-C6) | **Met** in both runs | **Met** in both runs |
 | Refused writes / retries | 0 / 0 | 0 / 0 |
-| Delivery after the drain | Exact | Exact |
+| Post-drain row counts against offered counts, per signal | Matched | Matched |
 | Longest time from flush due to file publication | 2.0 and 1.9 s (A: 70.4 and 47.7 s) | 1.8 and 1.8 s (A: 46.8 and 66.2 s) |
 | Flush waiting while a merge ran | 232 and 236 s, 82% below the lower A run | 223 and 231 s, 83% below the lower A run |
 | Merge memory checkpoints over the allowed margin | 95 of 6,903 and 184 of 6,809; largest excess over the reservation 288.8 MB | 0 of 12,767 and 0 of 13,360; largest excess over the reservation 19.1 MB, within its batch |
@@ -92,12 +91,15 @@ file. In the A runs, flushes waited up to 70 s behind merges.
 Those waits delayed no queries, but in-memory data reached its 1 GiB limit
 and the server refused writes.
 
-**Delivery after retries is not delivery without retries.** Every run in
-both experiments, A runs included, stored exactly the records it was sent.
-In the A runs that needed the Collector to resend writes the server had
-refused, which the runs counted as Collector retries. The sustained-load
-criteria (C4 and C5) require zero refusals and zero retries. So the A runs
-lost nothing but did not sustain 75k, and the B runs did both.
+**Delivery after retries is not delivery without retries.** In every run
+of both experiments, A runs included, post-drain row counts matched the
+offered counts for each signal (fixture and probe rows excluded). A count
+shows that nothing went missing in total; it does not check each row's
+identity. In the A runs, matching counts needed the Collector to resend
+writes the server had refused, which the runs counted as Collector retries.
+The sustained-load criteria (C4 and C5) require zero refusals and zero
+retries. So the A runs' counts matched but they did not sustain 75k; the
+B runs did both.
 
 **Reserved maintenance memory is not the server's resident memory.** Before
 a flush or merge runs, the server reserves an estimate of the memory it
