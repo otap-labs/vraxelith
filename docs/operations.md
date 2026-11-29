@@ -408,8 +408,9 @@ What the server does:
 backup to the same name, even one started at the same time or by another
 server, is refused (400) and leaves the first untouched. Nothing in the
 destination is ever overwritten; where hard links are unavailable, each
-segment is copied into a new file. A backup that fails before its manifest
-is written removes what it created, and only that.
+segment is copied into a new file. The manifest is written last, after every
+new file and directory entry of the backup has been synced. A backup that
+fails before its manifest is written removes what it created, and only that.
 
 The backup contains every write acknowledged before the request and is
 itself a valid data directory. Copy it off-host (e.g. `rsync`, object

@@ -289,3 +289,136 @@ fn failed_backup_removes_only_what_it_created() {
     let (restored, _) = rt.block_on(Engine::open(config(&dest))).unwrap();
     model.check(&restored);
 }
+
+/// Every directory of the backup tree, `dest` included.
+fn dirs(dest: &Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![dest.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        n += 1;
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    n
+}
+
+/// (event, files in the backup, manifest present)
+type Event = (&'static str, usize, bool);
+
+/// Order of the backup's directory syncs (`backup-sync-dir`) and its
+/// manifest store (`backup-before-manifest`), as observed through failpoint
+/// callbacks: the destination's entry in its parent, then every directory
+/// of the backup tree, are synced after every file is in place and before
+/// the manifest is written; no manifest exists at any sync. In both modes.
+#[test]
+fn backup_syncs_every_new_entry_before_its_manifest() {
+    use std::sync::{Arc, Mutex};
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(&data))).unwrap();
+    rt.block_on(ingest(&engine, &mut model, 5));
+    rt.block_on(engine.flush(true)).unwrap();
+    let want_files = segment_files(&data).len();
+    for (i, mode) in [Mode::HardLink, Mode::Copy].into_iter().enumerate() {
+        set_mode(mode);
+        let dest = d.path().join(format!("backup-{i}"));
+        let log: Arc<Mutex<Vec<Event>>> = Arc::default();
+        for (fp, name) in [
+            ("backup-sync-dir", "sync"),
+            ("backup-before-manifest", "manifest"),
+        ] {
+            let (log, dest) = (log.clone(), dest.clone());
+            fail::cfg_callback(fp, move || {
+                let n = if dest.join("segments").exists() {
+                    files(&dest.join("segments")).len()
+                } else {
+                    0
+                };
+                let m = dest.join("MANIFEST").exists() || dest.join("MANIFEST.tmp").exists();
+                log.lock().unwrap().push((name, n, m));
+            })
+            .unwrap();
+        }
+        rt.block_on(engine.backup(&dest)).unwrap();
+        fail::remove("backup-sync-dir");
+        fail::remove("backup-before-manifest");
+        let log = log.lock().unwrap().clone();
+        let n_dirs = dirs(&dest);
+        // The claim syncs the parent, before any file exists.
+        assert_eq!(log[0], ("sync", 0, false), "{mode:?}: {log:?}");
+        // Then one sync per directory of the tree, all files in place, then
+        // the manifest.
+        assert_eq!(log.len(), 1 + n_dirs + 1, "{mode:?}: {log:?}");
+        for e in &log[1..=n_dirs] {
+            assert_eq!(*e, ("sync", want_files, false), "{mode:?}: {log:?}");
+        }
+        assert_eq!(log[n_dirs + 1], ("manifest", want_files, false));
+        assert!(dest.join("MANIFEST").exists());
+        assert_backup_files(&data, &dest, mode);
+    }
+}
+
+/// A failed directory sync (injected) at the claim, at a directory of the
+/// tree, or at the destination itself: the backup fails, publishes no
+/// manifest, and removes exactly what it created. A file another writer
+/// put into the destination meanwhile is kept, so the destination stays.
+/// The live files are unchanged; a later backup succeeds.
+#[test]
+fn failed_directory_sync_publishes_no_manifest_and_removes_only_its_entries() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let rt = rt();
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(&data))).unwrap();
+    rt.block_on(ingest(&engine, &mut model, 6));
+    rt.block_on(engine.flush(true)).unwrap();
+    let before = segment_files(&data);
+    // Syncs in a successful backup: the claim's parent, then one per
+    // directory of the tree.
+    let probe = d.path().join("probe");
+    rt.block_on(engine.backup(&probe)).unwrap();
+    let syncs = 1 + dirs(&probe);
+    for (k, foreign) in [(1, false), (2, true), (syncs, true), (syncs, false)] {
+        let dest = d.path().join(format!("backup-{k}-{foreign}"));
+        fail::cfg("backup-sync-dir", &format!("{}*off->1*return->off", k - 1)).unwrap();
+        if foreign {
+            let dest = dest.clone();
+            fail::cfg_callback("backup-hard-link", move || {
+                let f = dest.join("foreign");
+                if !f.exists() {
+                    std::fs::write(&f, b"not the backup's").unwrap();
+                }
+            })
+            .unwrap();
+        }
+        let e = rt.block_on(engine.backup(&dest)).unwrap_err();
+        assert!(matches!(e, Error::Io { .. }), "{e}");
+        fail::remove("backup-sync-dir");
+        fail::remove("backup-hard-link");
+        if foreign {
+            assert_eq!(
+                files(&dest),
+                BTreeMap::from([(PathBuf::from("foreign"), b"not the backup's".to_vec())]),
+                "sync {k}: only the other writer's file is left"
+            );
+        } else {
+            assert!(!dest.exists(), "sync {k}: the destination is removed");
+        }
+        assert_eq!(segment_files(&data), before);
+    }
+    let dest = d.path().join("backup");
+    rt.block_on(engine.backup(&dest)).unwrap();
+    model.check(&engine);
+    drop(engine);
+    let (restored, _) = rt.block_on(Engine::open(config(&dest))).unwrap();
+    model.check(&restored);
+    assert!(rt.block_on(restored.verify()).unwrap().errors.is_empty());
+}

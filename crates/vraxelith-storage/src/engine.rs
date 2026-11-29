@@ -1935,8 +1935,10 @@ impl Engine {
     /// one proceeds, and the other fails with `Error::InvalidArgument`
     /// without touching it. Files are hard-linked, or copied into newly
     /// created files where links are unavailable; nothing in `dest` is ever
-    /// overwritten. If the backup fails before its manifest is written, it
-    /// removes what it created (and only that).
+    /// overwritten. Every new file and directory entry is synced before the
+    /// manifest is written, so a published backup manifest refers only to
+    /// durable entries. If the backup fails before its manifest is written,
+    /// it removes what it created (and only that).
     pub async fn backup(&self, dest: &Path) -> Result<Manifest> {
         let dest = dest.to_path_buf();
         self.run_owned(move |e| async move { e.backup_owned(&dest).await })
@@ -1997,7 +1999,16 @@ impl Engine {
                         created.push((to, false));
                     }
                 }
-                Ok(())
+                // Every new entry durable before the manifest is published:
+                // the files (copies are synced; links share the live,
+                // synced inode) in their directories, and each directory in
+                // its parent. `dest`'s own entry was synced when claimed.
+                for (p, is_dir) in created.iter().rev() {
+                    if *is_dir {
+                        backup_sync_dir(p)?;
+                    }
+                }
+                backup_sync_dir(&dest)
             })();
             if let Err(e) = copied {
                 for (p, is_dir) in created.iter().rev() {
@@ -2009,6 +2020,7 @@ impl Engine {
                 }
                 return Err(e);
             }
+            crate::failpoint!("backup-before-manifest");
             m.store(&dest)
         })
         .await
@@ -2646,24 +2658,31 @@ fn claim_backup_dir(dest: &Path) -> Result<()> {
         }
         Err(e) => return Err(Error::io(dest, e)),
     }
-    crate::manifest::sync_dir(parent)
+    backup_sync_dir(parent).inspect_err(|_| {
+        let _ = fs::remove_dir(dest);
+    })
+}
+
+/// Sync a directory of a backup (its new entries durable).
+fn backup_sync_dir(dir: &Path) -> Result<()> {
+    crate::failpoint!("backup-sync-dir");
+    crate::manifest::sync_dir(dir)
 }
 
 /// Create `dir` (inside the claimed `dest`) and its missing ancestors below
 /// `dest`, each exclusively: a directory this backup did not create is
-/// refused, never reused. Created directories are appended to `created`.
+/// refused, never reused. Created directories are appended to `created`
+/// (and synced, with their entries, before the manifest is written).
 fn create_backup_dirs(dest: &Path, dir: &Path, created: &mut Vec<(PathBuf, bool)>) -> Result<()> {
     let rel = dir.strip_prefix(dest).expect("inside the destination");
     let mut cur = dest.to_path_buf();
     for c in rel.components() {
-        let parent = cur.clone();
         cur.push(c);
         if created.iter().any(|(p, d)| *d && *p == cur) {
             continue;
         }
         fs::create_dir(&cur).map_err(|e| Error::io(&cur, e))?;
         created.push((cur.clone(), true));
-        crate::manifest::sync_dir(&parent)?;
     }
     Ok(())
 }
