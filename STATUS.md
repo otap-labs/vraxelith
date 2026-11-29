@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-11-15._ Checkpoint for continuing work in a new session.
+_Last updated: 2026-11-28._ Checkpoint for continuing work in a new session.
 
 ## Where things stand
 
@@ -294,8 +294,9 @@ In `PLAN.md` order:
            waits for a merge in progress (merges do not abandon at
            shutdown).
          - 75k concurrency A/B (design 10), A = `d4fc6ad`, B = `f852202`
-           (the combined change), ABBA, all four runs complete
-           (`bench-results/2026-11-28-concurrency-ab-75k/`):
+           (the combined change), ABBA, all four runs complete; results
+           2026-11-28 in `cc0b92d`
+           ([`bench-results/2026-11-28-concurrency-ab-75k/`](bench-results/2026-11-28-concurrency-ab-75k/README.md)):
            - Question A, did concurrent preparation remove flush waits
              behind merges: **no**. The merge overshoot rule failed: up
              to 289 MB above one output batch on high-fan-in merges.
@@ -306,6 +307,21 @@ In `PLAN.md` order:
              (the A runs fail C4 and C5).
            - Peak RSS rose to 12.0 and 12.6 GB (A: 6.9 and 5.3 GB). Not
              judged; R-28 stays open.
+         - Follow-up 75k A/B, A = `d4fc6ad`, B = `de1afdc` (the same
+           change plus early release of finished input batches), ABBA,
+           all four runs complete; results 2026-11-28 in `6d55b63`
+           ([`bench-results/2026-11-28-concurrency-ab-75k-early-release/`](bench-results/2026-11-28-concurrency-ab-75k-early-release/README.md)).
+           The verdicts above for `f852202` stand.
+           - Question A: **yes**. The merge overshoot rule passed: no
+             checkpoint over by more than its batch (0 of 12,767 and
+             13,360). Longest due-to-publication 1.8 s in both B runs
+             against 46.8 and 66.2 s.
+           - Question B: **met** in both B runs. C1-C6 pass, with 0
+             rejections and 0 retries; post-drain row counts matched the
+             offered counts for each signal.
+           - Peak RSS 10.5 and 11.3 GB (A: 5.0 and 7.1 GB). Not judged;
+             R-28 stays open.
+           - Reader's guide to both: [`docs/benchmarks.md`](docs/benchmarks.md).
 
      (`bench-results/2026-11-25-compaction-backlog-75k/`)
 

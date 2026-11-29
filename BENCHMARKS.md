@@ -3,6 +3,12 @@
 All numbers below were measured by `crates/vraxelith-bench` and are
 reproducible from the raw JSON/logs in `bench-results/`.
 
+> **New here?** Start with [`docs/benchmarks.md`](docs/benchmarks.md), a
+> three-minute guide to the latest result (75,000 records/s through the
+> Collector, 2026-11-28) and how to check it. This file is the full log;
+> the latest entry is
+> [Concurrent flush and compaction at 75k](#concurrent-flush-and-compaction-at-75k-two-ab-experiments-2026-11-28).
+
 > **No competitor comparisons have been run yet**; nothing here supports a
 > claim relative to other systems.
 
@@ -738,6 +744,40 @@ byte (`promotion/` in the same directory). Decisions as recorded: the
 - Q2: 75k not met. Memtables reach the limit in every run, and logs merges
   are now the largest source of flush waits.
 
+### Concurrent flush and compaction at 75k: two A/B experiments (2026-11-28)
+
+Setup:
+- A = `d4fc6ad` (serialized maintenance) against a concurrent build B,
+  in the order A, B, B, A; 75,000 records/s for 1800 s of load plus 300 s
+  of drain; the same pinned gRPC workload, Collector, durable settings and
+  guards as the backlog runs; record-only diagnostic builds;
+- criteria committed before any run, reused unchanged by the follow-up;
+- **original**, results in `cc0b92d`: B = `f852202` (memory reservations,
+  flush and merge preparation outside the publication lock, two background
+  workers):
+  [`bench-results/2026-11-28-concurrency-ab-75k/`](bench-results/2026-11-28-concurrency-ab-75k/README.md);
+- **follow-up**, results in `6d55b63`: B = `de1afdc` (the same, plus
+  release of finished input batches before their replacements load):
+  [`bench-results/2026-11-28-concurrency-ab-75k-early-release/`](bench-results/2026-11-28-concurrency-ab-75k-early-release/README.md).
+
+| | Original, B = `f852202` | Follow-up, B = `de1afdc` |
+|---|---|---|
+| Sustained 75k, C1-C6 (both B runs) | **Met** | **Met** |
+| B rejections / Collector retries | 0 / 0 | 0 / 0 |
+| Post-drain row counts against offered counts, per signal (all runs) | Matched | Matched |
+| Longest due -> publication, B (A) | 2.0, 1.9 s (70.4, 47.7 s) | 1.8, 1.8 s (46.8, 66.2 s) |
+| Merge memory accounting (Question A, part 4) | **Failed**: 95 and 184 output-batch checkpoints over by more than their batch; largest excess over the reservation 288.8 MB | **Passed**: 0 of 12,767 and 0 of 13,360 |
+| Question A overall | **No** | **Yes** |
+
+- **Peak server RSS** (reported, not judged): original B 12.0 and 12.6 GB
+  (A 6.9 and 5.3 GB); follow-up B 10.5 and 11.3 GB (A 5.0 and 7.1 GB).
+  R-28 stays open, and the 2.0 GB span-RSS criterion stays recorded as
+  failed.
+- The original verdicts stand. The follow-up ran at another time, so the
+  difference between the two B builds is not a controlled comparison of
+  early release alone.
+- Limits: two runs per build, diagnostic builds, one host.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
@@ -972,18 +1012,50 @@ and physical reads, see `bench-results/2026-11-15-format.md`.
 
 ## Not yet measured
 
-All results above are **engine** (in-process) benchmarks. PLAN step 12
-(milestone 4) adds the missing methodology: Collector-to-server
-(transport) runs, concurrent signals and queries, cold cache, cardinality
-churn, steady-state flush/compaction debt, result validation for all three
-signals, and a definition of bytes/point (RISKS R-12).
+The engine benchmarks at the top of this file are in-process. Later
+entries also drive the production server over OTLP, mostly through an
+OpenTelemetry Collector, with all three signals and queries running
+together. PLAN step 12 (milestone 4) and [R-12](RISKS.md#r-12) list the
+methodology. Each item below says what has been measured and what is
+still open.
 
-- End-to-end over gRPC/HTTP (network, decode, auth).
-- Cold-cache queries (drop page cache; WSL2 makes this unreliable). The
+- **Transport (gRPC/HTTP).** Measured on one host over loopback, with
+  authentication off and no TLS: Collector to server over OTLP/gRPC and
+  OTLP/HTTP protobuf at 50k
+  ([comparison](#opentelemetry-collector-to-server-otlpgrpc-vs-otlphttp-50k-2026-11-24),
+  [report](bench-results/2026-11-24-collector-transport-50k/README.md)),
+  and a generator sending OTLP/gRPC straight to the server
+  ([R-28 at 25k](#r-28-server-vs-in-process-memory-at-25000-recordss-2026-11-22)).
+  Open: a real network between client and server, TLS, and the cost of
+  API-key authentication.
+- **Queries during ingestion.** Measured: logs, spans and metric points
+  ingested together (50/30/20% of records) while trace-by-id and logs
+  time-window queries run throughout, in-process
+  ([sustained mixed load](#sustained-mixed-load-2026-11-2122)) and through
+  the Collector at 50k-100k
+  ([transport](bench-results/2026-11-24-collector-transport-50k/README.md),
+  [rate ramp](bench-results/2026-11-24-collector-rate-ramp/README.md),
+  [75k backlog](bench-results/2026-11-25-compaction-backlog-75k/README.md),
+  [75k A/Bs](#concurrent-flush-and-compaction-at-75k-two-ab-experiments-2026-11-28)).
+  These report query latency and correctness under ingest, and the time
+  until an acknowledged record is queryable. Open: one client issued the
+  queries one after another, so these runs do not establish maximum
+  concurrent query throughput. Metrics were not queried under load.
+- **Result validation.** Measured in the Collector runs: post-drain row
+  counts against offered counts for each signal, and fixture-checked
+  results of the span and log queries. Open: checking stored content row
+  by row after a run under load.
+- **Cold-cache queries** (drop page cache; WSL2 makes this unreliable). The
   segment format benchmark evicts its files from the guest page cache; see
   its limits.
-- Concurrent query throughput; queries during peak ingest.
-- Retention cleanup cost; long-run compaction overhead.
+- **Compaction over time.** Measured: whether work waiting for compaction
+  keeps growing during 30-minute runs at 50k and 75k
+  ([backlog](#compaction-backlog-at-75k-30-minute-runs-2026-11-25)). Open:
+  runs longer than 30 minutes, to show whether compaction reaches a steady
+  state.
+- **Retention cleanup cost.** Not measured.
+- **Cardinality churn**, and a definition of bytes per point (R-12). Not
+  measured or defined.
 - Object-storage requests (no object-storage tier yet).
 - Any competitor - milestone 7 (PLAN step 30; product evidence, not a
   release gate):
