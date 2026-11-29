@@ -10,9 +10,14 @@
 //!   sequence number) has been written *and* `fdatasync`ed. This is the only
 //!   policy under which an acknowledgement implies durability across an OS
 //!   crash or power loss.
-//! * [`SyncPolicy::Interval`] - the record has been handed to the kernel
-//!   (`write(2)` returned). It survives a process crash but may be lost on OS
-//!   crash/power loss if it falls within the last interval.
+//! * [`SyncPolicy::Interval`] - acknowledges after the write reaches the
+//!   operating system (`write(2)` returned). The record survives a process
+//!   crash; it may be lost on an OS crash or power loss until it is synced.
+//!   While writes remain unsynced, the writer checks the deadline between
+//!   batches and initiates a sync when it observes that the interval has
+//!   elapsed, even if more commands are queued. Scheduling and I/O can delay
+//!   when that sync completes, so the unsynced window is not strictly capped
+//!   at one interval.
 //! * [`SyncPolicy::Never`] - as `Interval`, but never synced except on
 //!   segment rotation and shutdown. For tests and benchmarks only.
 //!
@@ -24,7 +29,12 @@
 //! Any failed `write` or `fsync` poisons the WAL: on Linux a failed `fsync`
 //! may drop dirty pages and clear the error, so retrying is unsafe
 //! ("fsyncgate"). A poisoned WAL rejects all further writes; the process must
-//! restart, at which point recovery re-reads the on-disk state.
+//! restart, at which point recovery re-reads the on-disk state. When a
+//! periodic `Interval` sync fails, the commands of the batch being synced
+//! and every later one get [`WalError::Poisoned`]; records acknowledged
+//! earlier (at write) stay acknowledged but may not be durable. The poisoned
+//! writer then waits for commands only (it does not keep retrying the
+//! sync).
 //!
 //! # Recovery
 //!
@@ -995,12 +1005,23 @@ impl Writer {
         let mut batch: Vec<Cmd> = Vec::new();
         let mut last_sync = Instant::now();
         loop {
+            // A poisoned writer only fails commands (`process`); it waits for
+            // them rather than for a deadline it can no longer meet.
             let first = match self.sync {
-                SyncPolicy::Interval(d) if self.written_seq > self.synced_seq => {
+                SyncPolicy::Interval(d)
+                    if self.written_seq > self.synced_seq
+                        && !self.shared.poisoned.load(Ordering::SeqCst) =>
+                {
                     let wait = d.saturating_sub(last_sync.elapsed());
                     match rx.recv_timeout(wait) {
                         Ok(c) => Some(c),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Tests: the writer woke because the sync
+                            // deadline passed with nothing queued.
+                            #[cfg(feature = "failpoints")]
+                            fail::fail_point!("wal-interval-deadline");
+                            None
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
@@ -1030,6 +1051,14 @@ impl Writer {
                 }
             } else {
                 force_sync = true; // interval elapsed
+            }
+            // The deadline also holds while commands keep arriving: a batch
+            // processed after it has passed is synced, so continuous traffic
+            // cannot postpone the periodic sync.
+            if let SyncPolicy::Interval(d) = self.sync
+                && last_sync.elapsed() >= d
+            {
+                force_sync = true;
             }
             self.process(&mut batch, force_sync, &mut last_sync);
         }

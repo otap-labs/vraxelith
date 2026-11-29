@@ -115,8 +115,11 @@ impl Default for AuthSection {
 pub enum WalSync {
     /// fsync before acknowledging (group commit). Survives power loss.
     Always,
-    /// Acknowledge after write(2); fsync every `wal_sync_interval`. Survives
-    /// process crashes, may lose the last interval on OS crash/power loss.
+    /// Acknowledge after write(2); a sync is initiated once
+    /// `wal_sync_interval` has elapsed with writes unsynced (checked between
+    /// batches). Survives process crashes; unsynced writes may be lost on OS
+    /// crash/power loss (scheduling and I/O can extend that window past one
+    /// interval).
     Interval,
 }
 
