@@ -651,6 +651,13 @@ impl Engine {
             &wal_checked.segments,
             cfg.max_record_bytes,
         )?;
+        // Every segment the manifest lists must exist with its recorded
+        // size. Checked here, read-only, so a refused start keeps
+        // `MANIFEST.tmp` and unlisted files (orphans) an operator may need.
+        let segments = match &checked {
+            Some((m, _)) => listed_segments(&dir, m)?,
+            None => HashMap::new(),
+        };
         // Recovery: mutations start here.
         create_dir_durable(&dir.join(SEGMENTS_DIR))?;
         Manifest::remove_temp(&dir)?;
@@ -664,6 +671,7 @@ impl Engine {
         };
         let mut info = RecoveryInfo {
             manifest_version: manifest.version,
+            segments: segments.values().map(Vec::len).sum(),
             ..Default::default()
         };
 
@@ -676,30 +684,6 @@ impl Engine {
             })
             .collect();
         info.orphan_files_removed = remove_orphans(&dir.join(SEGMENTS_DIR), &live)?;
-
-        // Every referenced file must exist with the recorded size.
-        let mut segments: HashMap<StreamKey, Vec<Arc<SegmentHandle>>> = HashMap::new();
-        for entry in manifest.streams.values() {
-            let Some(key) = entry.key.clone() else {
-                continue;
-            };
-            for m in &entry.segments {
-                let p = dir.join(&m.path);
-                let len = fs::metadata(&p).map_err(|e| Error::io(&p, e))?.len();
-                if len != m.file_bytes {
-                    return Err(Error::Corruption(format!(
-                        "segment {} has {len} bytes, manifest says {}",
-                        p.display(),
-                        m.file_bytes
-                    )));
-                }
-                segments
-                    .entry(key.clone())
-                    .or_default()
-                    .push(SegmentHandle::new(&dir, m.clone()));
-                info.segments += 1;
-            }
-        }
 
         let mut wcfg = WalConfig::new(dir.join(WAL_DIR));
         wcfg.sync = cfg.wal_sync;
@@ -2761,30 +2745,83 @@ fn remove_unpublished(dir: &Path, rel_dir: &str, ids: std::ops::Range<u64>) {
     }
 }
 
-/// Read-only check that this build can replay every WAL record
-/// (`IngestPayload::decode` refuses older converter versions). Runs before
-/// recovery mutates anything; other WAL problems are left to WAL recovery.
+/// Read-only check that replay will decode every WAL record: the same
+/// `IngestPayload::decode` replay applies to each valid record (framing and
+/// checksum intact) of the required segments. It refuses older converter
+/// versions (`IncompatibleSchema`) and any payload header this build cannot
+/// read (`Corruption`). Runs before recovery mutates anything. Other WAL
+/// problems (torn tails, invalid framing) are left to WAL recovery, which
+/// repairs or refuses them; the scan stops at the first invalid record, as
+/// replay does. The request body is decoded only during replay.
 fn check_wal_replayable(wal_dir: &Path, segments: &[u64], max_record_bytes: usize) -> Result<()> {
     for &base in segments {
         let path = wal_dir.join(vraxelith_wal::segment_file_name(base));
-        let mut incompatible = None;
-        let _ =
-            vraxelith_wal::scan_segment(
-                &path,
-                max_record_bytes,
-                |rec| match IngestPayload::decode(rec.kind, rec.payload) {
-                    Err(e @ Error::IncompatibleSchema(_)) => {
-                        incompatible = Some(e);
-                        Err(vraxelith_wal::WalError::Closed)
-                    }
-                    _ => Ok(()),
-                },
-            );
-        if let Some(e) = incompatible {
+        let mut refused = None;
+        let _ = vraxelith_wal::scan_segment(&path, max_record_bytes, |rec| {
+            let seq = rec.seq;
+            match IngestPayload::decode(rec.kind, rec.payload) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    refused = Some(match e {
+                        Error::Corruption(m) => Error::Corruption(format!(
+                            "WAL record {seq} in {}: {m}; this build cannot replay it, so \
+                             startup refuses before recovery changes anything (database \
+                             files were left unchanged)",
+                            path.display()
+                        )),
+                        e => e,
+                    });
+                    Err(vraxelith_wal::WalError::Closed)
+                }
+            }
+        });
+        if let Some(e) = refused {
             return Err(e);
         }
     }
     Ok(())
+}
+
+/// Handles for every segment `m` lists, after checking (read-only, by file
+/// metadata) that each exists with the size the manifest records. Trace
+/// filters are optional here and are checked when they are loaded.
+fn listed_segments(
+    dir: &Path,
+    m: &Manifest,
+) -> Result<HashMap<StreamKey, Vec<Arc<SegmentHandle>>>> {
+    let mut segments: HashMap<StreamKey, Vec<Arc<SegmentHandle>>> = HashMap::new();
+    for entry in m.streams.values() {
+        let Some(key) = entry.key.clone() else {
+            continue;
+        };
+        for s in &entry.segments {
+            let p = dir.join(&s.path);
+            let len = match fs::metadata(&p) {
+                Ok(md) => md.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Corruption(format!(
+                        "segment {} listed in MANIFEST is missing; refusing to start \
+                         (database files were left unchanged)",
+                        p.display()
+                    )));
+                }
+                Err(e) => return Err(Error::io(&p, e)),
+            };
+            if len != s.file_bytes {
+                return Err(Error::Corruption(format!(
+                    "segment {} has {len} bytes, manifest says {}; refusing to start \
+                     (database files were left unchanged)",
+                    p.display(),
+                    s.file_bytes
+                )));
+            }
+            segments
+                .entry(key.clone())
+                .or_default()
+                .push(SegmentHandle::new(dir, s.clone()));
+        }
+    }
+    Ok(segments)
 }
 
 /// Reader rule: a build opens only data directories whose segments use its

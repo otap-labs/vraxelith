@@ -30,8 +30,9 @@ Code references are to `crates/vraxelith-wal` and `crates/vraxelith-storage`.
 * **Converter versions:** WAL payloads of an older converter version are refused
   (`IncompatibleSchema`), not reinterpreted (RISKS R-03).
 * **Recovery:** a read-only preflight first loads the manifest, checks the table schema
-  version and checks every WAL payload is replayable; a refused start changes nothing
-  on disk. Then recovery deletes orphans and replays the WAL above each stream's
+  version, checks every WAL payload header is replayable and checks that every segment
+  the manifest lists exists with its recorded size; a refused start changes nothing on
+  disk. Then recovery deletes orphans and replays the WAL above each stream's
   `flushed_seq`.
 * Every crash point in Section 7 is exercised by a test.
 
@@ -598,8 +599,17 @@ flowchart TD
    `Wal::open` runs. It refuses a missing required segment (from the start recorded in
    `wal/SYNCED`), gaps, damaged synced data or watermark slots, and `min_next_seq`
    beyond the end of a log that still holds records (RISKS R-37);
-4. `check_wal_replayable`: a read-only scan of every required WAL segment that decodes
-   each payload and returns `IncompatibleSchema` for any converter-version-1 record.
+4. `check_wal_replayable`: a read-only scan of every required WAL segment that applies
+   replay's own `IngestPayload::decode` to each valid record (framing and checksum
+   intact). It returns `IncompatibleSchema` for a converter-version-1 record and
+   `Corruption` for any other payload header this build refuses (unknown signal kind,
+   unsupported payload or converter version, truncated header, tenant not UTF-8). The
+   scan stops at the first invalid record, as replay does: torn tails and invalid
+   framing are left to `Wal::open`, which repairs or refuses them. The request body is
+   decoded only during replay;
+5. `listed_segments`: every segment the manifest lists must exist with its recorded
+   size (file metadata only; no Parquet read). Trace filters are optional here and are
+   checked when loaded. Contents are checked by `verify` and on read.
 
 Only then does recovery mutate anything: `MANIFEST.tmp` removal, orphan removal,
 `Wal::open` (truncation, new segment, watermark), replay, and (if needed) persisting the
@@ -608,11 +618,25 @@ schema upgrade.
 Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks,
 `Corruption` for a missing `MANIFEST` in an existing database, or a WAL `Corruption` from
 `validate`, or `wal_required` with the WAL gone, or a manifest whose envelope and body
-versions disagree) preserves the database contents: every file name and byte of the
-manifest, segments and WAL is unchanged, no directory is created, and no replacement WAL
-is created. The only possible change is `LOCK`: `acquire_lock` takes the lock before the
-preflight and creates the file if it is missing. The previous build can therefore still
-open it.
+versions disagree, or a WAL payload header the decoder refuses, or a listed segment
+that is missing or has another size than the manifest records) preserves the database
+contents: every file name and byte of the manifest, segments and WAL is unchanged, no
+directory is created, and no replacement WAL is created. That includes `MANIFEST.tmp`
+and unlisted (orphan) segment files, which an operator may need. The only possible
+change is `LOCK`: `acquire_lock` takes the lock before the preflight and creates the
+file if it is missing. The previous build can therefore still open it.
+
+The last two cases are covered by `tests/crash.rs`: a listed segment missing, one byte
+shorter or one byte longer, and a WAL record past the flushed rows with an unsupported
+payload version or a truncated header (written by the WAL's own writer, so framing,
+checksum and watermark are valid). Each is opened twice with a `MANIFEST.tmp` and an
+unlisted segment present, and every directory entry and byte (except a new, empty
+`LOCK`) is compared with the snapshot taken before.
+
+Not covered by the preflight: a WAL record whose header decodes but whose request body
+fails to decode or convert is found only during replay, after `MANIFEST.tmp` and
+orphan removal and `Wal::open`. The preflight does not decode request bodies, which
+would double startup decoding work.
 
 Why: previously `Engine::open` called the mutating `Wal::open` (new segment
 `00000000000000000002.wal` in format v2, watermark update) before the converter check.
