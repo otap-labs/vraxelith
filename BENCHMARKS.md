@@ -3,6 +3,12 @@
 All numbers below were measured by `crates/vraxelith-bench` and are
 reproducible from the raw JSON/logs in `bench-results/`.
 
+> **New here?** Start with [`docs/benchmarks.md`](docs/benchmarks.md), a
+> three-minute guide to the latest result (75,000 records/s through the
+> Collector, 2026-11-28) and how to check it. This file is the full log;
+> the 2026-11-28 reports are in `bench-results/` and not yet summarized
+> below.
+
 > **No competitor comparisons have been run yet**; nothing here supports a
 > claim relative to other systems.
 

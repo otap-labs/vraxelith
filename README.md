@@ -1,7 +1,10 @@
 # Vraxelith
 
-**Vraxelith** (*VRAK-seh-lith*) is a Rust-native database for OpenTelemetry
-logs, traces, and metrics.
+**Vraxelith** (*VRAK-seh-lith*) is a database for OpenTelemetry data. One
+server receives OpenTelemetry (OTLP) logs, spans, and metrics from your
+applications or an OpenTelemetry Collector, stores them on local disk, and
+lets you query them with SQL. It is written in Rust and runs as a single
+binary.
 
 > **Status: pre-release, not production-ready.** See
 > [`PRODUCTION_READINESS.md`](PRODUCTION_READINESS.md) for exactly what is
@@ -9,14 +12,161 @@ logs, traces, and metrics.
 
 ## Contents
 
+- [Quick start: store and query one log record](#quick-start-store-and-query-one-log-record)
+- [Where to go next](#where-to-go-next)
 - [What it is](#what-it-is)
 - [Why another telemetry database?](#why-another-telemetry-database)
 - [Architecture overview](#architecture-overview)
-- [Quick start](#quick-start)
+- [Running it for real](#running-it-for-real)
 - [Repository map](#repository-map)
 - [Development](#development)
 - [About the name](#about-the-name)
 - [Licence](#licence)
+
+## Quick start: store and query one log record
+
+You will build the server, start it on localhost with a throwaway data
+directory, send it one log record, read that record back with SQL, and
+stop it. Run every command from the repository root, in **one terminal**:
+later steps use shell variables set by earlier ones.
+
+**Prerequisites** (checked on Linux):
+
+- Git, `curl`, and Python 3 (standard library only, nothing to install).
+- Rust 1.94 or newer, for example from [rustup](https://rustup.rs).
+- A C compiler and linker, because two dependencies build C code
+  (`build-essential` on Debian and Ubuntu).
+- Network access and about 3 GB of free disk for the first build. It
+  took about 8 minutes on 16 vCPUs.
+- Ports 4317 and 4318 free on localhost.
+
+1. Get the code and build the server:
+
+   ```bash
+   git clone https://github.com/otap-labs/vraxelith.git
+   cd vraxelith
+   source scripts/env.sh   # keeps the cargo cache, build output and temp files inside the repo
+   cargo build --release --locked -p vraxelith-server
+   ```
+
+   The binary is `target/release/vraxelith`.
+
+2. Write a configuration with a temporary data directory. It listens on
+   `127.0.0.1` only and turns authentication off, which is for local
+   trials only:
+
+   ```bash
+   QS=$(mktemp -d)
+   cat > "$QS/vraxelith.toml" <<EOF
+   data_dir = "$QS/data"
+
+   [server]
+   grpc_addr = "127.0.0.1:4317"
+   http_addr = "127.0.0.1:4318"
+
+   [auth]
+   mode = "none"  # no API keys: local trial only
+   EOF
+   ```
+
+3. Start the server in the background and wait until it is ready:
+
+   ```bash
+   ./target/release/vraxelith serve --config "$QS/vraxelith.toml" > "$QS/server.log" 2>&1 &
+   SERVER_PID=$!
+   for _ in $(seq 30); do curl -sf http://127.0.0.1:4318/health/ready && break; sleep 1; done; echo
+   ```
+
+   Expected output: `ready`. If it does not appear, read
+   `"$QS/server.log"`. A warning there that authentication is disabled is
+   expected.
+
+4. Send one log record. OTLP over HTTP accepts protobuf only (JSON is not
+   implemented yet), so this short script encodes one record by hand with
+   the Python standard library. Real applications use an OpenTelemetry SDK
+   or Collector instead (see
+   [Sending data](docs/operations.md#sending-data)).
+
+   ```bash
+   python3 - <<'EOF'
+   import time, urllib.request
+
+   def varint(n):
+       out = bytearray()
+       while n > 0x7F:
+           out.append(n & 0x7F | 0x80)
+           n >>= 7
+       return bytes(out + bytes([n]))
+
+   def field(number, payload):  # a length-delimited protobuf field
+       return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+   def text(s):  # AnyValue { string_value }
+       return field(1, s.encode())
+
+   record = (                                                      # LogRecord
+       varint(1 << 3 | 1) + time.time_ns().to_bytes(8, "little")   # time_unix_nano
+       + varint(2 << 3) + varint(9)                                # severity_number: INFO
+       + field(3, b"INFO")                                         # severity_text
+       + field(5, text("hello from the quick start"))              # body
+   )
+   service = field(1, b"service.name") + field(2, text("quickstart"))  # KeyValue
+   resource_logs = field(1, field(1, service)) + field(2, field(2, record))
+   request = field(1, resource_logs)                     # ExportLogsServiceRequest
+
+   req = urllib.request.Request(
+       "http://127.0.0.1:4318/v1/logs", data=request,
+       headers={"Content-Type": "application/x-protobuf"})
+   with urllib.request.urlopen(req) as resp:
+       body = resp.read()
+       print(resp.status, "accepted" if not body else f"partial success: {body!r}")
+   EOF
+   ```
+
+   Expected output: `200 accepted`. With the default settings, the server
+   replies only after the record is written to its log on disk and
+   `fsync`ed.
+
+5. Query it with SQL:
+
+   ```bash
+   curl -s http://127.0.0.1:4318/api/v1/query \
+     -d '{"sql":"SELECT service_name, severity_text, body FROM logs"}'
+   echo
+   ```
+
+   Expected output (`elapsed_ms` varies):
+
+   ```json
+   {"row_count":1,"elapsed_ms":5.284,"rows":[{"service_name":"quickstart","severity_text":"INFO","body":"hello from the quick start"}]}
+   ```
+
+   The tables are `logs`, `spans`, and `metrics`; their columns are in
+   [`docs/design/data-model.md`](docs/design/data-model.md).
+
+6. Stop the server and delete the temporary directory:
+
+   ```bash
+   kill "$SERVER_PID"; wait "$SERVER_PID"
+   rm -rf "$QS"
+   ```
+
+   `kill` sends `SIGTERM`; the server flushes its in-memory data and exits
+   with status 0 (`shutting down` and `shutdown complete` in its log).
+   `Ctrl-C` also stops a server running in the foreground.
+
+## Where to go next
+
+- **How it works:** the [architecture overview](#architecture-overview)
+  below, then [`docs/architecture.md`](docs/architecture.md) for the write
+  and read paths, storage layout, durability, and recovery.
+- **How to contribute:** [`CONTRIBUTING.md`](CONTRIBUTING.md) follows the
+  record you just sent through the code and shows a first test to run.
+- **What has been measured:** [`docs/benchmarks.md`](docs/benchmarks.md)
+  is a three-minute guide to the latest results;
+  [`BENCHMARKS.md`](BENCHMARKS.md) is the full log.
+- **Running it for real** (API keys, TLS, Docker, backups, upgrades):
+  [`docs/operations.md`](docs/operations.md).
 
 ## What it is
 
@@ -111,46 +261,15 @@ For the detailed architecture (components, write and read paths, storage
 layout, recovery, security, and diagrams for each project phase), see
 [docs/architecture.md](docs/architecture.md).
 
-## Quick start
+## Running it for real
 
-1. Set up the repo-local environment (cargo cache and temp dir):
-
-   ```bash
-   source scripts/env.sh
-   ```
-
-2. Build the server:
-
-   ```bash
-   cargo build --release -p vraxelith-server
-   ```
-
-3. Write a minimal development config:
-
-   ```bash
-   cat > /tmp/vraxelith.toml <<'EOF'
-   data_dir = "/tmp/vraxelith-data"
-   [auth]
-   mode = "none"   # development only
-   EOF
-   ```
-
-4. Start the server:
-
-   ```bash
-   ./target/release/vraxelith serve --config /tmp/vraxelith.toml
-   ```
-
-5. Send OTLP to `localhost:4317` (gRPC) or `localhost:4318` (HTTP).
-
-6. Query it:
-
-   ```bash
-   curl -s -d '{"sql":"SELECT service_name, count(*) FROM spans GROUP BY 1"}' localhost:4318/api/v1/query
-   ```
-
-Production configuration, Docker, backups, and upgrades:
-[`docs/operations.md`](docs/operations.md).
+The quick start turns authentication off. For anything beyond a local
+trial, use API keys bound to tenants and roles, and TLS if the server is
+reachable from other machines. A starting configuration is
+[`deploy/vraxelith.toml`](deploy/vraxelith.toml).
+[`docs/operations.md`](docs/operations.md) covers configuration, Docker,
+sending data from a Collector, querying, monitoring, backups, integrity
+checks, and upgrades.
 
 ## Repository map
 
@@ -169,7 +288,10 @@ Production configuration, Docker, backups, and upgrades:
 
 | Path | Contents |
 |---|---|
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | First changes, a request traced through the code, checks before a pull request |
 | [`docs/architecture.md`](docs/architecture.md) | In-depth architecture: components, write/read paths, storage layout, recovery, security, per-phase diagrams |
+| [`docs/operations.md`](docs/operations.md) | Configuration, deployment, monitoring, backup, upgrades |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | Three-minute guide to the latest benchmark results and how to check them |
 | `docs/research` | Literature review, system comparisons, trade-offs, competitive and licence analysis |
 | `docs/design` | Storage engine, query, data model, OTLP behaviour |
 | [`docs/design/otlp-preservation.md`](docs/design/otlp-preservation.md) | Field-by-field OTLP preservation matrix |
@@ -178,6 +300,10 @@ Production configuration, Docker, backups, and upgrades:
 | `RISKS.md`, `BENCHMARKS.md`, `PRODUCTION_READINESS.md` | Project tracking: risks, benchmarks, readiness |
 
 ## Development
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) is the starting point: where to make a
+first change, a focused test to run, and the checks expected before a pull
+request. In short:
 
 1. Set up the environment:
 
@@ -194,16 +320,18 @@ Production configuration, Docker, backups, and upgrades:
 3. Lint:
 
    ```bash
+   cargo fmt --all -- --check
    cargo clippy --workspace --all-targets
    ```
 
-4. Run the benchmarks:
+4. Run the in-process benchmarks (only when a change needs measuring):
 
    ```bash
    cargo run --release -p vraxelith-bench -- --dir /path/on/disk/bench --out bench-results/run.json
    ```
 
-See [`docs/developer-guide.md`](docs/developer-guide.md).
+Crate dependencies, invariants, and how to add a column, index, or
+endpoint: [`docs/developer-guide.md`](docs/developer-guide.md).
 
 ## About the name
 
