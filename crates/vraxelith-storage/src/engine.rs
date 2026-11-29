@@ -1468,6 +1468,8 @@ impl Engine {
     /// Every compaction group now: (stream, partition, level) and its
     /// segments, sorted by id.
     fn compaction_groups(&self) -> Vec<(GroupKey, StreamKey, Vec<Arc<SegmentHandle>>)> {
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("compaction-groups");
         let st = self.state.read();
         let mut keys: Vec<&StreamKey> = st.segments.keys().collect();
         keys.sort();
@@ -1490,14 +1492,16 @@ impl Engine {
     }
 
     /// Unfit groups that no longer exist as they were (a segment joined or
-    /// left) are evaluated again.
+    /// left) are evaluated again. `unfit_merges` is not held while the
+    /// groups are read (that takes a state read guard, and `stats()` takes
+    /// the two in the other order). Only a round, under `compaction_slot`,
+    /// adds unfit groups, so none is added between the two steps.
     fn forget_changed_unfit_groups(&self) {
-        let mut unfit = self.unfit_merges.lock();
-        if unfit.is_empty() {
+        if self.unfit_merges.lock().is_empty() {
             return;
         }
         let now: HashSet<GroupKey> = self.compaction_groups().into_iter().map(|g| g.0).collect();
-        unfit.retain(|g| now.contains(g));
+        self.unfit_merges.lock().retain(|g| now.contains(g));
     }
 
     /// The first eligible group not in `skip` and not unfit, and the inputs
@@ -2028,17 +2032,24 @@ impl Engine {
         Ok(snapshot)
     }
 
+    /// Counters and sizes for monitoring. Takes no lock while holding
+    /// another: the state-derived values are a snapshot taken under a short
+    /// read guard, released before anything else is read.
     pub fn stats(&self) -> EngineStats {
         let c = &self.counters;
+        let (mem_bytes, n, bytes, rows) = {
+            let st = self.state.read();
+            let (mut n, mut bytes, mut rows) = (0u64, 0u64, 0u64);
+            for s in st.segments.values().flatten() {
+                n += 1;
+                bytes += s.meta.file_bytes;
+                rows += s.meta.rows;
+            }
+            (st.mem_bytes as u64, n, bytes, rows)
+        };
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("stats-after-state");
         let m = self.memory.stats();
-        let st = self.state.read();
-        let segs = st.segments.values().flatten();
-        let (mut n, mut bytes, mut rows) = (0u64, 0u64, 0u64);
-        for s in segs {
-            n += 1;
-            bytes += s.meta.file_bytes;
-            rows += s.meta.rows;
-        }
         EngineStats {
             ingest_requests: c.ingest_requests.load(Ordering::Relaxed),
             ingested_rows: c.ingested_rows.load(Ordering::Relaxed),
@@ -2057,7 +2068,7 @@ impl Engine {
             retention_bytes_deleted: c.retention_bytes_deleted.load(Ordering::Relaxed),
             malloc_trims: c.malloc_trims.load(Ordering::Relaxed),
             malloc_trim_micros: c.malloc_trim_micros.load(Ordering::Relaxed),
-            memtable_bytes: st.mem_bytes as u64,
+            memtable_bytes: mem_bytes,
             segments: n,
             segment_bytes: bytes,
             segment_rows: rows,
@@ -3053,6 +3064,166 @@ mod tests {
             fs::metadata(&copy).unwrap().ino(),
             fs::metadata(&live).unwrap().ino()
         );
+    }
+
+    /// Pause the first thread named `thread` that reaches failpoint `name`
+    /// until released, for at most 20 s (a failed test cannot leave it
+    /// paused). Other threads pass.
+    struct Pause {
+        reached: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Pause {
+        fn at(name: &str, thread: &'static str) -> Self {
+            let (reached_tx, reached) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = Mutex::new(release_rx);
+            let first = AtomicBool::new(true);
+            fail::cfg_callback(name, move || {
+                if std::thread::current().name() == Some(thread)
+                    && first.swap(false, Ordering::SeqCst)
+                {
+                    let _ = reached_tx.send(());
+                    let _ = release_rx.lock().recv_timeout(Duration::from_secs(20));
+                }
+            })
+            .unwrap();
+            Self { reached, release }
+        }
+
+        fn wait_reached(&self) -> bool {
+            self.reached.recv_timeout(Duration::from_secs(10)).is_ok()
+        }
+    }
+
+    /// Run `f` on a new named thread; its result arrives on the receiver. A
+    /// thread that never finishes is left behind (the test does not join it).
+    fn on_thread<T: Send + 'static>(
+        name: &'static str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .unwrap();
+        rx
+    }
+
+    fn until(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// Lock order between `stats()` (the monitoring entry point), compaction
+    /// and a state writer, with a nonempty unfit set. `state` is task-fair:
+    /// once a writer waits, new readers wait behind it. If `stats()` held
+    /// its state read guard while taking `unfit_merges`, and compaction held
+    /// `unfit_merges` while taking a state read guard, the three would wait
+    /// on each other for ever. Deterministic: `stats()` is paused right after
+    /// its state snapshot (`stats-after-state`), the writer is queued, and
+    /// compaction is paused where it reads the groups (`compaction-groups`).
+    /// There, each must hold nothing the other needs; then all three must
+    /// finish (bounded waits; a stuck thread is left behind, not joined).
+    /// Afterwards the unfit group is still skipped, and once it changes it
+    /// is merged.
+    #[test]
+    fn stats_compaction_and_a_queued_writer_never_deadlock() {
+        let _scenario = fail::FailScenario::setup();
+        let d = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, _) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+        let key = StreamKey::new("t", Signal::Logs);
+        rt.block_on(async {
+            for i in 0..3 {
+                ingest(&engine, i, BASE, MINUTE / 2).await;
+                engine.flush(true).await.unwrap();
+            }
+        });
+        let groups = engine.compaction_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].2.len(), 3, "eligible: min_segments = 3");
+        engine.unfit_merges.lock().insert(groups[0].0.clone());
+        let rows_before = rows(&engine, &key);
+
+        let in_stats = Pause::at("stats-after-state", "lock-order-stats");
+        let in_compaction = Pause::at("compaction-groups", "lock-order-compaction");
+        let e = engine.clone();
+        let stats = on_thread("lock-order-stats", move || e.stats());
+        assert!(in_stats.wait_reached(), "stats() reached its pause");
+        let stats_holds_state = engine.state.try_write().is_none();
+        let e = engine.clone();
+        let writer = on_thread("lock-order-writer", move || drop(e.state.write()));
+        let mut writer_done = false;
+        assert!(until(|| {
+            writer_done = writer_done || writer.try_recv().is_ok();
+            writer_done || engine.state.try_read().is_none()
+        }));
+        let writer_queued = !writer_done;
+        let e = engine.clone();
+        let compaction = on_thread("lock-order-compaction", move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(e.compact())
+        });
+        assert!(in_compaction.wait_reached(), "compaction reached its pause");
+        let compaction_holds_unfit = engine.unfit_merges.try_lock().is_none();
+        let _ = in_compaction.release.send(());
+        let _ = in_stats.release.send(());
+        let bound = Duration::from_secs(10);
+        let st = stats.recv_timeout(bound).ok();
+        writer_done = writer_done || writer.recv_timeout(bound).is_ok();
+        let merged = compaction.recv_timeout(bound).ok();
+        let seen = format!(
+            "stats holds state: {stats_holds_state}; writer queued behind it: {writer_queued}; \
+             compaction holds unfit_merges at its state read: {compaction_holds_unfit}; \
+             stats returned: {}; writer done: {writer_done}; compaction returned: {}",
+            st.is_some(),
+            merged.is_some()
+        );
+        if st.is_none() || !writer_done || merged.is_none() {
+            // Deadlocked: leave the stuck threads (and their engine
+            // references) behind; do not wait for them.
+            rt.shutdown_background();
+            std::mem::forget(engine);
+            panic!("deadlock: {seen}");
+        }
+        assert!(
+            !stats_holds_state && !compaction_holds_unfit,
+            "nested acquisition: {seen}"
+        );
+        // The unfit group was skipped, and stays unfit.
+        let st = st.unwrap();
+        assert_eq!(merged.unwrap().unwrap(), 0, "{seen}");
+        assert_eq!((st.compaction_unfit_groups, st.segments), (1, 3));
+        assert_eq!(engine.stats().compaction_unfit_groups, 1);
+        // Once the group changes (a fourth segment), it is evaluated again
+        // and merged.
+        let added = rt.block_on(async {
+            let n = ingest(&engine, 9, BASE, MINUTE / 2).await;
+            engine.flush(true).await.unwrap();
+            assert!(engine.compact().await.unwrap() >= 1);
+            n
+        });
+        let st = engine.stats();
+        assert_eq!(st.compaction_unfit_groups, 0);
+        assert!(st.segments < 4);
+        assert_eq!(rows(&engine, &key), rows_before + added);
     }
 
     /// A merge and a multi-partition flush prepared together reserve disjoint
