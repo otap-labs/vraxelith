@@ -1929,6 +1929,14 @@ impl Engine {
     /// contains every write acknowledged before this call. The copy is a valid
     /// data directory without a WAL. Returns the manifest written to `dest`
     /// (`wal_required = false`; the first open of the copy sets it).
+    ///
+    /// `dest` is claimed by creating it, which is atomic and exclusive across
+    /// engines and processes: of two backups to the same destination exactly
+    /// one proceeds, and the other fails with `Error::InvalidArgument`
+    /// without touching it. Files are hard-linked, or copied into newly
+    /// created files where links are unavailable; nothing in `dest` is ever
+    /// overwritten. If the backup fails before its manifest is written, it
+    /// removes what it created (and only that).
     pub async fn backup(&self, dest: &Path) -> Result<Manifest> {
         let dest = dest.to_path_buf();
         self.run_owned(move |e| async move { e.backup_owned(&dest).await })
@@ -1936,12 +1944,18 @@ impl Engine {
     }
 
     async fn backup_owned(&self, dest: &Path) -> Result<Manifest> {
-        if dest.exists() {
-            return Err(Error::InvalidArgument(format!(
-                "backup destination {} already exists",
-                dest.display()
-            )));
+        claim_backup_dir(dest)?;
+        let r = self.backup_claimed(dest).await;
+        if r.is_err() {
+            // Empty unless the copy left something it could not remove; a
+            // non-empty directory is left as it is.
+            let _ = fs::remove_dir(dest);
         }
+        r
+    }
+
+    /// `backup` into `dest`, which this call has just created (empty).
+    async fn backup_claimed(&self, dest: &Path) -> Result<Manifest> {
         // The forced flush prepares outside the publication lock and
         // publishes under it; `flush_slot` keeps other flushes out until
         // the copy is done. The copy holds the lock, so it sees one
@@ -1971,19 +1985,30 @@ impl Engine {
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _lease = lease;
             let _pinned = pinned;
-            for s in m.all_segments() {
-                for rel in std::iter::once(&s.path).chain(s.trace_filter_path.as_ref()) {
-                    let to = dest.join(rel);
-                    create_dir_durable(to.parent().expect("segment path has parent"))?;
-                    if fs::hard_link(src.join(rel), &to).is_err() {
-                        fs::copy(src.join(rel), &to).map_err(|e| Error::io(&to, e))?;
-                        fs::File::open(&to)
-                            .and_then(|f| f.sync_all())
-                            .map_err(|e| Error::io(&to, e))?;
+            // Entries this backup created, in creation order: on failure
+            // before the manifest, exactly these are removed.
+            let mut created: Vec<(PathBuf, bool)> = Vec::new();
+            let copied = (|| -> Result<()> {
+                for s in m.all_segments() {
+                    for rel in std::iter::once(&s.path).chain(s.trace_filter_path.as_ref()) {
+                        let to = dest.join(rel);
+                        create_backup_dirs(&dest, to.parent().expect("has parent"), &mut created)?;
+                        link_or_copy_new(&src.join(rel), &to)?;
+                        created.push((to, false));
                     }
                 }
+                Ok(())
+            })();
+            if let Err(e) = copied {
+                for (p, is_dir) in created.iter().rev() {
+                    let _ = if *is_dir {
+                        fs::remove_dir(p)
+                    } else {
+                        fs::remove_file(p)
+                    };
+                }
+                return Err(e);
             }
-            create_dir_durable(&dest)?;
             m.store(&dest)
         })
         .await
@@ -2601,6 +2626,92 @@ fn write_segment(
     })
 }
 
+/// Claim a backup destination by creating it: `create_dir` is atomic and
+/// fails if anything exists at `dest`, so at most one caller, in any engine
+/// or process, owns a given destination. Missing ancestors are created;
+/// the new entry is synced in its parent.
+fn claim_backup_dir(dest: &Path) -> Result<()> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    create_dir_durable(parent)?;
+    match fs::create_dir(dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::InvalidArgument(format!(
+                "backup destination {} already exists",
+                dest.display()
+            )));
+        }
+        Err(e) => return Err(Error::io(dest, e)),
+    }
+    crate::manifest::sync_dir(parent)
+}
+
+/// Create `dir` (inside the claimed `dest`) and its missing ancestors below
+/// `dest`, each exclusively: a directory this backup did not create is
+/// refused, never reused. Created directories are appended to `created`.
+fn create_backup_dirs(dest: &Path, dir: &Path, created: &mut Vec<(PathBuf, bool)>) -> Result<()> {
+    let rel = dir.strip_prefix(dest).expect("inside the destination");
+    let mut cur = dest.to_path_buf();
+    for c in rel.components() {
+        let parent = cur.clone();
+        cur.push(c);
+        if created.iter().any(|(p, d)| *d && *p == cur) {
+            continue;
+        }
+        fs::create_dir(&cur).map_err(|e| Error::io(&cur, e))?;
+        created.push((cur.clone(), true));
+        crate::manifest::sync_dir(&parent)?;
+    }
+    Ok(())
+}
+
+/// Put a copy of `src` at `to`, which must not exist: a hard link, or, where
+/// links are unavailable, a new file (`copy_new`). An existing `to` is an
+/// error in both cases and is left as it is.
+fn link_or_copy_new(src: &Path, to: &Path) -> Result<()> {
+    match backup_hard_link(src, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::io(to, e)),
+        Err(_) => copy_new(src, to),
+    }
+}
+
+fn backup_hard_link(src: &Path, to: &Path) -> std::io::Result<()> {
+    // Fault injection: hard links unavailable (e.g. another file system).
+    #[cfg(feature = "failpoints")]
+    fail::fail_point!("backup-hard-link", |_| Err(std::io::Error::new(
+        std::io::ErrorKind::CrossesDevices,
+        "injected: hard links unavailable"
+    )));
+    fs::hard_link(src, to)
+}
+
+/// Copy `src` into a new file at `to` (created exclusively), synced. If the
+/// copy fails after `to` was created, `to` (this call's own file) is
+/// removed.
+fn copy_new(src: &Path, to: &Path) -> Result<()> {
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|e| Error::io(to, e))?;
+    let r = fs::File::open(src)
+        .map_err(|e| Error::io(src, e))
+        .and_then(|mut f| {
+            std::io::copy(&mut f, &mut out)
+                .and_then(|_| out.sync_all())
+                .map_err(|e| Error::io(to, e))
+        });
+    if r.is_err() {
+        drop(out);
+        let _ = fs::remove_file(to);
+    }
+    r
+}
+
 /// Remove what a failed preparation wrote under its reserved ids: segment
 /// and trace-filter files, final or `.tmp`. Those ids were never published
 /// and are referenced by no manifest. Without this, every retry of a
@@ -2883,6 +2994,46 @@ mod tests {
         assert_eq!(SegmentIds::new(&m).next.load(Ordering::Acquire), 10);
         m.stream_mut(&key).segments.push(meta(u64::MAX));
         assert_eq!(SegmentIds::new(&m).reserve(1), Err(u64::MAX));
+    }
+
+    /// The reported collision: the target already exists as a hard link to
+    /// the live file (another backup linked it). Neither the link nor the
+    /// copy fallback may write to it: both refuse, and the live bytes are
+    /// unchanged. A plain existing file is refused the same way. Into a new
+    /// path, the copy is a separate file with the same bytes.
+    #[test]
+    fn backup_link_and_copy_never_write_to_an_existing_target() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("live.parquet");
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&live, &bytes).unwrap();
+        let linked = d.path().join("linked");
+        fs::hard_link(&live, &linked).unwrap();
+        let other = d.path().join("other");
+        fs::write(&other, b"someone else's").unwrap();
+        for to in [&linked, &other] {
+            let before = fs::read(to).unwrap();
+            let e = link_or_copy_new(&live, to).unwrap_err();
+            assert!(
+                matches!(&e, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+                "{e}"
+            );
+            let e = copy_new(&live, to).unwrap_err();
+            assert!(
+                matches!(&e, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+                "{e}"
+            );
+            assert_eq!(fs::read(to).unwrap(), before);
+        }
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+        let copy = d.path().join("copy");
+        copy_new(&live, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        assert_ne!(
+            fs::metadata(&copy).unwrap().ino(),
+            fs::metadata(&live).unwrap().ino()
+        );
     }
 
     /// A merge and a multi-partition flush prepared together reserve disjoint
