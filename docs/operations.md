@@ -481,7 +481,10 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | Startup error `incompatible data directory: a WAL record was written by converter version 1 ...` | WAL written by an older build, not drained | See (7) |
 | Startup error `incompatible data directory: ... table schema version X, but this build reads only version Y` | Data written by a build with another schema version | See (6) |
 | Startup warning `truncating torn tail` | Crash during a WAL write | See (3) |
-| `segment ... has N bytes, manifest says M` | Segment file damaged or replaced | Restore that file from backup; `vraxelith verify` |
+| Startup error `data corruption: segment ... listed in MANIFEST is missing; refusing to start (database files were left unchanged)` | A segment file the manifest lists was deleted or lost | See (8) |
+| Startup error `data corruption: segment ... has N bytes, manifest says M; refusing to start (database files were left unchanged)` | Segment file truncated, extended or replaced | See (8) |
+| Startup error `data corruption: WAL record N in .../wal/<file>: WAL payload: ...; this build cannot replay it ...` | A WAL record with intact framing and checksum whose payload header this build cannot read (written by another build, or damaged before its checksum was computed) | See (8) |
+| `segment ... has N bytes, manifest says M` (compaction, not at startup) | Segment file changed after startup | Restore that file from backup; `vraxelith verify` |
 | 503 with `Retry-After` on ingest | Memory budget exceeded or engine read-only | See (2) |
 | Queries return 413 | Result above `query.max_result_rows` | Add `LIMIT` or aggregate |
 | Queries return 429 | `max_concurrent_queries` reached | Retry, or raise the limit if memory allows |
@@ -510,3 +513,9 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
    start is detected by a read-only preflight and leaves the data directory
    untouched (every file name and byte, except `LOCK`, created if missing), so the old build can
    still open it.
+8. Refused by the read-only startup preflight: every file is left as it was,
+   including `MANIFEST.tmp` and unlisted segment files, so nothing an
+   investigation may need is removed (only `LOCK` may be created). Restore
+   the named file from a backup, or the whole data directory; a later start
+   then removes the leftovers as usual. A WAL record this build cannot read
+   may need the build that wrote it.

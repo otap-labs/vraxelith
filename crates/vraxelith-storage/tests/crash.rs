@@ -2950,3 +2950,272 @@ fn the_background_flush_worker_publishes_while_the_background_merge_is_paused() 
     model.check(&engine);
     rt.block_on(engine.shutdown()).unwrap();
 }
+
+/// Every directory (`None`) and file (its bytes) under `dir`, by relative
+/// path.
+fn entries(dir: &std::path::Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().to_string();
+            if p.is_dir() {
+                out.insert(rel, None);
+                stack.push(p);
+            } else {
+                out.insert(rel, Some(std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// Entries added, removed or changed from `a` to `b`.
+fn entry_diff(
+    a: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    b: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+) -> Vec<String> {
+    let mut d = Vec::new();
+    for (k, v) in a {
+        match b.get(k) {
+            None => d.push(format!("removed {k}")),
+            Some(w) if w != v => d.push(format!(
+                "changed {k} ({} -> {} bytes)",
+                v.as_ref().map_or(0, Vec::len),
+                w.as_ref().map_or(0, Vec::len)
+            )),
+            _ => {}
+        }
+    }
+    for k in b.keys().filter(|k| !a.contains_key(*k)) {
+        d.push(format!("added {k}"));
+    }
+    d
+}
+
+/// Two consecutive opens must fail, and leave every directory entry and file
+/// byte as it was before the first. One exception: startup takes the
+/// directory lock first, so an absent `LOCK` may be created (empty); the
+/// caller removes it beforehand so the exception is exercised. Returns the
+/// error message of each attempt, checked against `want` after the files.
+fn assert_refused_unchanged(
+    rt: &tokio::runtime::Runtime,
+    dir: &std::path::Path,
+    want: &[&str],
+) -> Vec<String> {
+    let before = entries(dir);
+    assert!(!before.contains_key("LOCK"), "remove LOCK first");
+    let mut allowed = before.clone();
+    allowed.insert("LOCK".into(), Some(Vec::new()));
+    let mut msgs = Vec::new();
+    for attempt in 1..=2 {
+        let msg = match rt.block_on(Engine::open(config(dir))) {
+            Err(e) => e.to_string(),
+            Ok((_, info)) => panic!("attempt {attempt}: opened ({info:?})"),
+        };
+        let changed = entry_diff(&allowed, &entries(dir));
+        assert!(
+            changed.is_empty(),
+            "attempt {attempt} failed with {msg:?} but changed {changed:?}"
+        );
+        for w in want {
+            assert!(msg.contains(w), "attempt {attempt}: {msg:?} lacks {w:?}");
+        }
+        msgs.push(msg);
+    }
+    msgs
+}
+
+/// A `MANIFEST.tmp` and an unlisted segment file, as an interrupted
+/// publication and an unpublished flush would leave them; their bytes are
+/// recognizable. Also removes `LOCK` (see `assert_refused_unchanged`).
+fn plant_leftovers(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::write(dir.join("MANIFEST.tmp"), b"recognizable MANIFEST.tmp").unwrap();
+    let orphan = dir.join("segments/t/logs/7777777777777777.parquet");
+    std::fs::write(&orphan, b"recognizable unlisted segment").unwrap();
+    std::fs::remove_file(dir.join("LOCK")).unwrap();
+    orphan
+}
+
+/// Flushed segments (logs, and spans with trace filters), then two
+/// acknowledged requests only in the WAL; the process then stops without a
+/// shutdown.
+fn database_with_segments_and_wal_rows(
+    rt: &tokio::runtime::Runtime,
+    dir: &std::path::Path,
+) -> Model {
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+    rt.block_on(async {
+        ingest_some(&engine, &mut model, 1, 4).await;
+        engine.flush(true).await.unwrap();
+        ingest_some(&engine, &mut model, 2, 2).await;
+    });
+    model.check(&engine);
+    drop(engine);
+    model
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SegmentDamage {
+    Missing,
+    Shorter,
+    Longer,
+}
+
+/// Independent review: startup removed `MANIFEST.tmp` and unlisted segment
+/// files before checking that every segment the manifest lists exists with
+/// its recorded size. A listed segment is missing or has the wrong size:
+/// two opens refuse, naming it, and change nothing (the leftovers an
+/// operator may need stay). With the segment restored, the next open
+/// removes the leftovers, replays the WAL rows and verifies clean.
+fn listed_segment_damage_is_refused_before_cleanup(damage: SegmentDamage) {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let model = database_with_segments_and_wal_rows(&rt, d.path());
+    let m = Manifest::load(d.path()).unwrap().unwrap();
+    let seg = m.all_segments().next().unwrap().clone();
+    let path = d.path().join(&seg.path);
+    let original = std::fs::read(&path).unwrap();
+    assert_eq!(original.len() as u64, seg.file_bytes);
+    let orphan = plant_leftovers(d.path());
+    let want_size = match damage {
+        SegmentDamage::Missing => {
+            std::fs::remove_file(&path).unwrap();
+            None
+        }
+        SegmentDamage::Shorter => {
+            std::fs::write(&path, &original[..original.len() - 1]).unwrap();
+            Some(original.len() - 1)
+        }
+        SegmentDamage::Longer => {
+            std::fs::write(&path, [&original[..], b"x"].concat()).unwrap();
+            Some(original.len() + 1)
+        }
+    };
+    let name = path.display().to_string();
+    let detail = match want_size {
+        None => "is missing".to_string(),
+        Some(n) => format!("has {n} bytes, manifest says {}", seg.file_bytes),
+    };
+    assert_refused_unchanged(&rt, d.path(), &[&name, &detail, "left unchanged"]);
+
+    std::fs::write(&path, &original).unwrap();
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert_eq!(info.orphan_files_removed, 1, "{damage:?}");
+    assert!(!orphan.exists() && !d.path().join("MANIFEST.tmp").exists());
+    assert_eq!(info.wal_records_replayed, 2);
+    model.check(&engine);
+    assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+}
+
+#[test]
+fn missing_listed_segment_is_refused_before_cleanup() {
+    listed_segment_damage_is_refused_before_cleanup(SegmentDamage::Missing);
+}
+
+#[test]
+fn shorter_listed_segment_is_refused_before_cleanup() {
+    listed_segment_damage_is_refused_before_cleanup(SegmentDamage::Shorter);
+}
+
+#[test]
+fn longer_listed_segment_is_refused_before_cleanup() {
+    listed_segment_damage_is_refused_before_cleanup(SegmentDamage::Longer);
+}
+
+/// Append one record to the WAL of a closed database with the WAL's own
+/// writer (valid framing, checksum and synced watermark), as kind `Logs`.
+fn append_wal_record(rt: &tokio::runtime::Runtime, dir: &std::path::Path, payload: Vec<u8>) -> u64 {
+    let cfg = config(dir);
+    let mut w = vraxelith_wal::WalConfig::new(dir.join("wal"));
+    w.segment_bytes = cfg.wal_segment_bytes;
+    w.max_record_bytes = cfg.max_record_bytes;
+    w.min_next_seq = Manifest::load(dir).unwrap().unwrap().max_seq + 1;
+    let (wal, _) = vraxelith_wal::Wal::open(w).unwrap();
+    let seq = rt
+        .block_on(wal.append(vraxelith_model::Signal::Logs.as_u8(), payload.into()))
+        .unwrap();
+    wal.close().unwrap();
+    seq
+}
+
+/// A logs request as the engine's WAL payload: (payload, its rows).
+fn logs_payload(seed: u64) -> (Vec<u8>, arrow::array::RecordBatch) {
+    use prost::Message;
+    let r = synth::logs_request(seed, 1, 7, BASE, 1_000);
+    let batch = convert_logs(&r, 0).unwrap().batch;
+    let p = vraxelith_storage::payload::IngestPayload {
+        signal: vraxelith_model::Signal::Logs,
+        tenant: "t".into(),
+        ingest_ns: 0,
+        request: r.encode_to_vec().into(),
+    };
+    (p.encode().to_vec(), batch)
+}
+
+/// Independent review: the read-only WAL preflight refused only payloads
+/// from an older converter and ignored every other `IngestPayload::decode`
+/// error, so a record with valid framing and checksum but a payload header
+/// this build refuses failed only during replay, after recovery had
+/// changed files. The record is acknowledged and after the flushed rows,
+/// so it must be replayed. Two opens refuse with the decoder's own error
+/// (the scan reached it) and change nothing.
+fn invalid_wal_payload_header_is_refused_before_recovery_changes_files(
+    header: fn(Vec<u8>) -> Vec<u8>,
+    want: &str,
+) {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    database_with_segments_and_wal_rows(&rt, d.path());
+    let (good, _) = logs_payload(9);
+    let seq = append_wal_record(&rt, d.path(), header(good));
+    assert!(wal_seqs(d.path()).contains(&seq));
+    assert!(seq > Manifest::load(d.path()).unwrap().unwrap().max_seq);
+    plant_leftovers(d.path());
+    assert_refused_unchanged(&rt, d.path(), &["WAL payload", want]);
+}
+
+#[test]
+fn wal_payload_with_an_unsupported_version_is_refused_before_recovery_changes_files() {
+    invalid_wal_payload_header_is_refused_before_recovery_changes_files(
+        |mut p| {
+            p[0] = 99;
+            p
+        },
+        "unsupported payload version 99",
+    );
+}
+
+#[test]
+fn wal_payload_with_a_truncated_header_is_refused_before_recovery_changes_files() {
+    invalid_wal_payload_header_is_refused_before_recovery_changes_files(
+        |p| p[..3].to_vec(),
+        "truncated header",
+    );
+}
+
+/// Control for the two tests above: the same database and the same way of
+/// appending a record, with a valid payload. The open removes the
+/// leftovers, replays all three WAL records (the appended one included)
+/// and verifies clean.
+#[test]
+fn wal_record_appended_by_the_same_writer_with_a_valid_header_is_replayed() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut model = database_with_segments_and_wal_rows(&rt, d.path());
+    let (good, batch) = logs_payload(9);
+    append_wal_record(&rt, d.path(), good);
+    model.add(&StreamKey::new("t", vraxelith_model::Signal::Logs), &batch);
+    let orphan = plant_leftovers(d.path());
+    let (engine, info) = rt.block_on(Engine::open(config(d.path()))).unwrap();
+    assert_eq!(info.orphan_files_removed, 1);
+    assert!(!orphan.exists() && !d.path().join("MANIFEST.tmp").exists());
+    assert_eq!(info.wal_records_replayed, 3);
+    model.check(&engine);
+    assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+}
