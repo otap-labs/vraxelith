@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-11-15._ Checkpoint for continuing work in a new session.
+_Last updated: 2026-11-28._ Checkpoint for continuing work in a new session.
 
 ## Where things stand
 

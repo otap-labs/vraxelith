@@ -1012,18 +1012,50 @@ and physical reads, see `bench-results/2026-11-15-format.md`.
 
 ## Not yet measured
 
-All results above are **engine** (in-process) benchmarks. PLAN step 12
-(milestone 4) adds the missing methodology: Collector-to-server
-(transport) runs, concurrent signals and queries, cold cache, cardinality
-churn, steady-state flush/compaction debt, result validation for all three
-signals, and a definition of bytes/point (RISKS R-12).
+The engine benchmarks at the top of this file are in-process. Later
+entries also drive the production server over OTLP, mostly through an
+OpenTelemetry Collector, with all three signals and queries running
+together. PLAN step 12 (milestone 4) and [R-12](RISKS.md#r-12) list the
+methodology. Each item below says what has been measured and what is
+still open.
 
-- End-to-end over gRPC/HTTP (network, decode, auth).
-- Cold-cache queries (drop page cache; WSL2 makes this unreliable). The
+- **Transport (gRPC/HTTP).** Measured on one host over loopback, with
+  authentication off and no TLS: Collector to server over OTLP/gRPC and
+  OTLP/HTTP protobuf at 50k
+  ([comparison](#opentelemetry-collector-to-server-otlpgrpc-vs-otlphttp-50k-2026-11-24),
+  [report](bench-results/2026-11-24-collector-transport-50k/README.md)),
+  and a generator sending OTLP/gRPC straight to the server
+  ([R-28 at 25k](#r-28-server-vs-in-process-memory-at-25000-recordss-2026-11-22)).
+  Open: a real network between client and server, TLS, and the cost of
+  API-key authentication.
+- **Queries during ingestion.** Measured: logs, spans and metric points
+  ingested together (50/30/20% of records) while trace-by-id and logs
+  time-window queries run throughout, in-process
+  ([sustained mixed load](#sustained-mixed-load-2026-11-2122)) and through
+  the Collector at 50k-100k
+  ([transport](bench-results/2026-11-24-collector-transport-50k/README.md),
+  [rate ramp](bench-results/2026-11-24-collector-rate-ramp/README.md),
+  [75k backlog](bench-results/2026-11-25-compaction-backlog-75k/README.md),
+  [75k A/Bs](#concurrent-flush-and-compaction-at-75k-two-ab-experiments-2026-11-28)).
+  These report query latency and correctness under ingest, and the time
+  until an acknowledged record is queryable. Open: one client issued the
+  queries one after another, so these runs do not establish maximum
+  concurrent query throughput. Metrics were not queried under load.
+- **Result validation.** Measured in the Collector runs: post-drain row
+  counts against offered counts for each signal, and fixture-checked
+  results of the span and log queries. Open: checking stored content row
+  by row after a run under load.
+- **Cold-cache queries** (drop page cache; WSL2 makes this unreliable). The
   segment format benchmark evicts its files from the guest page cache; see
   its limits.
-- Concurrent query throughput; queries during peak ingest.
-- Retention cleanup cost; long-run compaction overhead.
+- **Compaction over time.** Measured: whether work waiting for compaction
+  keeps growing during 30-minute runs at 50k and 75k
+  ([backlog](#compaction-backlog-at-75k-30-minute-runs-2026-11-25)). Open:
+  runs longer than 30 minutes, to show whether compaction reaches a steady
+  state.
+- **Retention cleanup cost.** Not measured.
+- **Cardinality churn**, and a definition of bytes per point (R-12). Not
+  measured or defined.
 - Object-storage requests (no object-storage tier yet).
 - Any competitor - milestone 7 (PLAN step 30; product evidence, not a
   release gate):
