@@ -249,10 +249,12 @@ mod trim_enabled {
 
     /// The trim starts only after the round has released `compaction_slot`
     /// and every merge reservation: while it is paused, an explicit
-    /// `compact()` takes the slot at once and nothing is reserved. A
-    /// memtable due by age (no size notification) that appeared during the
-    /// merge is flushed while the trim is still paused: the trim does not
-    /// delay it.
+    /// `compact()` takes the slot at once. A memtable due by age (no size
+    /// notification) that appeared during the merge is flushed while the
+    /// trim is still paused: the trim does not delay it. Once that flush has
+    /// published (it releases its own reservation before publishing),
+    /// nothing is reserved while the trim is still paused. Checked only
+    /// then: before, the flush may legitimately hold its reservation.
     #[test]
     fn the_trim_holds_nothing_and_does_not_delay_a_due_flush() {
         let scenario = fail::FailScenario::setup();
@@ -277,9 +279,7 @@ mod trim_enabled {
         let trim = Gate::at("maintenance-before-malloc-trim", || {});
         let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_secs(30)));
         trim.wait_reached();
-        let st = engine.stats();
-        assert_eq!(st.compactions, 1);
-        assert_eq!(st.maintenance_reserved_bytes, 0, "reservations released");
+        assert_eq!(engine.stats().compactions, 1);
         assert_eq!(
             rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), engine.compact()).await
@@ -293,7 +293,9 @@ mod trim_enabled {
                 == 0),
             "the due flush ran while the trim was paused"
         );
-        assert_eq!(engine.stats().malloc_trims, 0, "trim still paused");
+        let st = engine.stats();
+        assert_eq!(st.maintenance_reserved_bytes, 0, "reservations released");
+        assert_eq!(st.malloc_trims, 0, "trim still paused");
         trim.release();
         assert!(wait_until(Duration::from_secs(5), || engine
             .stats()
