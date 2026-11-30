@@ -1,0 +1,1 @@
+{"accepted_per_logs_request":200,"body_bytes":1000,"expected_rows":{"logs":98400,"spans":14760},"rejected_per_logs_request":2000,"requests_acknowledged":984}
