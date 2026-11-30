@@ -1,0 +1,949 @@
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index 520b38b..50fde0d 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -258,6 +258,8 @@ struct Memtable {
+     bytes: usize,
+     rows: usize,
+     created: Option<Instant>,
++    /// DIAGNOSTIC: when the memtable became due for flush, and why.
++    due: Option<(Instant, &'static str)>,
+ }
+ 
+ impl Memtable {
+@@ -907,10 +909,12 @@ impl Engine {
+ 
+     /// Take the publication lock (always last: after a slot, never before
+     /// one). Records the holding task for `assert_not_publishing`.
+-    async fn lock_publish(&self) -> PublishGuard<'_> {
++    async fn lock_publish(&self, who: &'static str) -> PublishGuard<'_> {
++        let req = crate::events::monotonic_s();
+         let guard = self.manifest.lock().await;
+         *self.publish_holder.lock() = tokio::task::try_id();
+         PublishGuard {
++            _diag: crate::events::acquired(who, req),
+             guard,
+             holder: &self.publish_holder,
+         }
+@@ -956,6 +960,7 @@ impl Engine {
+         }
+         let freeze = sm.active.bytes >= self.cfg.memtable_flush_bytes;
+         if freeze {
++            sm.active.due = Some((Instant::now(), "size"));
+             sm.freeze();
+         }
+         st.mem_bytes += added;
+@@ -1215,6 +1220,21 @@ impl Engine {
+             let mut work = Vec::new();
+             for (k, sm) in st.mem.iter_mut() {
+                 if force || self.active_due(&sm.active) {
++                    if sm.active.due.is_none() && !sm.active.is_empty() {
++                        let now = Instant::now();
++                        let aged = sm
++                            .active
++                            .created
++                            .map(|c| c + self.cfg.memtable_max_age)
++                            .filter(|d| *d <= now);
++                        sm.active.due = Some(if sm.active.bytes >= self.cfg.memtable_flush_bytes {
++                            (now, "size_late")
++                        } else if let Some(d) = aged {
++                            (d, "age")
++                        } else {
++                            (now, "forced")
++                        });
++                    }
+                     sm.freeze();
+                 }
+                 work.extend(sm.frozen.iter().map(|m| (k.clone(), m.clone())));
+@@ -1237,11 +1257,33 @@ impl Engine {
+     /// the latest manifest. After a fatal error the prepared files are left
+     /// for the next open to remove.
+     async fn flush_memtable(&self, key: &StreamKey, mt: Arc<Memtable>) -> Result<usize> {
++        let diag_mt = mt.clone();
++        let diag_start = if mt.is_empty() {
++            0.0
++        } else {
++            self.diag_flush_start(key, &mt)
++        };
+         match self.prepare_flush(key, mt).await? {
+             Some(p) => {
+-                let mut manifest = self.lock_publish().await;
++                let lock_req = crate::events::monotonic_s();
++                let mut manifest = self.lock_publish("flush").await;
++                let lock_acq = crate::events::monotonic_s();
+                 self.check_not_fatal()?;
+-                self.publish_flush(&mut manifest, p).await
++                let (rows, bytes) = (
++                    p.metas.iter().map(|m| m.rows).sum::<u64>(),
++                    p.metas.iter().map(|m| m.file_bytes).sum::<u64>(),
++                );
++                let n = self.publish_flush(&mut manifest, p).await?;
++                drop(manifest);
++                self.diag_flush_end(
++                    key,
++                    &diag_mt,
++                    diag_start,
++                    Some((lock_req, lock_acq)),
++                    rows,
++                    bytes,
++                );
++                Ok(n)
+             }
+             None => Ok(0),
+         }
+@@ -1513,7 +1555,35 @@ impl Engine {
+             if self.closing.load(Ordering::SeqCst) {
+                 break;
+             }
+-            match self.merge(&key, inputs).await? {
++            let ms = Instant::now();
++            let bytes_in: u64 = inputs.iter().map(|s| s.meta.file_bytes).sum();
++            let level = inputs.iter().map(|s| s.meta.level).max().unwrap_or(0) + 1;
++            let n_in = inputs.len();
++            let partition = inputs[0].meta.partition_start;
++            *crate::events::MERGING.lock().unwrap() = inputs.iter().map(|s| s.meta.id).collect();
++            crate::events::record(
++                "merge_start",
++                serde_json::json!({"stream": key.to_string(), "level": level, "inputs": n_in,
++                    "bytes_in": bytes_in, "partition": partition}),
++            );
++            self.diag_eligible("merge_start");
++            let r = self.merge(&key, inputs).await;
++            crate::events::MERGING.lock().unwrap().clear();
++            crate::events::record(
++                "merge_end",
++                serde_json::json!({"stream": key.to_string(), "level": level, "inputs": n_in,
++                    "bytes_in": bytes_in, "ok": matches!(r, Ok(MergeOutcome::Merged)),
++                    "outcome": match &r {
++                        Ok(MergeOutcome::Merged) => "merged",
++                        Ok(MergeOutcome::Stale) => "stale",
++                        Ok(MergeOutcome::Deferred) => "deferred",
++                        Ok(MergeOutcome::Unfit { .. }) => "unfit",
++                        Err(_) => "error",
++                    },
++                    "duration_s": ms.elapsed().as_secs_f64()}),
++            );
++            self.diag_eligible("merge_end");
++            match r? {
+                 MergeOutcome::Merged => round.merges += 1,
+                 // An input was removed meanwhile (retention): the group has
+                 // changed, so pick again.
+@@ -1537,6 +1607,142 @@ impl Engine {
+         }
+         Ok(round)
+     }
++    /// DIAGNOSTIC: work eligible for compaction under the picker's grouping
++    /// rules (stream, partition, level; `min_segments`; oldest first;
++    /// `max_input_bytes` cap; at least 2 inputs), repeating the pick within
++    /// each group as the picker would if nothing else changed. Inputs of the
++    /// merge in progress are excluded and reported separately. Reads state
++    /// only. Identical in both arms.
++    fn diag_eligible(&self, after: &str) {
++        if !crate::events::enabled() {
++            return;
++        }
++        let merging: HashSet<u64> = crate::events::MERGING
++            .lock()
++            .unwrap()
++            .iter()
++            .copied()
++            .collect();
++        let st = self.state.read();
++        let opts = &self.cfg.compaction;
++        let (mut groups, mut picks, mut segs, mut bytes, mut max_pick) =
++            (0u64, 0u64, 0u64, 0u64, 0u64);
++        let (mut live, mut live_bytes, mut merging_bytes) = (0u64, 0u64, 0u64);
++        let mut by_level: BTreeMap<u32, u64> = BTreeMap::new();
++        for list in st.segments.values() {
++            let mut g: BTreeMap<(i64, u32), Vec<&Arc<SegmentHandle>>> = BTreeMap::new();
++            for s in list {
++                live += 1;
++                live_bytes += s.meta.file_bytes;
++                if merging.contains(&s.meta.id) {
++                    merging_bytes += s.meta.file_bytes;
++                    continue;
++                }
++                g.entry((s.meta.partition_start, s.meta.level))
++                    .or_default()
++                    .push(s);
++            }
++            for ((_, level), mut v) in g {
++                v.sort_by_key(|s| s.meta.id);
++                let mut rest: &[&Arc<SegmentHandle>] = &v;
++                let mut counted = false;
++                while rest.len() >= opts.min_segments {
++                    let (mut n, mut b) = (0usize, 0u64);
++                    for s in rest {
++                        if n > 0 && b + s.meta.file_bytes > opts.max_input_bytes {
++                            break;
++                        }
++                        b += s.meta.file_bytes;
++                        n += 1;
++                    }
++                    if n < 2 {
++                        break;
++                    }
++                    picks += 1;
++                    segs += n as u64;
++                    bytes += b;
++                    max_pick = max_pick.max(b);
++                    *by_level.entry(level).or_default() += n as u64;
++                    counted = true;
++                    rest = &rest[n..];
++                }
++                if counted {
++                    groups += 1;
++                }
++            }
++        }
++        let mem_bytes = st.mem_bytes;
++        drop(st);
++        crate::events::record(
++            "eligible",
++            serde_json::json!({"after": after, "groups": groups, "picks": picks, "segments": segs,
++                "bytes": bytes, "max_pick_bytes": max_pick, "by_level": by_level,
++                "merging_segments": merging.len(), "merging_bytes": merging_bytes,
++                "live_segments": live, "live_bytes": live_bytes, "mem_bytes": mem_bytes}),
++        );
++    }
++
++    /// DIAGNOSTIC: `flush_start` (as in the backlog runs) for a memtable
++    /// whose flush starts now. Identical in both arms.
++    fn diag_flush_start(&self, key: &StreamKey, mt: &Memtable) -> f64 {
++        let now = Instant::now();
++        let start_t = crate::events::monotonic_of(now);
++        if crate::events::enabled() {
++            let (mem_bytes, frozen) = {
++                let st = self.state.read();
++                (
++                    st.mem_bytes,
++                    st.mem.values().map(|m| m.frozen.len()).sum::<usize>(),
++                )
++            };
++            crate::events::record(
++                "flush_start",
++                serde_json::json!({
++                    "stream": key.to_string(),
++                    "reason": mt.due.map(|d| d.1),
++                    "due_t": mt.due.map(|d| crate::events::monotonic_of(d.0)),
++                    "delay_s": mt.due.map(|d| now.saturating_duration_since(d.0).as_secs_f64()),
++                    "bytes": mt.bytes,
++                    "rows": mt.rows,
++                    "mem_bytes": mem_bytes,
++                    "frozen": frozen,
++                }),
++            );
++        }
++        start_t
++    }
++
++    /// DIAGNOSTIC: `flush_end` once the memtable's segments are published
++    /// (manifest stored and state swapped): due, start, publication-lock
++    /// request and acquisition (arm B; arm A holds the lock for the whole
++    /// pass), and publication times.
++    #[allow(clippy::too_many_arguments)]
++    fn diag_flush_end(
++        &self,
++        key: &StreamKey,
++        mt: &Memtable,
++        start_t: f64,
++        lock: Option<(f64, f64)>,
++        rows: u64,
++        file_bytes: u64,
++    ) {
++        if crate::events::enabled() {
++            let published_t = crate::events::monotonic_s();
++            let due_t = mt.due.map(|d| crate::events::monotonic_of(d.0));
++            crate::events::record(
++                "flush_end",
++                serde_json::json!({"stream": key.to_string(), "reason": mt.due.map(|d| d.1),
++                    "rows": rows, "file_bytes": file_bytes,
++                    "due_t": due_t, "start_t": start_t, "published_t": published_t,
++                    "lock_requested_t": lock.map(|l| l.0), "lock_acquired_t": lock.map(|l| l.1),
++                    "due_to_start_s": due_t.map(|d| start_t - d),
++                    "start_to_publication_s": published_t - start_t,
++                    "due_to_publication_s": due_t.map(|d| published_t - d),
++                    "duration_s": published_t - start_t}),
++            );
++        }
++        self.diag_eligible("flush");
++    }
+ 
+     /// Every compaction group now: (stream, partition, level) and its
+     /// segments, sorted by id.
+@@ -1740,8 +1946,12 @@ impl Engine {
+         let lens: Vec<u64> = inputs.iter().map(|s| s.meta.file_bytes).collect();
+         let lease = self.lease.clone();
+         let memory = self.memory.clone();
++        let diag_stream = key.to_string();
++        let diag_admitted = res.bytes();
++        let diag_inputs = inputs.len();
+         let (r, abandoned) = tokio::task::spawn_blocking(move || {
+             let _lease = lease;
++            let diag_t0 = crate::events::monotonic_s();
+             let mut mm = crate::memory::MergeMemory::new(
+                 res,
+                 input_bytes,
+@@ -1768,6 +1978,26 @@ impl Engine {
+             if r.is_ok() {
+                 memory.set_bytes_per_row(signal, mm.measured_bytes_per_row);
+             }
++            let pair = |p: Option<(u64, u64)>| {
++                p.map(|(m, r)| serde_json::json!({"measured": m, "reserved": r}))
++            };
++            crate::events::record(
++                "merge_memory",
++                serde_json::json!({"stream": diag_stream, "id": id, "level": level,
++                    "inputs": diag_inputs, "batch_rows": batch_rows, "ok": r.is_ok(),
++                    "error": r.as_ref().err().map(|e| e.to_string()),
++                    "abandoned": mm.abandoned.map(|a| format!("{a:?}")),
++                    "admitted_reserved": diag_admitted, "final_reserved": mm.reserved_bytes(),
++                    "decode": pair(mm.diag_decode), "close": pair(mm.diag_close),
++                    "batches": mm.diag_batches, "batches_over": mm.diag_over,
++                    "batches_over_above_batch": mm.diag_over_above_batch,
++                    "batch_over_max": mm.diag_over_max, "batch_margin_min": mm.diag_margin_min,
++                    "footer_bpr": mm.footer_bytes_per_row, "measured_bpr": mm.measured_bytes_per_row,
++                    "rows_checkpointed": mm.diag_rows_total, "rows_merged": r.as_ref().ok().map(|m| m.rows), "early_batches": mm.diag_early_batches,
++                    "min_out_rows": mm.diag_min_out_rows, "min_out_bytes": mm.diag_min_out_bytes,
++                    "fail_checkpoints": &mm.diag_fail,
++                    "start_t": diag_t0}),
++            );
+             let own = mm.footer_bytes_per_row.max(mm.measured_bytes_per_row);
+             let abandoned = mm.abandoned.map(|a| (a, own));
+             // Preparation has ended: the merge's buffers are freed.
+@@ -1803,7 +2033,7 @@ impl Engine {
+     /// (retention removed it), delete the never-referenced output while
+     /// holding the lock and publish nothing; otherwise publish.
+     async fn publish_prepared_merge(&self, p: PreparedMerge) -> Result<MergeOutcome> {
+-        let mut manifest = self.lock_publish().await;
++        let mut manifest = self.lock_publish("merge").await;
+         self.check_not_fatal()?;
+         let live: HashSet<u64> = manifest
+             .streams
+@@ -1883,7 +2113,7 @@ impl Engine {
+     }
+ 
+     async fn apply_retention_owned(&self, now_ns: i64) -> Result<usize> {
+-        let mut manifest = self.lock_publish().await;
++        let mut manifest = self.lock_publish("retention").await;
+         self.check_not_fatal()?;
+         let expired: Vec<(StreamKey, Arc<SegmentHandle>)> = {
+             let st = self.state.read();
+@@ -2043,7 +2273,7 @@ impl Engine {
+         // prepared meanwhile publishes after it.
+         let _slot = self.flush_slot.lock().await;
+         self.flush_pass(true).await?;
+-        let manifest = self.lock_publish().await;
++        let manifest = self.lock_publish("backup").await;
+         self.check_not_fatal()?;
+         // Pin segments so concurrent deletion cannot race the copy.
+         let pinned: Vec<Arc<SegmentHandle>> = self
+@@ -2272,10 +2502,18 @@ impl Engine {
+     /// owned task), `after_round` if it merged, and retention if 60 s have
+     /// passed since the last.
+     async fn compaction_step(&self, last_retention: &mut Instant) {
+-        match self
++        let diag_round_t = crate::events::monotonic_s();
++        let round = self
+             .run_owned(|e| async move { e.slotted_round().await })
+-            .await
+-        {
++            .await;
++        if crate::events::enabled() {
++            crate::events::record(
++                "round",
++                serde_json::json!({"start_t": diag_round_t,
++                    "merges": round.as_ref().map(|r| r.merges).ok()}),
++            );
++        }
++        match round {
+             // The owned task has returned: `compaction_slot` and every merge
+             // reservation are released.
+             Ok(round) if round.merges > 0 => self.after_round().await,
+@@ -2312,6 +2550,7 @@ impl Engine {
+         #[cfg(feature = "failpoints")]
+         fail::fail_point!("maintenance-before-malloc-trim");
+         if self.trim_fallback().is_some() && !self.trim_begin(false) {
++            crate::events::record("trim_coalesced", serde_json::json!({}));
+             self.counters
+                 .malloc_trims_coalesced
+                 .fetch_add(1, Ordering::Relaxed);
+@@ -2361,8 +2600,27 @@ impl Engine {
+     /// caller has claimed it (`trim_begin`); this releases the claim.
+     async fn run_trim(&self, fallback: bool) {
+         let claimed = self.trim_fallback().is_some();
++        let diag = crate::events::enabled();
++        let diag_before = if diag { crate::events::rss_kib() } else { [0; 2] };
+         let t = Instant::now();
+-        let released = tokio::task::spawn_blocking(alloc::malloc_trim).await;
++        let released = tokio::task::spawn_blocking(|| {
++            let t0 = crate::events::monotonic_s();
++            let r = alloc::malloc_trim();
++            (r, t0, crate::events::monotonic_s())
++        })
++        .await
++        .map(|(r, t0, t1)| {
++            if diag {
++                let after = crate::events::rss_kib();
++                crate::events::record(
++                    "trim",
++                    serde_json::json!({"fallback": fallback, "start_t": t0, "end_t": t1,
++                        "released": r, "rss_before_kib": diag_before[0], "anon_before_kib": diag_before[1],
++                        "rss_after_kib": after[0], "anon_after_kib": after[1]}),
++                );
++            }
++            r
++        });
+         if claimed {
+             let mut s = self.trim.lock();
+             s.running = false;
+@@ -2459,6 +2717,9 @@ impl Engine {
+ /// The publication lock (`Engine::lock_publish`): the latest manifest, and
+ /// the holder's task id, cleared on release.
+ struct PublishGuard<'a> {
++    /// DIAGNOSTIC: records the hold when dropped (before the lock is
++    /// released: fields drop in order).
++    _diag: crate::events::Held,
+     guard: tokio::sync::MutexGuard<'a, Manifest>,
+     holder: &'a Mutex<Option<tokio::task::Id>>,
+ }
+@@ -3870,7 +4131,7 @@ mod tests {
+         };
+         // Like every holder of the lock, inside a task (`run_owned`).
+         let held = tokio::spawn(async move {
+-            let _publish = engine.lock_publish().await;
++            let _publish = engine.lock_publish("test").await;
+             let _ = engine.prepare_flush(&key, mt).await;
+         })
+         .await;
+diff --git a/crates/vraxelith-storage/src/lib.rs b/crates/vraxelith-storage/src/lib.rs
+index 1ea6ae9..7b040ca 100644
+--- a/crates/vraxelith-storage/src/lib.rs
++++ b/crates/vraxelith-storage/src/lib.rs
+@@ -15,6 +15,7 @@
+ 
+ mod engine;
+ mod error;
++pub mod events;
+ pub mod manifest;
+ pub(crate) mod memory;
+ pub mod payload;
+diff --git a/crates/vraxelith-storage/src/memory.rs b/crates/vraxelith-storage/src/memory.rs
+index e718a76..9d498e6 100644
+--- a/crates/vraxelith-storage/src/memory.rs
++++ b/crates/vraxelith-storage/src/memory.rs
+@@ -399,6 +399,28 @@ pub(crate) struct MergeMemory {
+     /// Largest Arrow bytes per row of the output measured so far, each
+     /// measurement over at least one output batch's worth of rows.
+     pub(crate) measured_bytes_per_row: u64,
++    /// DIAGNOSTIC: (measured, reserved) at decode and at writer close;
++    /// output-batch checkpoints, those over the reservation, those over by
++    /// more than their output batch, the largest excess, and the smallest
++    /// margin (output batch bytes minus excess) among those over.
++    pub(crate) diag_decode: Option<(u64, u64)>,
++    pub(crate) diag_close: Option<(u64, u64)>,
++    pub(crate) diag_batches: u64,
++    pub(crate) diag_over: u64,
++    pub(crate) diag_over_above_batch: u64,
++    pub(crate) diag_over_max: u64,
++    pub(crate) diag_margin_min: Option<i64>,
++    /// DIAGNOSTIC (de1afdc): rows of the output batch about to be
++    /// checkpointed and whether it was written early (an input batch
++    /// finished); per-merge counts, the smallest batch, and every
++    /// checkpoint over by more than its own batch (first 64).
++    pub(crate) diag_out_rows: u64,
++    pub(crate) diag_out_early: bool,
++    pub(crate) diag_rows_total: u64,
++    pub(crate) diag_early_batches: u64,
++    pub(crate) diag_min_out_rows: Option<u64>,
++    pub(crate) diag_min_out_bytes: Option<u64>,
++    pub(crate) diag_fail: Vec<serde_json::Value>,
+ }
+ 
+ impl MergeMemory {
+@@ -418,9 +440,35 @@ impl MergeMemory {
+             bytes_per_row_floor,
+             footer_bytes_per_row: 0,
+             measured_bytes_per_row: 0,
++            diag_decode: None,
++            diag_close: None,
++            diag_batches: 0,
++            diag_over: 0,
++            diag_over_above_batch: 0,
++            diag_over_max: 0,
++            diag_margin_min: None,
++            diag_out_rows: 0,
++            diag_out_early: false,
++            diag_rows_total: 0,
++            diag_early_batches: 0,
++            diag_min_out_rows: None,
++            diag_min_out_bytes: None,
++            diag_fail: Vec::new(),
+         }
+     }
+ 
++    /// DIAGNOSTIC: the merge's measured allocation if the decoded part is
++    /// `decoded` (the other parts as counted), and its reservation now.
++    pub(crate) fn diag_measure(&self, decoded: u64) -> (u64, u64) {
++        let mut parts = self.parts;
++        parts[Part::Decoded as usize] = decoded;
++        (parts.iter().sum(), self.res.bytes())
++    }
++
++    pub(crate) fn reserved_bytes(&self) -> u64 {
++        self.res.bytes()
++    }
++
+     /// `part` now needs `bytes`. Takes any excess over the reservation from
+     /// the shared part, or abandons.
+     pub(crate) fn set(&mut self, part: Part, bytes: u64) -> Result<()> {
+@@ -445,8 +493,32 @@ impl MergeMemory {
+         let mem = &self.res.mem;
+         mem.note_measured(total);
+         let held = self.res.bytes();
++        self.diag_batches += 1;
++        self.diag_rows_total += self.diag_out_rows;
++        self.diag_early_batches += self.diag_out_early as u64;
++        self.diag_min_out_rows = Some(
++            self.diag_min_out_rows
++                .map_or(self.diag_out_rows, |m| m.min(self.diag_out_rows)),
++        );
++        self.diag_min_out_bytes = Some(
++            self.diag_min_out_bytes
++                .map_or(out_bytes, |m| m.min(out_bytes)),
++        );
++        if total > held && total - held > out_bytes && self.diag_fail.len() < 64 {
++            self.diag_fail.push(serde_json::json!({
++                "checkpoint": self.diag_batches, "out_rows": self.diag_out_rows,
++                "out_bytes": out_bytes, "early": self.diag_out_early,
++                "over": total - held, "measured": total, "reserved": held}));
++        }
+         if total > held {
+             let over = total - held;
++            self.diag_over += 1;
++            self.diag_over_max = self.diag_over_max.max(over);
++            if over > out_bytes {
++                self.diag_over_above_batch += 1;
++            }
++            let margin = out_bytes as i64 - over as i64;
++            self.diag_margin_min = Some(self.diag_margin_min.map_or(margin, |m| m.min(margin)));
+             mem.c.merge_overshoots.fetch_add(1, Ordering::Relaxed);
+             mem.c.merge_overshoot_max.fetch_max(over, Ordering::Relaxed);
+             if over > out_bytes {
+diff --git a/crates/vraxelith-storage/src/stream_merge.rs b/crates/vraxelith-storage/src/stream_merge.rs
+index 7980384..d2ae91e 100644
+--- a/crates/vraxelith-storage/src/stream_merge.rs
++++ b/crates/vraxelith-storage/src/stream_merge.rs
+@@ -393,6 +393,17 @@ pub(crate) fn merge_streaming_with(
+     }
+     st.max_held_input_batches = held.len() as u64;
+ 
++    if let Some(m) = mem.as_deref_mut() {
++        // DIAGNOSTIC: measured at decode (inputs held, first batches and
++        // their sort keys decoded; no output batch).
++        let held_bytes: u64 = held.iter().map(|b| b.get_array_memory_size() as u64).sum();
++        let keys: u64 = cursors
++            .iter()
++            .filter_map(|c| c.keys.as_ref())
++            .map(|k| k.size() as u64)
++            .sum();
++        m.diag_decode = Some(m.diag_measure(held_bytes + keys));
++    }
+     let mut hashes: Vec<u64> = Vec::new();
+     let (mut min_time, mut max_time) = (i64::MAX, i64::MIN);
+     let mut rows = 0u64;
+@@ -406,6 +417,7 @@ pub(crate) fn merge_streaming_with(
+     let t_all = Instant::now();
+     let mut other = 0.0f64; // time attributed to named steps inside the loop
+     crate::failpoint!("compaction-before-write");
++    let diag_early = std::cell::Cell::new(false);
+     let written = segment::write_atomic_with(&path, |w| {
+         let mut aw = ArrowWriter::try_new(w, schema.clone(), Some(props))?;
+         let mut idx: Vec<(usize, usize)> = Vec::with_capacity(batch_rows);
+@@ -487,6 +499,8 @@ pub(crate) fn merge_streaming_with(
+                     + aw.in_progress_size() as u64
+                     + keys
+                     + (idx.capacity() * std::mem::size_of::<(usize, usize)>()) as u64;
++                m.diag_out_rows = out.num_rows() as u64;
++                m.diag_out_early = diag_early.get();
+                 m.checkpoint(decoded, out_bytes)?;
+                 window_bytes += out_bytes;
+                 window_rows += out.num_rows() as u64;
+@@ -532,7 +546,9 @@ pub(crate) fn merge_streaming_with(
+                 // point into it) so it is dropped before its replacement is
+                 // decoded. Held batches then never exceed one per input.
+                 cursors[b].keys = None;
++                diag_early.set(true);
+                 emit(&mut held, &mut cursors, &mut idx, st, &mut other)?;
++                diag_early.set(false);
+                 let c = &mut cursors[b];
+                 let t = Instant::now();
+                 let next = next_batch(&mut c.reader, &c.path)?;
+@@ -565,6 +581,14 @@ pub(crate) fn merge_streaming_with(
+         }
+         emit(&mut held, &mut cursors, &mut idx, st, &mut other)?;
+         drop(held);
++        if let Some(m) = mem.as_deref_mut() {
++            // DIAGNOSTIC: measured at writer close (no output batch): the
++            // writer's in-progress row group, which close encodes and
++            // writes, and the indices; hashes are counted as reserved.
++            let decoded = aw.in_progress_size() as u64
++                + (idx.capacity() * std::mem::size_of::<(usize, usize)>()) as u64;
++            m.diag_close = Some(m.diag_measure(decoded));
++        }
+         let t = Instant::now();
+         aw.close()?;
+         let dt = t.elapsed().as_secs_f64();
+@@ -952,6 +976,95 @@ mod tests {
+         assert_filter_has_all_ids(d.path(), &meta);
+     }
+ 
++    /// DIAGNOSTIC fixture (de1afdc A/B): the early output batches written
++    /// when input batches finish are each checkpointed against the
++    /// reservation with their own size and rows; decode and writer close
++    /// are measured; a checkpoint over by more than its batch is recorded
++    /// with that batch's rows and bytes, even when it has only a few rows.
++    #[test]
++    fn diag_early_batches_are_checkpointed_with_their_own_size() {
++        use crate::memory::{MaintenanceMemory, MergeMemory};
++        const K: usize = 4;
++        const B: usize = 8;
++        let d = scratch();
++        let a = logs(3, 120, BASE, 10);
++        let all = segment::sort_batch(Signal::Logs, &concat(&[a.clone(), a.slice(0, 40)])).unwrap();
++        let parts: Vec<RecordBatch> = (0..K)
++            .map(|j| {
++                let take = arrow::array::UInt32Array::from_iter_values(
++                    (j..all.num_rows()).step_by(K).map(|i| i as u32),
++                );
++                arrow::compute::take_record_batch(&all, &take).unwrap()
++            })
++            .collect();
++        let inputs = write_inputs(d.path(), &parts);
++        let input_bytes: u64 = inputs
++            .iter()
++            .map(|(p, _)| std::fs::metadata(p).unwrap().len())
++            .sum();
++        let mem = MaintenanceMemory::new(1 << 30, 64 << 20);
++        let res = mem.try_reserve_merge(input_bytes).unwrap();
++        let mut mm = MergeMemory::new(res, input_bytes, 0, 0);
++        let mut st = StreamStats::default();
++        merge_streaming_with(
++            d.path(),
++            "a",
++            1,
++            Signal::Logs,
++            0,
++            &inputs,
++            &SegmentOptions::default(),
++            1,
++            0,
++            0,
++            B,
++            &mut st,
++            Some(&mut mm),
++            None,
++        )
++        .unwrap();
++        println!(
++            "DIAG_FIXTURE {}",
++            serde_json::json!({"case": "real merge, 4 inputs, 8-row batches",
++                "output_batches": st.output_batches, "checkpoints": mm.diag_batches,
++                "rows_checkpointed": mm.diag_rows_total, "early_batches": mm.diag_early_batches,
++                "min_out_rows": mm.diag_min_out_rows, "min_out_bytes": mm.diag_min_out_bytes,
++                "decode": mm.diag_decode, "close": mm.diag_close,
++                "over": mm.diag_over, "over_above_batch": mm.diag_over_above_batch,
++                "fail_checkpoints": mm.diag_fail})
++        );
++        assert_eq!(mm.diag_batches, st.output_batches, "every emitted batch");
++        assert_eq!(mm.diag_rows_total, 160);
++        assert!(mm.diag_early_batches > 0);
++        assert!(mm.diag_min_out_rows.unwrap() < B as u64);
++        assert!(mm.diag_decode.is_some() && mm.diag_close.is_some());
++        assert_eq!(mm.diag_fail.len() as u64, mm.diag_over_above_batch);
++        drop(mm);
++
++        // Synthetic: a 4-row early batch of 1,000 bytes, 1,500 bytes over
++        // the reservation, fails the rule and is recorded with its size; the
++        // next, 64K-row batch of 2 MB, 1,000 bytes over, passes.
++        let res = mem.try_reserve_merge(1 << 20).unwrap();
++        let mut mm = MergeMemory::new(res, 0, 1 << 20, 0);
++        mm.diag_out_rows = 4;
++        mm.diag_out_early = true;
++        mm.checkpoint((1 << 20) + 1_500, 1_000).unwrap();
++        mm.diag_out_rows = 65_536;
++        mm.diag_out_early = false;
++        mm.checkpoint((1 << 20) + 1_500 + 1_000, 2_000_000).unwrap();
++        println!(
++            "DIAG_FIXTURE {}",
++            serde_json::json!({"case": "synthetic overshoots",
++                "over": mm.diag_over, "over_above_batch": mm.diag_over_above_batch,
++                "fail_checkpoints": mm.diag_fail})
++        );
++        assert_eq!((mm.diag_over, mm.diag_over_above_batch), (2, 1));
++        assert_eq!(mm.diag_fail[0]["out_rows"], 4);
++        assert_eq!(mm.diag_fail[0]["out_bytes"], 1_000);
++        assert_eq!(mm.diag_fail[0]["over"], 1_500);
++        assert_eq!(mm.diag_fail[0]["early"], true);
++    }
++
+     fn metrics(seed: u64) -> RecordBatch {
+         convert_metrics(&synth::metrics_request(seed, 3, 40, BASE, 1_000_000_000), 0)
+             .unwrap()
+diff --git a/crates/vraxelith-storage/src/events.rs b/crates/vraxelith-storage/src/events.rs
+new file mode 100644
+index 0000000..dfc55dd
+--- /dev/null
++++ b/crates/vraxelith-storage/src/events.rs
+@@ -0,0 +1,120 @@
++//! DIAGNOSTIC ONLY (75k A/B of docs/design/concurrent-flush-compaction.md,
++//! section 10): timestamped flush, merge, publication-lock, eligible-work
++//! and merge-memory events. Applied as a patch to disposable builds of the
++//! two arms (d4fc6ad and f852202); not production code. Nothing here
++//! changes what the engine does: it reads state and appends to a file.
++//!
++//! `VRAXELITH_DIAG_EVENTS=PATH` appends one JSON line per event to PATH,
++//! `t` in CLOCK_MONOTONIC seconds (the generator's clock). Without the
++//! variable nothing is recorded.
++
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++static OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
++
++fn out() -> &'static Option<Mutex<File>> {
++    OUT.get_or_init(|| {
++        std::env::var_os("VRAXELITH_DIAG_EVENTS").map(|p| {
++            Mutex::new(
++                OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(p)
++                    .expect("open VRAXELITH_DIAG_EVENTS"),
++            )
++        })
++    })
++}
++
++pub fn enabled() -> bool {
++    out().is_some()
++}
++
++pub fn monotonic_s() -> f64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: clock_gettime writes into the provided timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
++}
++
++/// Monotonic seconds of a past `Instant` (Instant uses CLOCK_MONOTONIC on
++/// Linux, so the two clocks agree).
++pub fn monotonic_of(i: Instant) -> f64 {
++    let now = Instant::now();
++    let t = monotonic_s();
++    if i <= now {
++        t - (now - i).as_secs_f64()
++    } else {
++        t + (i - now).as_secs_f64()
++    }
++}
++
++pub fn record(kind: &str, mut fields: serde_json::Value) {
++    if let Some(f) = out() {
++        if let Some(o) = fields.as_object_mut() {
++            o.insert("t".into(), monotonic_s().into());
++            o.insert("kind".into(), kind.into());
++        }
++        let _ = writeln!(f.lock().unwrap(), "{fields}");
++    }
++}
++
++/// Input segment ids of the merge in progress (excluded from eligible work).
++pub static MERGING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++/// The publication (manifest) lock was acquired by `who` after a request
++/// at `requested`. The returned value records the hold interval when
++/// dropped (event `publish_lock`: request, acquisition and release times).
++pub struct Held {
++    who: &'static str,
++    requested: f64,
++    acquired: f64,
++}
++
++pub fn acquired(who: &'static str, requested: f64) -> Held {
++    Held {
++        who,
++        requested,
++        acquired: monotonic_s(),
++    }
++}
++
++impl Drop for Held {
++    fn drop(&mut self) {
++        record(
++            "publish_lock",
++            serde_json::json!({"who": self.who, "requested_t": self.requested,
++                "acquired_t": self.acquired, "released_t": monotonic_s(),
++                "wait_s": self.acquired - self.requested}),
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------
++// DIAGNOSTIC ONLY (trim fallback A/B, bench-results/2026-11-29-trim-fallback-75k):
++// lightweight readings for trim events. No allocator counters.
++
++/// `VmRSS` and `RssAnon` of this process, KiB.
++pub fn rss_kib() -> [u64; 2] {
++    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
++    let mut out = [0u64; 2];
++    for l in text.lines() {
++        let i = match l.split(':').next() {
++            Some("VmRSS") => 0,
++            Some("RssAnon") => 1,
++            _ => continue,
++        };
++        out[i] = l
++            .split_whitespace()
++            .nth(1)
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0);
++    }
++    out
++}
+diff --git a/crates/vraxelith-storage/tests/diag_section10.rs b/crates/vraxelith-storage/tests/diag_section10.rs
+new file mode 100644
+index 0000000..dff1819
+--- /dev/null
++++ b/crates/vraxelith-storage/tests/diag_section10.rs
+@@ -0,0 +1,125 @@
++//! DIAGNOSTIC fixture for the section 10 A/B (not production): drives two
++//! scenarios through the public API and leaves their events in
++//! `VRAXELITH_DIAG_EVENTS` for `fixture_check.py`:
++//!
++//! 1. `merges`: logs and spans merges (merge, flush and lock events; in arm
++//!    B also `merge_memory` with decode, batch and writer-close
++//!    measurements);
++//! 2. `flush_waits_for_publication`: a merge is paused inside its manifest
++//!    store (`manifest-before-rename`), holding the publication lock, for
++//!    1.5 s; a spans memtable made due meanwhile is flushed. Its
++//!    due-to-publication time must include that wait.
++//!
++//! Run: `VRAXELITH_DIAG_EVENTS=PATH cargo test -p vraxelith-storage
++//! --features failpoints --test diag_section10`.
++
++mod common;
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++use std::time::{Duration, Instant};
++
++use common::config;
++use vraxelith_model::{Signal, synth};
++use vraxelith_storage::{Engine, OtlpRequest, StreamKey, events};
++
++const BASE: u64 = 1_700_000_000_000_000_000;
++
++fn rt() -> tokio::runtime::Runtime {
++    tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(2)
++        .enable_all()
++        .build()
++        .unwrap()
++}
++
++fn mark(name: &str) {
++    events::record("scenario", serde_json::json!({"name": name}));
++}
++
++#[test]
++fn diag_section10_fixture() {
++    if !events::enabled() {
++        eprintln!("diag_section10_fixture: skipped (VRAXELITH_DIAG_EVENTS not set)");
++        return;
++    }
++    let scenario = fail::FailScenario::setup();
++    let rt = rt();
++
++    // 1. Merges of logs (two output batches) and spans.
++    mark("merges");
++    let d = tempfile::tempdir().unwrap();
++    let cfg = config(d.path());
++    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
++    rt.block_on(async {
++        for i in 0..3u64 {
++            let r = synth::logs_request(i, 1, 30_000, BASE, 10_000_000_000);
++            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
++            let (r, _) = synth::traces_request(i, 200, 5, BASE, 10_000_000_000);
++            engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
++            engine.flush(true).await.unwrap();
++        }
++        assert_eq!(engine.compact().await.unwrap(), 2);
++        engine.shutdown().await.unwrap();
++    });
++    drop(engine);
++
++    // 2. A flush waits for the publication lock held by a paused merge.
++    mark("flush_waits_for_publication");
++    let d = tempfile::tempdir().unwrap();
++    let cfg = config(d.path());
++    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
++    rt.block_on(async {
++        for i in 0..3u64 {
++            let r = synth::logs_request(i, 1, 50, BASE, 10_000_000_000);
++            engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
++            engine.flush(true).await.unwrap();
++        }
++    });
++    let reached = Arc::new(AtomicBool::new(false));
++    let released = Arc::new(AtomicBool::new(false));
++    let (r2, rel2) = (reached.clone(), released.clone());
++    let first = AtomicBool::new(true);
++    fail::cfg_callback("manifest-before-rename", move || {
++        if first.swap(false, SeqCst) {
++            r2.store(true, SeqCst);
++            let t = Instant::now();
++            while !rel2.load(SeqCst) && t.elapsed() < Duration::from_secs(20) {
++                std::thread::sleep(Duration::from_millis(5));
++            }
++        }
++    })
++    .unwrap();
++    let e = engine.clone();
++    let merge = rt.spawn(async move { e.compact().await });
++    let t = Instant::now();
++    while !reached.load(SeqCst) {
++        assert!(
++            t.elapsed() < Duration::from_secs(10),
++            "merge never reached its store"
++        );
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    // A spans memtable becomes due (size) now, while the lock is held.
++    rt.block_on(async {
++        let mut seed = 1000;
++        while engine.stats().memtable_bytes < cfg.memtable_flush_bytes as u64 {
++            seed += 1;
++            let (r, _) = synth::traces_request(seed, 20, 3, BASE, 1_000_000_000);
++            engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
++        }
++    });
++    let e = engine.clone();
++    let flush = rt.spawn(async move { e.flush(false).await });
++    std::thread::sleep(Duration::from_millis(1500));
++    released.store(true, SeqCst);
++    rt.block_on(async {
++        assert_eq!(merge.await.unwrap().unwrap(), 1);
++        assert!(flush.await.unwrap().unwrap() >= 1);
++        engine.shutdown().await.unwrap();
++    });
++    fail::remove("manifest-before-rename");
++    mark("end");
++    let _ = StreamKey::new("t", Signal::Logs);
++    scenario.teardown();
++}
