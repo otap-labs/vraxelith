@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":26.875537872314453}
+fixtures queryable 133 ms after acknowledgement
+load: offered 75000/s acked 74965/s retries 0 not_sent 0 req p99 3.7 ms trace p99 41.3 ms window p99 20.9 ms server CPU 14.5 s/M acked, generator 3.8 s/M; server RSS 137 -> 1081 MB (max 2038); idle end 464 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/.tmp/r28peak/wt/bench-results/2026-11-29-r28-peak-rss/check/r28chk-1.json
