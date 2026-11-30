@@ -534,6 +534,12 @@ pub struct RecoveryInfo {
     /// This open published `wal_required = true` (first open of a fresh
     /// directory, a restored backup, or a directory from an older build).
     pub wal_required_published: bool,
+    /// Largest number of encoded WAL payload bytes replay held at once
+    /// (records read but not yet converted). Replay reads and converts one
+    /// record at a time, so this is the largest replayed record.
+    pub replay_peak_payload_bytes: u64,
+    /// Flushes run during replay (`memtable_hard_limit_bytes / 2` reached).
+    pub recovery_flushes: u64,
     pub duration: Duration,
 }
 
@@ -746,7 +752,21 @@ impl Engine {
             lease,
         });
 
-        // Replay records not yet contained in segments.
+        // The read-only preflight (`check_wal_replayable`) decoded every WAL
+        // payload header with the current converter version, so the in-place
+        // schema upgrade can be made durable now, before a recovery flush
+        // writes segments in the new schema.
+        if schema_upgrade {
+            engine.manifest.lock().await.store(&dir)?;
+        }
+
+        // Replay records not yet contained in segments, in sequence order, one
+        // record at a time: each is decoded and converted inside the WAL scan,
+        // so replay holds one encoded record, not the whole backlog. Once the
+        // memtables pass half their hard limit, the scan stops after that
+        // record, the memtables are flushed (outside the WAL reader, which has
+        // returned), and the scan resumes at the next sequence number.
+        // Recovery flushes do not reclaim WAL segments (`recovery_flush`).
         let flushed: HashMap<StreamKey, u64> = {
             let m = engine.manifest.lock().await;
             m.streams
@@ -754,47 +774,57 @@ impl Engine {
                 .filter_map(|e| e.key.clone().map(|k| (k, e.state.flushed_seq)))
                 .collect()
         };
-        let mut pending: Vec<(u64, IngestPayload)> = Vec::new();
-        let mut replay_err = None;
-        engine
-            .wal
-            .replay(1, |rec| {
-                match IngestPayload::decode(rec.kind, rec.payload) {
-                    Ok(p) => {
-                        let key = StreamKey::new(p.tenant.clone(), p.signal);
-                        if rec.seq <= flushed.get(&key).copied().unwrap_or(0) {
-                            info.wal_records_skipped += 1;
-                        } else {
-                            pending.push((rec.seq, p));
-                        }
+        let flush_at = engine.cfg.memtable_hard_limit_bytes / 2;
+        let mut from = 1;
+        loop {
+            let mut replay_err = None;
+            let mut resume = None;
+            let scanned = engine.wal.replay(from, |rec| {
+                let seq = rec.seq;
+                info.replay_peak_payload_bytes =
+                    info.replay_peak_payload_bytes.max(rec.payload.len() as u64);
+                let step = (|| -> Result<bool> {
+                    let p = IngestPayload::decode(rec.kind, rec.payload)?;
+                    let key = StreamKey::new(p.tenant.clone(), p.signal);
+                    if seq <= flushed.get(&key).copied().unwrap_or(0) {
+                        info.wal_records_skipped += 1;
+                        return Ok(false);
                     }
-                    Err(e) => replay_err = Some(e),
+                    let req = OtlpRequest::decode(p.signal, &p.request)?;
+                    let conv = req.convert(p.ingest_ns)?;
+                    if conv.batch.num_rows() > 0 {
+                        engine.insert_mem(key, seq, conv.batch);
+                    }
+                    info.wal_records_replayed += 1;
+                    Ok(engine.state.read().mem_bytes > flush_at)
+                })();
+                match step {
+                    Ok(false) => Ok(()),
+                    Ok(true) => {
+                        resume = Some(seq + 1);
+                        Err(vraxelith_wal::WalError::Closed)
+                    }
+                    Err(e) => {
+                        replay_err = Some(e);
+                        Err(vraxelith_wal::WalError::Closed)
+                    }
                 }
-                if replay_err.is_some() {
-                    Err(vraxelith_wal::WalError::Closed)
-                } else {
-                    Ok(())
-                }
-            })
-            .map_err(|e| replay_err.take().unwrap_or(Error::Wal(e)))?;
-        if let Some(e) = replay_err {
-            return Err(e);
-        }
-        // Every WAL payload decoded with the current converter version, so the
-        // in-place schema upgrade can be made durable now (before any flush
-        // during replay writes segments in the new schema).
-        if schema_upgrade {
-            engine.manifest.lock().await.store(&dir)?;
-        }
-        for (seq, p) in pending {
-            let req = OtlpRequest::decode(p.signal, &p.request)?;
-            let conv = req.convert(p.ingest_ns)?;
-            if conv.batch.num_rows() > 0 {
-                engine.insert_mem(StreamKey::new(p.tenant, p.signal), seq, conv.batch);
+            });
+            if let Some(e) = replay_err {
+                return Err(e);
             }
-            info.wal_records_replayed += 1;
-            if engine.state.read().mem_bytes > engine.cfg.memtable_hard_limit_bytes / 2 {
-                engine.flush(true).await?;
+            match resume {
+                Some(next) => {
+                    engine.recovery_flush().await?;
+                    info.recovery_flushes += 1;
+                    // Crash simulation: recovery stops after a flush.
+                    crate::failpoint!("recovery-after-flush");
+                    from = next;
+                }
+                None => {
+                    scanned?;
+                    break;
+                }
             }
         }
         // Records that survived in the page cache but were never synced become
@@ -1128,6 +1158,29 @@ impl Engine {
     /// published under it; a merge may prepare or publish in between. WAL
     /// records are reclaimed after the pass, outside the lock.
     async fn flush_pass(&self, force: bool) -> Result<usize> {
+        let written = self.flush_memtables(force).await?;
+        self.truncate_wal().await?;
+        Ok(written)
+    }
+
+    /// A flush during recovery, between two parts of the WAL scan: every
+    /// memtable is flushed and published like any flush, but no WAL segment
+    /// is reclaimed. Replay still has to read the segments after the records
+    /// in memory, and the reclamation checkpoint (`truncate_wal`: the oldest
+    /// record still in a memtable, or the end of the log when there is none)
+    /// does not count records replay has not read yet; with every memtable
+    /// flushed it would reclaim them. The first flush after recovery
+    /// reclaims as usual. Runs as owned work, like `flush`.
+    async fn recovery_flush(&self) -> Result<()> {
+        self.run_owned(|e| async move {
+            let _slot = e.flush_slot.lock().await;
+            e.flush_memtables(true).await.map(|_| ())
+        })
+        .await
+    }
+
+    /// The memtable part of a flush pass (no WAL reclamation).
+    async fn flush_memtables(&self, force: bool) -> Result<usize> {
         if let Some(m) = self.fatal.lock().clone() {
             return Err(Error::Fatal(m));
         }
@@ -1150,7 +1203,6 @@ impl Engine {
             }
             written += n;
         }
-        self.truncate_wal().await?;
         Ok(written)
     }
 

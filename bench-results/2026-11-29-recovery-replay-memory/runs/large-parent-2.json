@@ -1,0 +1,1 @@
+{"peak_live_heap_mb":1051.1339645385742,"peak_rss_mb":1061.3359375,"recovery_flushes":0,"recovery_seconds":3.116545586,"replay_peak_payload_mb":1044.6773595809937,"rows_expected":{"logs":98400,"spans":14760},"rows_match":true,"rows_recovered":{"logs":98400,"spans":14760},"wal_records_replayed":960,"wal_records_skipped":24}

@@ -3219,3 +3219,182 @@ fn wal_record_appended_by_the_same_writer_with_a_valid_header_is_replayed() {
     model.check(&engine);
     assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
 }
+
+/// What a WAL holds for replay: records after their stream's flush
+/// checkpoint, their encoded bytes, the largest one, and the WAL segments
+/// holding them; read-only.
+struct Backlog {
+    records: u64,
+    bytes: u64,
+    largest: u64,
+    segments: usize,
+}
+
+fn backlog(dir: &std::path::Path) -> Backlog {
+    let m = Manifest::load(dir).unwrap().unwrap();
+    let flushed: std::collections::HashMap<StreamKey, u64> = m
+        .streams
+        .values()
+        .filter_map(|e| e.key.clone().map(|k| (k, e.state.flushed_seq)))
+        .collect();
+    let wal = dir.join("wal");
+    let mut b = Backlog {
+        records: 0,
+        bytes: 0,
+        largest: 0,
+        segments: 0,
+    };
+    for base in vraxelith_wal::segment_bases(&wal).unwrap() {
+        let mut here = false;
+        let p = wal.join(vraxelith_wal::segment_file_name(base));
+        vraxelith_wal::scan_segment(&p, 64 << 20, |r| {
+            let len = r.payload.len() as u64;
+            let pl = vraxelith_storage::payload::IngestPayload::decode(r.kind, r.payload).unwrap();
+            if r.seq
+                > flushed
+                    .get(&StreamKey::new(pl.tenant, pl.signal))
+                    .copied()
+                    .unwrap_or(0)
+            {
+                b.records += 1;
+                b.bytes += len;
+                b.largest = b.largest.max(len);
+                here = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        b.segments += here as usize;
+    }
+    b
+}
+
+/// A logs request whose encoding is mostly records the converter rejects
+/// (invalid trace id length, 2 KB bodies), with `accepted` valid rows.
+fn mixed_logs_request(
+    seed: u64,
+    accepted: usize,
+) -> opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest {
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value::Value};
+    let mut r = synth::logs_request(seed, 1, accepted, BASE + seed * 1_000_000, 1_000_000);
+    let sl = &mut r.resource_logs[0].scope_logs[0];
+    let mut bad = sl.log_records[0].clone();
+    bad.trace_id = vec![7; 3];
+    bad.body = Some(AnyValue {
+        value: Some(Value::StringValue("r".repeat(2000))),
+    });
+    sl.log_records.extend(std::iter::repeat_n(bad, 60));
+    r
+}
+
+/// Through the normal ingest path (`wal_sync = always`): logs and spans,
+/// a flushed prefix, then a backlog left only in the WAL: mixed-validity
+/// logs requests (about 120 KB encoded, 40 rows accepted) and spans,
+/// every fifth request ingested twice (duplicate rows). The process stops
+/// without a final flush. Returns the expected rows.
+fn recovery_backlog(rt: &tokio::runtime::Runtime, dir: &std::path::Path) -> Model {
+    let logs = StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let spans = StreamKey::new("t", vraxelith_model::Signal::Traces);
+    let mut model = Model::default();
+    let (engine, _) = rt.block_on(Engine::open(config(dir))).unwrap();
+    rt.block_on(async {
+        for i in 0..70u64 {
+            for _ in 0..if i % 5 == 4 { 2 } else { 1 } {
+                let r = mixed_logs_request(i, 40);
+                model.add(&logs, &convert_logs(&r, 0).unwrap().batch);
+                let o = engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
+                assert_eq!((o.accepted, o.rejected), (40, 60));
+                let (r, _) = synth::traces_request(i, 10, 3, BASE + i * 1_000_000, 1_000_000);
+                model.add(&spans, &convert_spans(&r, 0).unwrap().batch);
+                engine.ingest("t", OtlpRequest::Traces(r)).await.unwrap();
+            }
+            if i == 9 {
+                engine.flush(true).await.unwrap();
+            }
+        }
+    });
+    model.check(&engine);
+    drop(engine);
+    model
+}
+
+/// The recovery configuration: a 1 MiB recovery flush threshold (half the
+/// memtable hard limit), so replaying the backlog flushes several times.
+fn recovery_config(dir: &std::path::Path) -> vraxelith_storage::EngineConfig {
+    let mut c = config(dir);
+    c.memtable_hard_limit_bytes = 2 << 20;
+    c
+}
+
+/// Source review: recovery collected every unflushed WAL payload before
+/// converting any, so its memory grew with the encoded backlog. Replay now
+/// reads and converts one record at a time: the encoded bytes it holds at
+/// once (`replay_peak_payload_bytes`) are at most the largest record,
+/// although the backlog spans many WAL segments. Recovery flushes run
+/// during replay; every row is recovered exactly once (duplicates and the
+/// flushed prefix included), `verify()` passes, and a second open gives the
+/// same rows.
+#[test]
+fn incremental_replay_of_a_multi_segment_backlog_recovers_exact_rows() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let model = recovery_backlog(&rt, d.path());
+    let b = backlog(d.path());
+    assert!(b.segments >= 4, "backlog in {} WAL segments", b.segments);
+    assert!(b.records >= 100 && b.bytes > 8 * b.largest);
+
+    let (engine, info) = rt
+        .block_on(Engine::open(recovery_config(d.path())))
+        .unwrap();
+    assert_eq!(info.wal_records_replayed, b.records);
+    assert!(info.recovery_flushes >= 2, "{info:?}");
+    assert!(
+        info.replay_peak_payload_bytes <= b.largest,
+        "replay held {} encoded bytes at once; the largest record is {} and the \
+         backlog {}",
+        info.replay_peak_payload_bytes,
+        b.largest,
+        b.bytes
+    );
+    model.check(&engine);
+    assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+    drop(engine);
+    let (engine, _) = rt
+        .block_on(Engine::open(recovery_config(d.path())))
+        .unwrap();
+    model.check(&engine);
+    assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+}
+
+/// Recovery stops (`recovery-after-flush`) right after its first flush
+/// during replay, as a crash would. That flush must not have reclaimed WAL
+/// segments holding records replay had not read: the next open recovers
+/// every row exactly once, and so does the one after.
+#[test]
+fn interruption_after_an_intermediate_recovery_flush_loses_nothing() {
+    let _scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let model = recovery_backlog(&rt, d.path());
+    let before = backlog(d.path());
+    fail::cfg("recovery-after-flush", "1*return").unwrap();
+    let e = rt
+        .block_on(Engine::open(recovery_config(d.path())))
+        .err()
+        .expect("recovery interrupted");
+    assert!(e.to_string().contains("recovery-after-flush"), "{e}");
+    fail::remove("recovery-after-flush");
+    let after = backlog(d.path());
+    assert!(
+        after.records < before.records,
+        "the first flush published rows"
+    );
+    for _ in 0..2 {
+        let (engine, _) = rt
+            .block_on(Engine::open(recovery_config(d.path())))
+            .unwrap();
+        model.check(&engine);
+        assert!(rt.block_on(engine.verify()).unwrap().errors.is_empty());
+    }
+}

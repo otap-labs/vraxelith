@@ -33,7 +33,8 @@ Code references are to `crates/vraxelith-wal` and `crates/vraxelith-storage`.
   version, checks every WAL payload header is replayable and checks that every segment
   the manifest lists exists with its recorded size; a refused start changes nothing on
   disk. Then recovery deletes orphans and replays the WAL above each stream's
-  `flushed_seq`.
+  `flushed_seq`, one record at a time (it holds one encoded record, not the backlog);
+  flushes during replay reclaim no WAL segment.
 * Every crash point in Section 7 is exercised by a test.
 
 ## Contents
@@ -550,11 +551,13 @@ open(data_dir):
       move the watermark to the active segment (version-2 slot with the start)
   if not manifest.wal_required: publish it true (open fails if this fails)
       # the WAL and a written SYNCED slot are durable; before replay/serving
-  decode every WAL payload
-  persist an in-place schema upgrade (only now, after all payloads decoded)
-  for record in wal (in seq order):
+  persist an in-place schema upgrade (the preflight decoded every payload header)
+  for record in wal (in seq order, one at a time, inside the WAL scan):
       if record.seq <= manifest.flushed_seq[record.stream]: skip   # already in segments
-      else: convert(record) and push into memtable (flushing if memory is high)
+      else: convert(record) and push into memtable
+      if memtables > memtable_hard_limit / 2:
+          stop the scan after this record; flush every memtable (no WAL reclamation);
+          resume the scan at the next sequence number
   wal.sync()                                # make replayed tail durable before serving
 ```
 
@@ -573,11 +576,11 @@ flowchart TD
   E --> F["wal.open: check CRC,<br/>length bounds,<br/>sequence continuity,<br/>watermark"]
   F -->|"invalid suffix of last file<br/>above the watermark"| G["truncate torn tail"]
   F -->|"damage below the watermark,<br/>damaged slot, invalid<br/>data elsewhere or gaps"| X2["refuse to start:<br/>corruption"]
-  F -->|"valid"| DC["decode WAL<br/>payloads"]
+  F -->|"valid"| DC["persist schema<br/>upgrade if needed"]
   G --> DC
-  DC --> R["replay records in<br/>seq order"]
+  DC --> R["replay records in<br/>seq order, one<br/>at a time"]
   R -->|"seq within flushed_seq of its stream"| SK["skip"]
-  R -->|"otherwise"| IN["convert, push into<br/>memtable<br/>flush if memory is<br/>high"]
+  R -->|"otherwise"| IN["convert, push into<br/>memtable; if memory<br/>is high: stop scan,<br/>flush (no WAL<br/>reclamation), resume"]
   SK --> SY["wal.sync()"]
   IN --> SY
   SY --> SV["serve"]
@@ -612,8 +615,31 @@ flowchart TD
    checked when loaded. Contents are checked by `verify` and on read.
 
 Only then does recovery mutate anything: `MANIFEST.tmp` removal, orphan removal,
-`Wal::open` (truncation, new segment, watermark), replay, and (if needed) persisting the
-schema upgrade.
+`Wal::open` (truncation, new segment, watermark), (if needed) persisting the schema
+upgrade, and replay.
+
+### Replay memory and recovery flushes
+
+Replay reads and converts one WAL record at a time, inside the WAL scan: it holds one
+encoded record (`RecoveryInfo::replay_peak_payload_bytes`, at most the largest replayed
+record), not the backlog. Previously it collected every unflushed payload first, so its
+memory grew with the encoded WAL even when few rows were accepted (a 1,045 MB backlog of
+mostly rejected records: 1,051 MB of peak live heap before, 76 MB after).
+
+The rows replay converts go into memtables. When they pass half of
+`memtable_hard_limit_bytes`, the scan stops after the current record, every memtable is
+flushed, and the scan resumes at the next sequence number. The flush runs after the WAL
+reader has returned, so it never waits on the reader. It reclaims no WAL segment: the
+reclamation checkpoint (the oldest record still in a memtable, or the end of the log when
+none is) does not count records replay has not read yet, and with every memtable flushed
+it would remove segments holding them. The first flush after recovery reclaims as usual.
+A recovery interrupted after such a flush finds the published segments and each
+stream's advanced `flushed_seq`, and the full WAL: the next open skips the flushed
+records and replays the rest (F42).
+
+Not bounded by this: the converted rows (up to half of `memtable_hard_limit_bytes`
+before a flush), the WAL reader's buffers (1 MiB plus one record), the flush's own
+memory (maintenance memory budget), and the allocator's retention (RSS).
 
 Guarantee: a refused start (`IncompatibleSchema` from the schema or converter checks,
 `Corruption` for a missing `MANIFEST` in an existing database, or a WAL `Corruption` from
@@ -763,6 +789,7 @@ Each scenario below is exercised by a test (`crates/*/tests`).
 | F38 | Maintenance memory cannot be reserved: a flush needs more than its reserve or than the whole budget; a merge's estimate or a measured checkpoint exceeds what it can reserve; a flush or merge fails, or its async owner goes away, while it holds a reservation | - | Flushes are never skipped (their rows exist only in memtables and the WAL): an oversized flush takes the excess from the shared part, asking running merges to abandon at their next abandon point; one larger than the budget takes all of it (exclusive) and its excess is recorded. A merge never waits: it shrinks (halved batch rows, then fewer inputs), is deferred to a later round, or, if its smallest form cannot fit the merge share by the group's own evidence (its compressed bytes, or the bytes per row its own footers or checkpoints show; never the signal-wide hint left by another merge), is marked unfit and skipped until its group changes; its inputs stay live and readable, and other groups keep merging. An abandoned merge removes its partial output. Reservations are released when preparation ends (before publication), including on errors, by the blocking worker that holds them, so a worker that outlives its async owner keeps its reservation until it finishes |
 | F39 | A live segment's length changes after startup (grown or truncated; the CRC check at read would also fail, but only after reading it whole) | Segment file differs from its manifest entry | The merge opens each input and compares its length with the manifest's `file_bytes` before reading, and reads at most `file_bytes + 1` bytes: a mismatch is a corruption error naming the file, before publication. The manifest and the live inputs are unchanged, the merge's reservation is released and no output is left; the engine stays writable |
 | F40 | Overlapping explicit flush and merge (`flush()`, `backup()` or `apply_retention()` while `compact()` prepares or waits to publish): a retention removes a prepared merge's input, or a publication fails (fatal) while a prepared merge is queued | Prepared merge output unreferenced | Preparation runs outside the publication lock, under `flush_slot` or `compaction_slot`; memory is released before waiting for the lock, and taking memory under it is a debug assertion. Under the lock each operation rechecks the fatal state and applies its change to the latest manifest. A merge whose input is gone deletes its output and publishes nothing (expired rows are not resurrected). After a fatal error a queued merge stores, swaps and deletes nothing; the next open removes its output as an orphan and replays the WAL. A backup flushes under `flush_slot` and copies under the lock: one published state, never an unpublished output |
+| F42 | Crash during recovery after a flush during replay published segments | Segments for part of the replayed records; their streams' `flushed_seq` advanced; WAL unchanged (recovery flushes reclaim nothing) | Next open skips records <= each stream's `flushed_seq` and replays the rest: no loss, no duplicates. Before, that flush reclaimed every non-active WAL segment, including records replay had collected but not yet converted, and the next open lost them |
 | F41 | Background maintenance: a flush becomes due (by size, or by age with ingest quiet) while the background merge is in progress or paused; a background flush fails; nothing to merge, or merges deferred for memory; shutdown with workers asleep or in an operation | - | Two workers (`run_maintenance`) on their own tasks. The flush worker wakes on notifications and at memtable age deadlines, flushes under `flush_slot` while the compaction worker's merge prepares or waits, and retries a failed pass after a tick. The compaction worker waits for a wake between rounds and trims only after its round released the slot and reservations. Shutdown wakes both, waits for the operation each is in (a round starts no new merge once closing), joins both, then flushes and closes the WAL |
 
 (1) Restart recovers from disk.
@@ -817,6 +844,7 @@ Tests per scenario:
 | F38 | `memory.rs` unit tests (reserve, oversized and exclusive flushes; a flush within the reserve does not wait while a merge holds the rest; top-up, overshoot counters, abandon; a waiting flush makes a merge abandon); `engine.rs` unit tests `the_maintenance_budget_must_hold_the_flush_reserve_and_a_minimum_merge`, `a_merge_that_cannot_reserve_what_it_needs_abandons_and_retries_smaller`, `an_unfit_merge_group_stays_readable_and_other_groups_keep_merging` (rows genuinely too wide), `a_wide_merge_does_not_disqualify_a_narrow_group_of_the_same_signal` (fails if the hint alone can make a group unfit), `an_oversized_flush_makes_a_running_merge_abandon` (steps driven directly; production overlap not enabled); `tests/engine.rs` `oversized_and_exclusive_flushes_save_every_acknowledged_row`; `crash.rs` `maintenance_memory_is_reserved_before_preparation_and_released_before_publication` (failpoints `flush-before-split`, `compaction-before-write`, `flush-prepared`, `compaction-prepared`), reservation released after a failed flush (`io_errors_during_segment_write_fail_the_flush_before_publication`) and a refused merge (`compaction_refuses_a_*_input_out_of_sort_order_at_a_batch_boundary`), and kept by an orphaned merge worker until it finishes (`retained_engine_after_runtime_shutdown_cannot_collide_with_an_orphaned_writer`). Each failed under a mutation: no flush reservation; flush or merge reservation held past `*-prepared`; the async owner holding the merge reservation with an unaccounted worker; merges ignoring a waiting flush; unfit groups not remembered; no shrink after an abandon |
 | F39 | `tests/engine.rs` `compaction_refuses_an_input_enlarged_after_startup` (one input extended by 64 MiB after open: refused on its length, manifest bytes and live inputs unchanged, nothing reserved or left on disk; with the length check removed it fails with a checksum error instead, after reading the enlarged file) |
 | F40 | `crash.rs` `a_flush_publishes_while_a_prepared_merge_waits_to_publish` (design 9.1: merge paused at `compaction-prepared`; a due flush publishes within 10 s; then both in the final manifest, `verify`, exact rows with duplicates after reopen, no orphans), `a_prepared_merge_whose_input_retention_removed_is_discarded`, `a_prepared_merge_queued_behind_a_fatal_publication_changes_nothing` (walkthrough B), `a_backup_completes_while_a_prepared_merge_waits_to_publish`; on `9a804f4` all four time out behind the paused merge's manifest lock. `engine.rs` `taking_maintenance_memory_under_the_publication_lock_is_refused`. Mutations caught: no input-liveness recheck, no fatal recheck at merge publication, no R2 assertion |
+| F42 | `crash.rs` `interruption_after_an_intermediate_recovery_flush_loses_nothing` (stops at `recovery-after-flush`; the next two opens recover every row exactly once and verify; on the parent the next open recovered 1,440 of 3,360 log rows), `incremental_replay_of_a_multi_segment_backlog_recovers_exact_rows` (backlog in several WAL segments, mixed-validity requests, duplicates, flushed prefix; replay holds at most the largest record; recovery flushes; exact rows, `verify`, second open; on the parent replay held the whole 10 MB backlog) |
 | F41 | `crash.rs` `the_background_flush_worker_publishes_while_the_background_merge_is_paused` (design 9.2: only ingest and `run_maintenance`; the spans segment is published within 10 s while the background merge is paused at `compaction-prepared`; then the merge publishes, further ingest with duplicates is flushed, shutdown joins both workers, reopen: manifest, `verify`, no orphans, exact rows; on `47c8940` no spans segment appears within 10 s); `tests/maintenance.rs` (trim holds no slot and does not delay a due flush; a memtable due during a background merge is flushed during it; progress with several tenants due; age deadline with ingest quiet; failed flush retried; idle compaction does not spin; shutdown with workers idle and with a merge in flight; dropping the engine without shutdown releases it, as the workers hold it weakly); `engine.rs` `deferred_background_compaction_waits_for_a_wake`. Mutations caught: compaction worker not waiting, shutdown not waking it, no age deadline, no first-row wake, trim inside the owned round, no stop at shutdown between merges, flush worker holding the engine strongly |
 
 ## 8. Concurrency model

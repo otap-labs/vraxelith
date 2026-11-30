@@ -1,0 +1,38 @@
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index 970a063..8ed405e 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -534,6 +534,9 @@ pub struct RecoveryInfo {
+     /// This open published `wal_required = true` (first open of a fresh
+     /// directory, a restored backup, or a directory from an older build).
+     pub wal_required_published: bool,
++    /// DIAGNOSTIC (parent): encoded WAL payload bytes held in `pending`.
++    pub replay_peak_payload_bytes: u64,
++    pub recovery_flushes: u64,
+     pub duration: Duration,
+ }
+ 
+@@ -759,12 +762,14 @@ impl Engine {
+         engine
+             .wal
+             .replay(1, |rec| {
++                let payload_len = rec.payload.len() as u64;
+                 match IngestPayload::decode(rec.kind, rec.payload) {
+                     Ok(p) => {
+                         let key = StreamKey::new(p.tenant.clone(), p.signal);
+                         if rec.seq <= flushed.get(&key).copied().unwrap_or(0) {
+                             info.wal_records_skipped += 1;
+                         } else {
++                            info.replay_peak_payload_bytes += payload_len;
+                             pending.push((rec.seq, p));
+                         }
+                     }
+@@ -795,6 +800,8 @@ impl Engine {
+             info.wal_records_replayed += 1;
+             if engine.state.read().mem_bytes > engine.cfg.memtable_hard_limit_bytes / 2 {
+                 engine.flush(true).await?;
++                info.recovery_flushes += 1;
++                crate::failpoint!("recovery-after-flush");
+             }
+         }
+         // Records that survived in the page cache but were never synced become
