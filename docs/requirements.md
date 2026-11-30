@@ -123,7 +123,7 @@ WAL policy:
 | `wal_sync` | When the ack is sent | Survives | May lose |
 |---|---|---|---|
 | `"always"` (default) | WAL record has been `fdatasync`ed | Process crash, OS crash, power loss (1) | Nothing acknowledged |
-| `"interval"` | Written to the OS page cache | Process crash | Up to `wal_sync_interval` of data on OS crash/power loss |
+| `"interval"` | Written to the OS page cache | Process crash | Writes not yet synced on OS crash/power loss: a sync starts once `wal_sync_interval` has elapsed, but scheduling and I/O can delay its completion, so the window is not strictly capped at one interval |
 
 1. Assuming the storage device honours flushes.
 

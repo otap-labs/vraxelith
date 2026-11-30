@@ -385,3 +385,259 @@ fn write_failure_between_check_and_sleep_still_wakes_the_waiter() {
 fn rt_append(wal: &Wal) -> Result<u64, WalError> {
     rt().block_on(wal.append(1, payload(1)))
 }
+
+/// The last durably synced sequence, as recorded on disk in `SYNCED`.
+fn synced_on_disk(dir: &Path) -> u64 {
+    match vraxelith_wal::watermark::read(dir).unwrap() {
+        vraxelith_wal::WatermarkState::Exact(w) => w.last_seq,
+        other => panic!("watermark {other:?}"),
+    }
+}
+
+/// An interval WAL whose writer takes one record per batch and about
+/// `write_ms` per write (`wal-write` callback), so records submitted
+/// together stay queued across several sync deadlines.
+fn slow_interval_wal(dir: &Path, interval_ms: u64, write_ms: u64) -> Wal {
+    slow_wal(
+        dir,
+        vraxelith_wal::SyncPolicy::Interval(std::time::Duration::from_millis(interval_ms)),
+        write_ms,
+    )
+}
+
+fn slow_wal(dir: &Path, policy: vraxelith_wal::SyncPolicy, write_ms: u64) -> Wal {
+    let mut c = big_cfg(dir);
+    c.sync = policy;
+    c.max_batch_bytes = 1;
+    let (wal, _) = Wal::open(c).unwrap();
+    fail::cfg_callback("wal-write", move || {
+        std::thread::sleep(std::time::Duration::from_millis(write_ms))
+    })
+    .unwrap();
+    wal
+}
+
+fn submit_all(
+    rt: &tokio::runtime::Runtime,
+    wal: &Wal,
+    n: u64,
+) -> Vec<vraxelith_wal::PendingAppend> {
+    rt.block_on(async {
+        let mut v = Vec::new();
+        for i in 0..n {
+            v.push(wal.submit(1, payload(i)).await.unwrap());
+        }
+        v
+    })
+}
+
+/// Interval mode must initiate a sync once it observes, between batches,
+/// that the interval has elapsed, even while more records are queued, not
+/// only when the writer finds its queue empty. 100 records
+/// are queued at once and written one per batch at about 10 ms each, so
+/// work stays queued for about 1 s across 100 ms deadlines. The synced
+/// watermark on disk (not an append acknowledgement, which interval mode
+/// gives at write) must advance at least twice while records are still
+/// unwritten. Nothing else can sync: no `sync()` call, no rotation (1 GiB
+/// segments; one segment throughout), no shutdown before the check.
+#[test]
+fn interval_sync_deadline_is_honoured_while_work_stays_queued() {
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let wal = slow_interval_wal(d.path(), 100, 10);
+    let start = synced_on_disk(d.path());
+    let n = 100;
+    let pending = submit_all(&rt, &wal, n);
+    let mut advances = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut last = start;
+    while advances.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "bounded");
+        let synced = synced_on_disk(d.path());
+        let written = wal.committed_seq();
+        assert!(
+            written < n,
+            "every record was written before the synced watermark advanced twice \
+             while work was queued (synced on disk: {advances:?} from {start})"
+        );
+        if synced > last {
+            advances.push((synced, written));
+            last = synced;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(wal.segment_count(), 1, "no rotation");
+    fail::remove("wal-write");
+    rt.block_on(async {
+        for p in pending {
+            p.wait().await.unwrap();
+        }
+    });
+    wal.close().unwrap();
+    assert_eq!(synced_on_disk(d.path()), n);
+    scenario.teardown();
+}
+
+/// A periodic sync fails (`wal-sync`, EIO) while records are queued and
+/// unsynced. The callers of the batch being synced, and of every later
+/// one, get the documented `WalError::Poisoned` (fsync failed); records
+/// acknowledged earlier keep their acknowledgement (interval mode
+/// acknowledges at write). Later submissions and `sync()` are refused.
+/// The poisoned writer, idle with unsynced records outstanding, must then
+/// sleep: it may not keep waking on the already expired deadline
+/// (`wal-interval-deadline` counts those wakes). Closing it returns the
+/// poison error promptly.
+#[test]
+fn failed_periodic_sync_fails_pending_callers_and_the_idle_poisoned_writer_sleeps() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let wal = slow_interval_wal(d.path(), 100, 10);
+    fail::cfg("wal-sync", "return(eio)").unwrap();
+    let n = 50;
+    let pending = submit_all(&rt, &wal, n);
+    let results: Vec<_> = rt.block_on(async {
+        let mut v = Vec::new();
+        for p in pending {
+            v.push(p.wait().await);
+        }
+        v
+    });
+    let acked = results.iter().take_while(|r| r.is_ok()).count();
+    assert!(
+        acked < results.len(),
+        "the periodic sync failed while records were queued, but every caller \
+         was acknowledged"
+    );
+    assert!(
+        acked >= 1,
+        "records written before the deadline are acknowledged"
+    );
+    for (i, r) in results.iter().enumerate().skip(acked) {
+        match r {
+            Err(WalError::Poisoned(m)) => {
+                assert!(
+                    m.contains("fsync") && m.contains("Input/output error"),
+                    "{m}"
+                )
+            }
+            other => panic!("record {}: {other:?}", i + 1),
+        }
+    }
+    assert!(wal.is_poisoned());
+    assert!(matches!(
+        rt.block_on(wal.sync()),
+        Err(WalError::Poisoned(_))
+    ));
+    assert!(matches!(
+        rt.block_on(wal.append(1, payload(0))),
+        Err(WalError::Poisoned(_))
+    ));
+
+    // Idle, poisoned, with unsynced records: count deadline wakes.
+    let wakes = Arc::new(AtomicU64::new(0));
+    let w = wakes.clone();
+    fail::cfg_callback("wal-interval-deadline", move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let woke = wakes.load(Ordering::SeqCst);
+    assert!(
+        woke <= 1,
+        "the idle poisoned writer woke {woke} times in 500 ms on an expired deadline"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(wal.close()).unwrap());
+    let closed = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("close returns");
+    assert!(matches!(closed, Err(WalError::Poisoned(_))), "{closed:?}");
+    scenario.teardown();
+}
+
+/// The idle case of the test above: one record is written, traffic stops,
+/// and the periodic sync that follows (on the deadline, with nothing
+/// queued) fails. The poisoned writer, with that record still unsynced,
+/// must then sleep instead of waking again and again on the expired
+/// deadline (counted by `wal-interval-deadline`).
+#[test]
+fn idle_writer_sleeps_after_its_periodic_sync_fails() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut c = big_cfg(d.path());
+    c.sync = vraxelith_wal::SyncPolicy::Interval(std::time::Duration::from_millis(50));
+    let (wal, _) = Wal::open(c).unwrap();
+    fail::cfg("wal-sync", "return(eio)").unwrap();
+    assert_eq!(rt.block_on(wal.append(1, payload(1))).unwrap(), 1);
+    let t = std::time::Instant::now();
+    while !wal.is_poisoned() {
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "bounded");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(synced_on_disk(d.path()) < 1, "record 1 is unsynced");
+    let wakes = Arc::new(AtomicU64::new(0));
+    let w = wakes.clone();
+    fail::cfg_callback("wal-interval-deadline", move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let woke = wakes.load(Ordering::SeqCst);
+    assert!(
+        woke <= 1,
+        "the idle poisoned writer woke {woke} times in 500 ms on an expired deadline"
+    );
+    assert!(matches!(
+        rt.block_on(wal.sync()),
+        Err(WalError::Poisoned(_))
+    ));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(wal.close()).unwrap());
+    let closed = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("close returns");
+    assert!(matches!(closed, Err(WalError::Poisoned(_))), "{closed:?}");
+    scenario.teardown();
+}
+
+/// The deadline rule is interval-only. `Never`: about 300 ms of queued
+/// writes (well past any interval) leave the synced watermark where it was;
+/// only shutdown syncs. `Always`: every acknowledged append is already
+/// synced on disk.
+#[test]
+fn always_and_never_policies_are_unchanged() {
+    let scenario = fail::FailScenario::setup();
+    let rt = rt();
+    let d = tempfile::tempdir().unwrap();
+    let wal = slow_wal(d.path(), vraxelith_wal::SyncPolicy::Never, 10);
+    let start = synced_on_disk(d.path());
+    let pending = submit_all(&rt, &wal, 30);
+    rt.block_on(async {
+        for p in pending {
+            p.wait().await.unwrap();
+        }
+    });
+    assert_eq!(wal.committed_seq(), 30);
+    assert_eq!(synced_on_disk(d.path()), start, "Never: no periodic sync");
+    wal.close().unwrap();
+    assert_eq!(synced_on_disk(d.path()), 30, "Never: synced at shutdown");
+
+    let d = tempfile::tempdir().unwrap();
+    let wal = slow_wal(d.path(), vraxelith_wal::SyncPolicy::Always, 1);
+    for i in 1..=20 {
+        let seq = rt.block_on(wal.append(1, payload(i))).unwrap();
+        assert!(
+            synced_on_disk(d.path()) >= seq,
+            "Always: acked {seq} is synced"
+        );
+    }
+    wal.close().unwrap();
+    scenario.teardown();
+}

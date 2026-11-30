@@ -124,8 +124,14 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.maintenance_memory_bytes` | 1.5 GiB | Byte budget for flush and merge preparation. A part, the flush reserve (4 x (`memtable_flush_bytes` + max record size)), only flushes take; merges use the rest, shrinking or waiting for a later round when it is short. Startup refuses a budget below the flush reserve plus a minimum merge (`compaction_max_input_bytes` plus two 4K-row inputs). It counts reservations and checkpointed measurements, not RSS. See (3) |
 | `storage.compaction_malloc_trim` | `true` | After a compaction round that merged, and after it released its slot and memory, wake the flush worker if a flush is due (it runs concurrently), then return free allocator memory to the OS (`malloc_trim`). Linux with glibc only; ignored elsewhere. See (2) |
 
-1. `always`: fsync before acknowledging. `interval`: acknowledge after
-   write, fsync every `wal_sync_interval`. With `interval`, queries can also
+1. `always`: fsync before acknowledging. `interval`: acknowledges after the
+   write reaches the operating system. While writes remain unsynced, the
+   writer checks the deadline between batches and initiates a sync when it
+   observes that `wal_sync_interval` has elapsed, even if more commands are
+   queued. Scheduling and I/O can delay completion, so an OS crash or power
+   loss can lose more than one interval of acknowledged writes. A failed
+   periodic fsync makes the WAL read-only (requests then fail; restart to
+   recover). With `interval`, queries can also
    see records that are written but not yet fsynced; an OS crash or power
    loss can remove them (RISKS R-32).
 2. glibc keeps memory freed by compaction merges resident. Without the
