@@ -5,7 +5,8 @@
 //!
 //! Every test runs the real workers; work is made due by ordinary ingest.
 //! Failpoint callbacks observe or pause a merge (`compaction-before-write`)
-//! or the trim (`maintenance-before-malloc-trim`).
+//! or the trim (`maintenance-before-malloc-trim`, and the fallback trim's
+//! `maintenance-before-fallback-trim`).
 
 mod common;
 
@@ -178,6 +179,7 @@ fn teardown() {
     for fp in [
         "compaction-before-write",
         "maintenance-before-malloc-trim",
+        "maintenance-before-fallback-trim",
         "segment-before-sync",
     ] {
         fail::remove(fp);
@@ -304,6 +306,127 @@ mod trim_enabled {
         stop(&rt, &engine, maint, Duration::from_secs(10));
         teardown();
         let model = model.lock().unwrap().clone();
+        model.check(&engine);
+        drop(engine);
+        reopen_and_check(&rt, cfg, &model);
+        scenario.teardown();
+    }
+
+    /// The fallback trim (`malloc_trim_fallback`) fires while a merge is
+    /// paused inside a round, before the round ends. While it is paused
+    /// itself, it holds nothing the engine needs: ingest, an explicit flush
+    /// (flush slot and publication lock) and `stats()` complete, and the
+    /// paused merge, once released, finishes its round (compaction slot).
+    /// That round's own trim is coalesced into the running fallback trim
+    /// instead of overlapping or following it. Once the round has ended the
+    /// fallback is disarmed: no further trim while idle. Shutdown joins all
+    /// three workers.
+    #[test]
+    fn the_fallback_trims_during_a_paused_merge_and_holds_nothing() {
+        let scenario = fail::FailScenario::setup();
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        cfg.compaction.malloc_trim_fallback = Some(Duration::from_millis(200));
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let mut model = Model::default();
+        segments(&rt, &engine, "t", 1, 3, &mut model);
+        let model = Arc::new(std::sync::Mutex::new(model));
+        let merge = Gate::at("compaction-before-write", || {});
+        let fallback = Gate::at("maintenance-before-fallback-trim", || {});
+        let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_secs(30)));
+        merge.wait_reached();
+        fallback.wait_reached();
+        let st = engine.stats();
+        assert_eq!(
+            (st.compactions, st.malloc_trims),
+            (0, 0),
+            "inside the merge"
+        );
+        ingest_blocking(rt.handle(), &engine, &model, "x", 1, 5);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), engine.flush(true)).await
+        })
+        .expect("flush slot and publication lock are free during the trim")
+        .unwrap();
+        assert_eq!(engine.stats().memtable_bytes, 0);
+        merge.release();
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let st = engine.stats();
+                st.compactions == 1 && st.malloc_trims_coalesced == 1
+            }),
+            "the round ended during the fallback trim; its trim coalesced"
+        );
+        assert_eq!(
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), engine.compact()).await
+            })
+            .expect("compaction_slot is free during the trim")
+            .unwrap(),
+            0
+        );
+        assert_eq!(engine.stats().malloc_trims, 0, "fallback trim still paused");
+        fallback.release();
+        assert!(wait_until(Duration::from_secs(5), || engine
+            .stats()
+            .malloc_trims
+            == 1));
+        std::thread::sleep(Duration::from_millis(600));
+        let st = engine.stats();
+        assert_eq!(
+            (
+                st.malloc_trims,
+                st.malloc_trim_fallbacks,
+                st.malloc_trims_coalesced
+            ),
+            (1, 1, 1),
+            "no round merging: no further trim"
+        );
+        stop(&rt, &engine, maint, Duration::from_secs(10));
+        teardown();
+        let model = model.lock().unwrap().clone();
+        model.check(&engine);
+        drop(engine);
+        reopen_and_check(&rt, cfg, &model);
+        scenario.teardown();
+    }
+
+    /// With the fallback armed but its deadline an hour away (a merge in
+    /// flight), shutdown waits for the merge and joins all three workers
+    /// promptly; no fallback trim ran.
+    #[test]
+    fn shutdown_joins_the_fallback_worker_during_a_merge() {
+        let scenario = fail::FailScenario::setup();
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        cfg.compaction.malloc_trim_fallback = Some(Duration::from_secs(3600));
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let mut model = Model::default();
+        segments(&rt, &engine, "t", 1, 3, &mut model);
+        let merge = Gate::at("compaction-before-write", || {});
+        let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_secs(3600)));
+        merge.wait_reached();
+        let e = engine.clone();
+        let shutdown = rt.spawn(async move { e.shutdown().await });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!shutdown.is_finished(), "waits for the merge in flight");
+        merge.release();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), shutdown)
+                .await
+                .expect("shutdown returns after the merge")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), maint)
+                .await
+                .expect("all three workers joined")
+                .unwrap();
+        });
+        let st = engine.stats();
+        assert_eq!((st.compactions, st.malloc_trim_fallbacks), (1, 0));
+        teardown();
         model.check(&engine);
         drop(engine);
         reopen_and_check(&rt, cfg, &model);
