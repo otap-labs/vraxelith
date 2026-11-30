@@ -577,6 +577,18 @@ Short form. Full description and mitigation for each risk are in
   - **Recorded as is:** sustained 75k was not met.
   - **Still open:** R-28 (no process-wide budget; compressed inputs held
     whole; logs merges raise RSS by up to 3.2 GB) and R-36.
+- **Peak RSS at sustained 75k (2026-11-29,
+  `bench-results/2026-11-29-r28-peak-rss/`).** One instrumented run
+  (counting allocator, `mallinfo2`, RSS by backing, trim and round events
+  on one clock).
+  - The 10-12 GB peaks are freed glibc memory that stays resident between
+    trims, not live allocations: at a 12.1 GB peak, live was 0.33 GB
+    (at most 1.2 GB in the gap).
+  - The next trim returned 10.6 GB in 1.3 s. File-backed memory stayed
+    at 77 MB.
+  - Trims run only after a compaction round, and the peak fell in the
+    longest round (139.5 s, 154 s without a trim).
+  - No allocation was attributed to a subsystem.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator
