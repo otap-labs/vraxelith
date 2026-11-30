@@ -140,6 +140,10 @@ pub struct StorageSection {
     /// Return free allocator memory to the OS after compaction rounds that
     /// merged (Linux with glibc; ignored elsewhere).
     pub compaction_malloc_trim: bool,
+    /// With `compaction_malloc_trim`: also trim when this long has passed
+    /// since the last trim while a compaction round is merging (for
+    /// example "10s"). Unset (the default): trim only after rounds.
+    pub compaction_malloc_trim_fallback: Option<String>,
     pub maintenance_interval: String,
     /// Byte budget for flush and merge preparation; must hold the flush
     /// reserve (4 x (memtable_flush_bytes + max record bytes)) plus a
@@ -163,6 +167,7 @@ impl Default for StorageSection {
             compaction_min_segments: e.compaction.min_segments,
             compaction_max_input_bytes: e.compaction.max_input_bytes,
             compaction_malloc_trim: e.compaction.malloc_trim,
+            compaction_malloc_trim_fallback: None,
             maintenance_interval: "1s".into(),
             maintenance_memory_bytes: e.maintenance_memory_bytes,
         }
@@ -342,6 +347,11 @@ impl Config {
         e.compaction.min_segments = s.compaction_min_segments;
         e.compaction.max_input_bytes = s.compaction_max_input_bytes;
         e.compaction.malloc_trim = s.compaction_malloc_trim;
+        e.compaction.malloc_trim_fallback = s
+            .compaction_malloc_trim_fallback
+            .as_deref()
+            .map(d)
+            .transpose()?;
         e.maintenance_memory_bytes = s.maintenance_memory_bytes;
         let mut retention = HashMap::new();
         for (sig, v) in [

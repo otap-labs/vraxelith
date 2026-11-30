@@ -1,0 +1,12 @@
+2026-11-29T22:34:04-08:00 start tfb-a-1 rate=75000 arm=a load=1.80 3.15 4.45 mem_available_gib=26.9 disk_gib=12 server=74bc3440291132a7 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-29T23:09:10-08:00 collector tfb-a-1 exit=0 server exit=0
+2026-11-29T23:09:10-08:00 end tfb-a-1 exit=0 load=0.62 1.89 3.14 mem_available_gib=26.8
+2026-11-29T23:09:10-08:00 start tfb-b-1 rate=75000 arm=b load=0.62 1.89 3.14 mem_available_gib=26.8 disk_gib=12 server=74bc3440291132a7 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-29T23:44:16-08:00 collector tfb-b-1 exit=0 server exit=0
+2026-11-29T23:44:16-08:00 end tfb-b-1 exit=0 load=0.76 2.39 3.48 mem_available_gib=26.8
+2026-11-29T23:44:17-08:00 start tfb-b-2 rate=75000 arm=b load=0.76 2.39 3.48 mem_available_gib=26.8 disk_gib=12 server=74bc3440291132a7 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-30T00:19:22-08:00 collector tfb-b-2 exit=0 server exit=0
+2026-11-30T00:19:22-08:00 end tfb-b-2 exit=0 load=0.74 2.12 3.05 mem_available_gib=26.8
+2026-11-30T00:19:22-08:00 start tfb-a-2 rate=75000 arm=a load=0.74 2.12 3.05 mem_available_gib=26.8 disk_gib=12 server=74bc3440291132a7 otelcol=992df5f4a45c1cda loadgen=491028506147c173 config=1d1636c5ceaab883 load_s=1800 idle_s=300
+2026-11-30T00:54:28-08:00 collector tfb-a-2 exit=0 server exit=0
+2026-11-30T00:54:28-08:00 end tfb-a-2 exit=0 load=0.66 2.42 3.50 mem_available_gib=26.8

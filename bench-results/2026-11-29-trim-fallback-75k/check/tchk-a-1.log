@@ -1,0 +1,4 @@
+headroom before start: {"mem_available_gib":26.819358825683594}
+fixtures queryable 134 ms after acknowledgement
+load: offered 75000/s acked 74979/s retries 0 not_sent 0 req p99 3.8 ms trace p99 41.2 ms window p99 15.0 ms server CPU 13.8 s/M acked, generator 3.9 s/M; server RSS 129 -> 1010 MB (max 2539); idle end 452 MB; mismatches 0
+wrote /home/labhas/personal/vraxelith/.tmp/trimfb/wt/bench-results/2026-11-29-trim-fallback-75k/check/tchk-a-1.json

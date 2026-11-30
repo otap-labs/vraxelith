@@ -36,7 +36,18 @@ pub struct CompactionOptions {
     /// otherwise keeps memory freed by merges resident (RISKS R-28). Only
     /// on Linux with glibc; a no-op elsewhere.
     pub malloc_trim: bool,
+    /// With `malloc_trim` set: also trim when this long has passed since
+    /// the last trim ended (or, before any trim, since the round started
+    /// merging) while a compaction round is merging, even in the middle of
+    /// one long merge. Rounds that merge nothing (idle) never
+    /// arm it. A round-end trim is skipped while a fallback trim runs or
+    /// within `TRIM_COALESCE` after one, so trims never overlap or run back
+    /// to back. `None` (the default): only round-end trims.
+    pub malloc_trim_fallback: Option<Duration>,
 }
+
+/// A round-end trim this soon after a fallback trim ended is skipped.
+const TRIM_COALESCE: Duration = Duration::from_secs(2);
 
 impl Default for CompactionOptions {
     fn default() -> Self {
@@ -45,6 +56,7 @@ impl Default for CompactionOptions {
             min_segments: 4,
             max_input_bytes: 512 << 20,
             malloc_trim: true,
+            malloc_trim_fallback: None,
         }
     }
 }
@@ -455,6 +467,8 @@ struct Counters {
     retention_bytes_deleted: AtomicU64,
     malloc_trims: AtomicU64,
     malloc_trim_micros: AtomicU64,
+    malloc_trim_fallbacks: AtomicU64,
+    malloc_trims_coalesced: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -480,6 +494,12 @@ pub struct EngineStats {
     /// `malloc_trim(0)` calls after compaction, and their total duration.
     pub malloc_trims: u64,
     pub malloc_trim_micros: u64,
+    /// Of `malloc_trims`, those started by the fallback timer
+    /// (`CompactionOptions::malloc_trim_fallback`).
+    pub malloc_trim_fallbacks: u64,
+    /// Round-end trims skipped because a fallback trim was running or had
+    /// just ended.
+    pub malloc_trims_coalesced: u64,
     pub memtable_bytes: u64,
     pub segments: u64,
     pub segment_bytes: u64,
@@ -593,6 +613,10 @@ pub struct Engine {
     /// Wakes the compaction worker: a flush published segments, or
     /// shutdown began.
     compaction_wake: Arc<Notify>,
+    /// Trim coordination (`CompactionOptions::malloc_trim_fallback`).
+    trim: Mutex<TrimState>,
+    /// Wakes the fallback trim worker: a round started merging, shutdown.
+    trim_wake: Arc<Notify>,
     counters: Counters,
     /// Ids for prepared segment files.
     segment_ids: SegmentIds,
@@ -748,6 +772,8 @@ impl Engine {
             workers_idle: Notify::new(),
             flush_needed: Arc::new(Notify::new()),
             compaction_wake: Arc::new(Notify::new()),
+            trim: Mutex::new(TrimState::default()),
+            trim_wake: Arc::new(Notify::new()),
             counters: Counters::default(),
             lease,
         });
@@ -1442,11 +1468,22 @@ impl Engine {
 
     /// Run one round of size-tiered compaction. Returns the number of merges.
     pub async fn compact(&self) -> Result<usize> {
-        self.run_owned(|e| async move {
-            let _slot = e.compaction_slot.lock().await;
-            Ok(e.compact_round().await?.merges)
-        })
-        .await
+        self.run_owned(|e| async move { Ok(e.slotted_round().await?.merges) })
+            .await
+    }
+
+    /// One round under `compaction_slot`. Once it ends (or is dropped), the
+    /// round no longer arms the fallback trim.
+    async fn slotted_round(&self) -> Result<CompactionRound> {
+        struct Disarm<'a>(&'a Engine);
+        impl Drop for Disarm<'_> {
+            fn drop(&mut self) {
+                self.0.trim.lock().merging_since = None;
+            }
+        }
+        let _slot = self.compaction_slot.lock().await;
+        let _disarm = Disarm(self);
+        self.compact_round().await
     }
 
     /// Merge eligible groups until none is left; the caller holds
@@ -1593,6 +1630,7 @@ impl Engine {
         picked: Vec<Arc<SegmentHandle>>,
     ) -> Result<MergeOutcome> {
         use crate::memory::{Abandon, MIN_MERGE_BATCH_ROWS, merge_decoded_estimate};
+        self.note_round_merging();
         let share = self.memory.merge_share_bytes();
         let mut inputs = picked.clone();
         let mut batch_rows = crate::stream_merge::BATCH_ROWS;
@@ -2104,6 +2142,8 @@ impl Engine {
             retention_bytes_deleted: c.retention_bytes_deleted.load(Ordering::Relaxed),
             malloc_trims: c.malloc_trims.load(Ordering::Relaxed),
             malloc_trim_micros: c.malloc_trim_micros.load(Ordering::Relaxed),
+            malloc_trim_fallbacks: c.malloc_trim_fallbacks.load(Ordering::Relaxed),
+            malloc_trims_coalesced: c.malloc_trims_coalesced.load(Ordering::Relaxed),
             memtable_bytes: mem_bytes,
             segments: n,
             segment_bytes: bytes,
@@ -2156,7 +2196,7 @@ impl Engine {
             if g.closed {
                 return;
             }
-            g.workers += 2;
+            g.workers += if self.trim_fallback().is_some() { 3 } else { 2 };
         }
         // The workers hold the engine weakly between steps: dropping every
         // other reference (without shutdown, as a crash test does) lets
@@ -2173,9 +2213,19 @@ impl Engine {
             self.compaction_wake.clone(),
             tick,
         ));
+        let fallback = self.trim_fallback().map(|every| {
+            tokio::spawn(trim_fallback_worker(
+                WorkerRun(Arc::downgrade(&self)),
+                self.trim_wake.clone(),
+                every,
+            ))
+        });
         drop(self);
         let _ = flush.await;
         let _ = compaction.await;
+        if let Some(f) = fallback {
+            let _ = f.await;
+        }
     }
 
     /// One step of the flush worker: a pass if a flush is due. Returns how
@@ -2223,10 +2273,7 @@ impl Engine {
     /// passed since the last.
     async fn compaction_step(&self, last_retention: &mut Instant) {
         match self
-            .run_owned(|e| async move {
-                let _slot = e.compaction_slot.lock().await;
-                e.compact_round().await
-            })
+            .run_owned(|e| async move { e.slotted_round().await })
             .await
         {
             // The owned task has returned: `compaction_slot` and every merge
@@ -2264,8 +2311,67 @@ impl Engine {
         }
         #[cfg(feature = "failpoints")]
         fail::fail_point!("maintenance-before-malloc-trim");
+        if self.trim_fallback().is_some() && !self.trim_begin(false) {
+            self.counters
+                .malloc_trims_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.run_trim(false).await;
+    }
+
+    /// The fallback trim interval, if trimming is on and supported.
+    fn trim_fallback(&self) -> Option<Duration> {
+        let c = &self.cfg.compaction;
+        if c.malloc_trim && alloc::TRIM_SUPPORTED {
+            c.malloc_trim_fallback
+        } else {
+            None
+        }
+    }
+
+    /// A merge is starting: the round arms the fallback trim.
+    fn note_round_merging(&self) {
+        if self.trim_fallback().is_none() {
+            return;
+        }
+        let mut t = self.trim.lock();
+        if t.merging_since.is_none() {
+            t.merging_since = Some(Instant::now());
+            drop(t);
+            self.trim_wake.notify_one();
+        }
+    }
+
+    /// Claim the trim (fallback mode only). Refused while one runs, and for
+    /// a round-end trim within `TRIM_COALESCE` after a fallback trim ended.
+    fn trim_begin(&self, fallback: bool) -> bool {
+        let mut t = self.trim.lock();
+        let recent = t
+            .last_fallback_end
+            .is_some_and(|e| e.elapsed() < TRIM_COALESCE);
+        if t.running || (!fallback && recent) {
+            return false;
+        }
+        t.running = true;
+        true
+    }
+
+    /// `malloc_trim(0)` on a blocking thread, counted. In fallback mode the
+    /// caller has claimed it (`trim_begin`); this releases the claim.
+    async fn run_trim(&self, fallback: bool) {
+        let claimed = self.trim_fallback().is_some();
         let t = Instant::now();
-        let released = match tokio::task::spawn_blocking(alloc::malloc_trim).await {
+        let released = tokio::task::spawn_blocking(alloc::malloc_trim).await;
+        if claimed {
+            let mut s = self.trim.lock();
+            s.running = false;
+            s.last_end = Some(Instant::now());
+            if fallback {
+                s.last_fallback_end = s.last_end;
+            }
+        }
+        let released = match released {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(error = %e, "malloc_trim task failed");
@@ -2274,10 +2380,37 @@ impl Engine {
         };
         let micros = t.elapsed().as_micros() as u64;
         self.counters.malloc_trims.fetch_add(1, Ordering::Relaxed);
+        if fallback {
+            self.counters
+                .malloc_trim_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.counters
             .malloc_trim_micros
             .fetch_add(micros, Ordering::Relaxed);
-        tracing::debug!(micros, released, "malloc_trim after compaction");
+        tracing::debug!(micros, released, fallback, "malloc_trim");
+    }
+
+    /// One step of the fallback trim worker. Returns how long to sleep
+    /// (unless woken); `None`: until woken (no round is merging).
+    async fn trim_fallback_step(&self, every: Duration) -> Option<Duration> {
+        let due = {
+            let t = self.trim.lock();
+            let since = t.merging_since?;
+            t.last_end.unwrap_or(since) + every
+        };
+        let now = Instant::now();
+        if now < due {
+            return Some(due - now);
+        }
+        if !self.trim_begin(true) {
+            // A round-end trim is running; it resets the deadline.
+            return Some(Duration::from_millis(50));
+        }
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("maintenance-before-fallback-trim");
+        self.run_trim(true).await;
+        Some(every)
     }
 
     /// Stop accepting writes, flush buffered data, and close the WAL.
@@ -2293,6 +2426,7 @@ impl Engine {
         // (or has it refused) and exits.
         self.flush_needed.notify_one();
         self.compaction_wake.notify_one();
+        self.trim_wake.notify_one();
         // Wait for in-flight ingests to finish sequencing.
         drop(self.ingest_order.lock().await);
         self.workers_idle().await;
@@ -2465,6 +2599,20 @@ impl Drop for Admitted {
     }
 }
 
+/// Trim coordination in fallback mode (`CompactionOptions::malloc_trim_fallback`).
+#[derive(Debug, Default)]
+struct TrimState {
+    /// A trim is running.
+    running: bool,
+    /// When the last trim (of either kind) ended.
+    last_end: Option<Instant>,
+    /// When the last fallback trim ended.
+    last_fallback_end: Option<Instant>,
+    /// Since when the current compaction round has been merging; `None`
+    /// outside merging rounds (the fallback is disarmed).
+    merging_since: Option<Instant>,
+}
+
 /// What one background compaction round did.
 #[derive(Debug, Default, Clone, Copy)]
 struct CompactionRound {
@@ -2508,6 +2656,31 @@ async fn compaction_worker(run: WorkerRun, wake: Arc<Notify>, tick: Duration) {
             break;
         }
         e.compaction_step(&mut last_retention).await;
+    }
+}
+
+/// The fallback trim worker (`Engine::run_maintenance`, only with
+/// `CompactionOptions::malloc_trim_fallback`): while a compaction round is
+/// merging, trims once `every` has passed since the last trim ended. Holds
+/// the engine only during a step, and no lock or slot across the trim.
+async fn trim_fallback_worker(run: WorkerRun, wake: Arc<Notify>, every: Duration) {
+    let mut wait: Option<Duration> = Some(Duration::ZERO);
+    loop {
+        match wait {
+            Some(d) if d.is_zero() => {}
+            Some(d) => {
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(d) => {}
+                }
+            }
+            None => wake.notified().await,
+        }
+        let Some(e) = run.0.upgrade() else { break };
+        if e.stopping() {
+            break;
+        }
+        wait = e.trim_fallback_step(every).await;
     }
 }
 
