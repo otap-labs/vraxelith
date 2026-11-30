@@ -23,8 +23,9 @@ pub mod segment;
 pub mod stream_merge;
 
 pub use engine::{
-    CompactionOptions, Engine, EngineConfig, EngineStats, IngestOutcome, IntegrityReport,
-    OtlpRequest, RecoveryInfo, SegmentHandle, StreamSnapshot, validate_tenant,
+    CompactionOptions, DEFAULT_MALLOC_TRIM_FALLBACK, Engine, EngineConfig, EngineStats,
+    IngestOutcome, IntegrityReport, OtlpRequest, RecoveryInfo, SegmentHandle, StreamSnapshot,
+    validate_tenant,
 };
 #[doc(hidden)]
 pub use engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};

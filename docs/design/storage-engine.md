@@ -479,6 +479,23 @@ released, the engine returns free allocator memory to the OS
 glibc otherwise keeps memory freed by merges resident (RISKS R-28). `malloc_trims` and
 `malloc_trim_micros` in `EngineStats` count the calls and their duration.
 
+**Fallback trim during a round.** A round can merge for minutes (one 75k run had a
+139.5 s round and a 58 s level-4 merge). While a round is merging, a third maintenance
+worker therefore also trims once `CompactionOptions::malloc_trim_fallback` has passed
+since the last trim ended. The default is `DEFAULT_MALLOC_TRIM_FALLBACK`, 10 s.
+
+- **Scope.** It fires during a single long merge too. Rounds that merge nothing never
+  arm it.
+- **Gate.** One gate serializes trims, so they never overlap. A round-end trim is
+  skipped (`malloc_trims_coalesced`) while a fallback trim runs or within 2 s after one.
+- **No locks or slots.** The worker holds the engine weakly between steps, and holds no
+  slot, lock or reservation across the trim. Shutdown wakes and joins it.
+- **Settings.** `None` restores round-end-only trimming. A zero interval is refused by
+  `EngineConfig::validate`. `malloc_trim = false` disables both trims.
+- **Measured** (`bench-results/2026-11-29-trim-fallback-75k/`). Peak RSS fell from
+  10.9-11.4 GB to 4.2-4.4 GB at 75,000 records/s, with no measurable CPU or latency
+  cost.
+
 This is size-tiered compaction within a time partition, so each row is rewritten about
 `log_min_segments(segments per partition)` times.
 

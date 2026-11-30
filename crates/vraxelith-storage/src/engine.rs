@@ -39,12 +39,18 @@ pub struct CompactionOptions {
     /// With `malloc_trim` set: also trim when this long has passed since
     /// the last trim ended (or, before any trim, since the round started
     /// merging) while a compaction round is merging, even in the middle of
-    /// one long merge. Rounds that merge nothing (idle) never
-    /// arm it. A round-end trim is skipped while a fallback trim runs or
-    /// within `TRIM_COALESCE` after one, so trims never overlap or run back
-    /// to back. `None` (the default): only round-end trims.
+    /// one long merge. Rounds that merge nothing (idle) never arm it. A
+    /// round-end trim is skipped while a fallback trim runs or within
+    /// `TRIM_COALESCE` after one, so trims never overlap or run back to
+    /// back. Default `DEFAULT_MALLOC_TRIM_FALLBACK` (10 s, measured at 75k
+    /// in bench-results/2026-11-29-trim-fallback-75k); `None`: only
+    /// round-end trims (the behaviour before the fallback). Zero is
+    /// rejected by `EngineConfig::validate`.
     pub malloc_trim_fallback: Option<Duration>,
 }
+
+/// The default `CompactionOptions::malloc_trim_fallback`.
+pub const DEFAULT_MALLOC_TRIM_FALLBACK: Duration = Duration::from_secs(10);
 
 /// A round-end trim this soon after a fallback trim ended is skipped.
 const TRIM_COALESCE: Duration = Duration::from_secs(2);
@@ -56,7 +62,7 @@ impl Default for CompactionOptions {
             min_segments: 4,
             max_input_bytes: 512 << 20,
             malloc_trim: true,
-            malloc_trim_fallback: None,
+            malloc_trim_fallback: Some(DEFAULT_MALLOC_TRIM_FALLBACK),
         }
     }
 }
@@ -139,6 +145,13 @@ impl EngineConfig {
             || self.partition_duration.as_nanos() > i64::MAX as u128
         {
             return Err(Error::Config("partition_duration out of range".into()));
+        }
+        if self.compaction.malloc_trim_fallback == Some(Duration::ZERO) {
+            // A zero interval would trim back to back for as long as a
+            // round merges.
+            return Err(Error::Config(
+                "compaction.malloc_trim_fallback must be > 0 (None: trim only after rounds)".into(),
+            ));
         }
         if self.compaction.min_segments < 2 {
             return Err(Error::Config("compaction.min_segments must be >= 2".into()));
