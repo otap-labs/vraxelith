@@ -518,15 +518,36 @@ WITH points AS (
   FROM in_window
 )
 SELECT bounds, bucket, SUM(CASE mode
-    WHEN 'own' THEN CAST(bucket_counts[bucket] AS BIGINT)
-    WHEN 'diff' THEN CAST(bucket_counts[bucket] AS BIGINT)
-                     - CAST(prev_buckets[bucket] AS BIGINT)
+    WHEN 'own' THEN CAST(bucket_counts[bucket] AS DECIMAL(38, 0))
+    WHEN 'diff' THEN CAST(bucket_counts[bucket] AS DECIMAL(38, 0))
+                     - CAST(prev_buckets[bucket] AS DECIMAL(38, 0))
     ELSE 0
   END) AS observations
 FROM buckets
 GROUP BY bounds, bucket
 ORDER BY bounds, bucket
 ```
+
+**Result type.**
+- `observations` is `DECIMAL(38, 0)`. Bucket counts are unsigned 64-bit
+  (`UInt64`), so, as for integer counters, they are widened before
+  subtraction and summing.
+- A `BIGINT` cast would fail above i64::MAX (2^63 - 1), and a 64-bit sum
+  could overflow.
+- `bucket` stays `BIGINT`: that cast only builds array positions.
+- Over the HTTP API the value is an exact JSON number. A client that
+  parses JSON numbers as doubles rounds values above 2^53.
+
+**Examples**, with bounds `[1]`, so two buckets:
+
+| Points | Window | Result (`observations`) |
+|---|---|---|
+| A delta point with bucket counts 9223372036854775808 (2^63) and 0 | contains it | **9223372036854775808** and 0 |
+| Cumulative readings 2^63 and 2^63 + 1 in the first bucket, same start time | only the second | **1** and 0 |
+| Cumulative readings 2^63 and 2^63 + 1 in the first bucket, same start time | both | **9223372036854775809** and 0 |
+| Two delta points of 18446744073709551615 (u64::MAX) each in the first bucket | both | **36893488147419103230** and 0 |
+
+The total of the last example exceeds 64 bits.
 
 The total `sum` of observations uses the same point rules:
 
