@@ -1,5 +1,6 @@
 //! Server lifecycle: startup, TLS, graceful shutdown.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,10 +26,92 @@ pub struct ServerHandle {
     pub http_addr: SocketAddr,
     pub state: Arc<AppState>,
     pub recovery: RecoveryInfo,
-    shutdown_tx: watch::Sender<bool>,
-    servers: Vec<JoinHandle<anyhow::Result<()>>>,
+    shutdown_tx: watch::Sender<Shutdown>,
+    servers: Vec<Server>,
     maintenance: JoinHandle<()>,
     grace: Duration,
+}
+
+/// The shutdown signal: `None` while serving, then the instant the grace
+/// period ends.
+type Shutdown = Option<tokio::time::Instant>;
+
+/// A listener task. `bounded`: it closes and joins every connection task
+/// itself by the deadline (the HTTPS listener), so `shutdown` waits for it
+/// past the deadline; the others (tonic, axum) are waited for until the
+/// deadline only.
+struct Server {
+    task: JoinHandle<anyhow::Result<()>>,
+    bounded: bool,
+}
+
+/// After aborting connection tasks at the deadline, how long to wait for
+/// them to be dropped (they are cancelled at their next poll).
+const ABORT_JOIN: Duration = Duration::from_secs(5);
+
+/// Spawned tasks counted while alive, with their abort handles: the HTTPS
+/// listener's connection tasks and the HTTP/2 stream tasks hyper spawns for
+/// them, so shutdown can wait for them and, at the deadline, abort them.
+#[derive(Clone)]
+struct Tracked {
+    live: Arc<watch::Sender<usize>>,
+    aborts: Arc<parking_lot::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+/// Decrements the live count when its task ends, however it ends.
+struct Live(Arc<watch::Sender<usize>>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Tracked {
+    fn new() -> Self {
+        Self {
+            live: Arc::new(watch::channel(0).0),
+            aborts: Arc::default(),
+        }
+    }
+
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) {
+        self.live.send_modify(|n| *n += 1);
+        let live = Live(self.live.clone());
+        let h = tokio::spawn(async move {
+            let _live = live;
+            f.await
+        });
+        let mut a = self.aborts.lock();
+        a.retain(|h| !h.is_finished());
+        a.push(h.abort_handle());
+    }
+
+    fn len(&self) -> usize {
+        *self.live.borrow()
+    }
+
+    async fn idle(&self) {
+        let _ = self.live.subscribe().wait_for(|n| *n == 0).await;
+    }
+
+    fn abort_all(&self) {
+        for h in self.aborts.lock().drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl<F> hyper::rt::Executor<F> for Tracked
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        self.spawn(async move {
+            fut.await;
+        });
+    }
 }
 
 fn load_tls(t: &TlsSection) -> anyhow::Result<(Vec<u8>, Vec<u8>, rustls::ServerConfig)> {
@@ -52,8 +135,98 @@ fn load_tls(t: &TlsSection) -> anyhow::Result<(Vec<u8>, Vec<u8>, rustls::ServerC
     Ok((cert_pem, key_pem, cfg))
 }
 
-async fn until_shutdown(mut rx: watch::Receiver<bool>) {
-    let _ = rx.wait_for(|v| *v).await;
+/// Resolves once shutdown begins, with the end of the grace period.
+async fn shutdown_deadline(mut rx: watch::Receiver<Shutdown>) -> tokio::time::Instant {
+    match rx.wait_for(|v| v.is_some()).await {
+        Ok(v) => v.expect("set"),
+        // The handle was dropped without `shutdown`: stop now.
+        Err(_) => tokio::time::Instant::now(),
+    }
+}
+
+async fn until_shutdown(rx: watch::Receiver<Shutdown>) {
+    shutdown_deadline(rx).await;
+}
+
+/// The HTTPS listener. Each connection runs on a tracked task: the TLS
+/// handshake (bounded by 10 s), then HTTP/1 or HTTP/2.
+///
+/// On shutdown it stops accepting and every connection is asked to finish:
+/// a handshake in progress is dropped; an established connection shuts down
+/// gracefully (requests in progress complete, idle connections close). At
+/// the deadline the remaining connection and stream tasks are aborted
+/// (their sockets close) and joined, so none outlives `shutdown`.
+async fn serve_https(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    router: axum::Router,
+    rx: watch::Receiver<Shutdown>,
+) -> anyhow::Result<()> {
+    let tasks = Tracked::new();
+    let deadline = loop {
+        tokio::select! {
+            d = shutdown_deadline(rx.clone()) => break d,
+            accepted = listener.accept() => {
+                let (tcp, peer) = match accepted {
+                    Ok(a) => a,
+                    Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
+                };
+                let svc = hyper_util::service::TowerToHyperService::new(router.clone());
+                tasks.spawn(serve_https_connection(
+                    tcp, peer, acceptor.clone(), svc, tasks.clone(), rx.clone(),
+                ));
+            }
+        }
+    };
+    drop(listener);
+    if tokio::time::timeout_at(deadline, tasks.idle())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            connections = tasks.len(),
+            "grace period elapsed: closing HTTPS connections still open"
+        );
+        tasks.abort_all();
+        if tokio::time::timeout(ABORT_JOIN, tasks.idle())
+            .await
+            .is_err()
+        {
+            tracing::error!(tasks = tasks.len(), "HTTPS connection tasks did not stop");
+        }
+    }
+    Ok(())
+}
+
+async fn serve_https_connection(
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    svc: hyper_util::service::TowerToHyperService<axum::Router>,
+    executor: Tracked,
+    rx: watch::Receiver<Shutdown>,
+) {
+    let tls = tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)) => match r {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => { tracing::debug!(%peer, error = %e, "TLS handshake failed"); return; }
+            Err(_) => { tracing::debug!(%peer, "TLS handshake timed out"); return; }
+        },
+        _ = until_shutdown(rx.clone()) => return,
+    };
+    let builder = hyper_util::server::conn::auto::Builder::new(executor);
+    let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(tls), svc);
+    tokio::pin!(conn);
+    let r = tokio::select! {
+        r = conn.as_mut() => r,
+        _ = until_shutdown(rx) => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    if let Err(e) = r {
+        tracing::debug!(%peer, error = %e, "HTTP connection error");
+    }
 }
 
 /// Open storage, run recovery, bind listeners, and start serving.
@@ -88,7 +261,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         started: Instant::now(),
     });
     let maintenance = tokio::spawn(engine.clone().run_maintenance(maintenance_interval));
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel::<Shutdown>(None);
 
     let grpc_task = {
         let mut b = tonic::transport::Server::builder();
@@ -124,36 +297,15 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         }
         Some((_, _, tls_cfg)) => {
             let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
-            let mut rx = shutdown_rx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = rx.wait_for(|v| *v) => break,
-                        accepted = http_listener.accept() => {
-                            let (tcp, peer) = match accepted {
-                                Ok(a) => a,
-                                Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
-                            };
-                            let acceptor = acceptor.clone();
-                            let svc = hyper_util::service::TowerToHyperService::new(http_router.clone());
-                            tokio::spawn(async move {
-                                let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
-                                    Ok(Ok(s)) => s,
-                                    Ok(Err(e)) => { tracing::debug!(%peer, error = %e, "TLS handshake failed"); return; }
-                                    Err(_) => { tracing::debug!(%peer, "TLS handshake timed out"); return; }
-                                };
-                                let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                                if let Err(e) = builder.serve_connection(hyper_util::rt::TokioIo::new(tls), svc).await {
-                                    tracing::debug!(%peer, error = %e, "HTTP connection error");
-                                }
-                            });
-                        }
-                    }
-                }
-                Ok(())
-            })
+            tokio::spawn(serve_https(
+                http_listener,
+                acceptor,
+                http_router,
+                shutdown_rx.clone(),
+            ))
         }
     };
+    let https = state.config.tls.is_some();
 
     tracing::info!(%grpc_addr, %http_addr, tls = state.config.tls.is_some(), "Vraxelith listening");
     Ok(ServerHandle {
@@ -162,7 +314,16 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         state,
         recovery,
         shutdown_tx,
-        servers: vec![grpc_task, http_task],
+        servers: vec![
+            Server {
+                task: grpc_task,
+                bounded: false,
+            },
+            Server {
+                task: http_task,
+                bounded: https,
+            },
+        ],
         maintenance,
         grace,
     })
@@ -174,22 +335,37 @@ impl ServerHandle {
     }
 
     /// Stop accepting requests, drain in-flight requests (up to the grace
-    /// period), flush buffered data, and close the WAL.
+    /// period), flush buffered data, and close the WAL. HTTPS connections
+    /// still open when the grace period ends are closed, and their tasks
+    /// joined, before the engine shuts down.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         tracing::info!("shutting down");
-        let _ = self.shutdown_tx.send(true);
-        let drain = futures::future::join_all(self.servers);
-        match tokio::time::timeout(self.grace, drain).await {
-            Ok(results) => {
-                for r in results {
-                    match r {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::warn!(error = %e, "server exited with error"),
-                        Err(e) => tracing::warn!(error = %e, "server task failed"),
+        let deadline = tokio::time::Instant::now() + self.grace;
+        let _ = self.shutdown_tx.send(Some(deadline));
+        let (bounded, other): (Vec<_>, Vec<_>) = self.servers.into_iter().partition(|s| s.bounded);
+        let other = tokio::time::timeout_at(
+            deadline,
+            futures::future::join_all(other.into_iter().map(|s| s.task)),
+        );
+        // A bounded listener returns by the deadline plus `ABORT_JOIN`.
+        let bounded = tokio::time::timeout_at(
+            deadline + ABORT_JOIN + Duration::from_secs(1),
+            futures::future::join_all(bounded.into_iter().map(|s| s.task)),
+        );
+        let (other, bounded) = tokio::join!(other, bounded);
+        for results in [other, bounded] {
+            match results {
+                Ok(results) => {
+                    for r in results {
+                        match r {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => tracing::warn!(error = %e, "server exited with error"),
+                            Err(e) => tracing::warn!(error = %e, "server task failed"),
+                        }
                     }
                 }
+                Err(_) => tracing::warn!("grace period elapsed with requests still in flight"),
             }
-            Err(_) => tracing::warn!("grace period elapsed with requests still in flight"),
         }
         self.state
             .engine

@@ -4116,6 +4116,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "opentelemetry-proto",
