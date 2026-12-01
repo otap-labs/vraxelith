@@ -490,6 +490,12 @@ since the last trim ended. The default is `DEFAULT_MALLOC_TRIM_FALLBACK`, 10 s.
   skipped (`malloc_trims_coalesced`) while a fallback trim runs or within 2 s after one.
 - **No locks or slots.** The worker holds the engine weakly between steps, and holds no
   slot, lock or reservation across the trim. Shutdown wakes and joins it.
+- **Idle to active.** The interval counts from the end of the last trim. After an
+  idle period (rounds that merge nothing) longer than the interval, the first merge of
+  the next round triggers a fallback trim at once. A round that then ends within 2 s has
+  its own trim coalesced, so memory its merges freed after that trim started stays
+  resident until the next trim (the next merging round). Test:
+  `after_idle_the_fallback_fires_as_soon_as_a_merge_starts`.
 - **Settings.** `None` restores round-end-only trimming. A zero interval is refused by
   `EngineConfig::validate`. `malloc_trim = false` disables both trims.
 - **Measured** (`bench-results/2026-11-29-trim-fallback-75k/`). Peak RSS fell from

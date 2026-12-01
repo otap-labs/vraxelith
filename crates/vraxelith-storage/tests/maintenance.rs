@@ -482,6 +482,88 @@ mod trim_enabled {
         scenario.teardown();
     }
 
+    /// Idle to active. The fallback deadline counts from the end of the
+    /// last trim, not from the start of a round:
+    /// - after a trim and an idle period longer than the interval (rounds
+    ///   keep running but merge nothing), no trim runs;
+    /// - when a merge then starts, the fallback fires at once, while that
+    ///   merge is still paused, without waiting another interval;
+    /// - that short round ends within 2 s of the fallback trim, so its own
+    ///   round-end trim is coalesced. Memory the merge freed after the
+    ///   fallback started stays resident until the next trim: with no
+    ///   further merge, none runs.
+    #[test]
+    fn after_idle_the_fallback_fires_as_soon_as_a_merge_starts() {
+        let scenario = fail::FailScenario::setup();
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        let every = Duration::from_secs(2);
+        cfg.compaction.malloc_trim_fallback = Some(every);
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let mut model = Model::default();
+        segments(&rt, &engine, "t", 1, 3, &mut model);
+        let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_millis(50)));
+        assert!(wait_until(Duration::from_secs(10), || {
+            let st = engine.stats();
+            st.compactions == 1 && st.malloc_trims >= 1
+        }));
+        std::thread::sleep(Duration::from_millis(200));
+        let before = engine.stats();
+
+        // Idle for more than twice the interval: rounds run, nothing trims.
+        std::thread::sleep(every * 2 + Duration::from_millis(500));
+        let idle = engine.stats();
+        assert!(idle.compaction_rounds >= before.compaction_rounds + 10);
+        assert_eq!(
+            (
+                idle.malloc_trims,
+                idle.malloc_trim_fallbacks,
+                idle.compactions
+            ),
+            (before.malloc_trims, before.malloc_trim_fallbacks, 1),
+            "no trim while idle"
+        );
+
+        // A fresh merge: the fallback fires while it is paused.
+        let merge = Gate::at("compaction-before-write", || {});
+        segments(&rt, &engine, "u", 1, 3, &mut model);
+        merge.wait_reached();
+        let reached = Instant::now();
+        assert!(
+            wait_until(every, || engine.stats().malloc_trim_fallbacks
+                == idle.malloc_trim_fallbacks + 1),
+            "the fallback fired without waiting another interval"
+        );
+        assert!(reached.elapsed() < every / 2, "{:?}", reached.elapsed());
+        assert_eq!(engine.stats().compactions, 1, "the merge is still paused");
+        merge.release();
+        assert!(wait_until(Duration::from_secs(10), || {
+            let st = engine.stats();
+            st.compactions == 2 && st.malloc_trims_coalesced == idle.malloc_trims_coalesced + 1
+        }));
+        let after = engine.stats();
+        assert_eq!(
+            after.malloc_trims,
+            idle.malloc_trims + 1,
+            "the round-end trim coalesced"
+        );
+
+        // Idle again: no further trim until the next merge.
+        std::thread::sleep(every * 2 + Duration::from_millis(500));
+        let end = engine.stats();
+        assert_eq!(
+            (end.malloc_trims, end.malloc_trims_coalesced),
+            (after.malloc_trims, after.malloc_trims_coalesced)
+        );
+        stop(&rt, &engine, maint, Duration::from_secs(10));
+        teardown();
+        model.check(&engine);
+        drop(engine);
+        reopen_and_check(&rt, cfg, &model);
+        scenario.teardown();
+    }
+
     /// With the fallback armed but its deadline an hour away (a merge in
     /// flight), shutdown waits for the merge and joins all three workers
     /// promptly; no fallback trim ran.

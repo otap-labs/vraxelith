@@ -1,0 +1,8 @@
+data_dir = "/home/labhas/personal/vraxelith/.tmp/smoke/data"
+
+[server]
+grpc_addr = "127.0.0.1:14317"
+http_addr = "127.0.0.1:14318"
+
+[auth]
+mode = "none"

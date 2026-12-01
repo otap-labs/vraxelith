@@ -149,6 +149,14 @@ defaults are in the Default column ("-" = none listed). An example file is
      not live memory (RISKS R-28).
    - **Trims never overlap.** A round-end trim is skipped (counted as
      coalesced) while a fallback trim runs or within 2 s after one.
+   - **Interval start.** The interval counts from the end of the last trim,
+     not from the start of a round. While nothing merges, no trim runs.
+     Once a merge starts after an idle period longer than the interval,
+     the fallback trims at once, without waiting another interval.
+   - **Residue after a short round.** If that round then ends within 2 s,
+     its own trim is coalesced. Memory its merges freed after the fallback
+     started stays resident until the next trim, which comes at the next
+     merging round (`bench-results/2026-11-30-trim-fallback-default-smoke/`).
 3. Reservations are claims taken before allocating; their sum never
    exceeds the budget. Allocations are measured at checkpoints and can
    exceed reservations between them; the excess is reported

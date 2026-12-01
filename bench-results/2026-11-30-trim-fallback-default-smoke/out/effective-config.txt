@@ -1,0 +1,6 @@
+== normal.toml
+storage.compaction_malloc_trim = true; storage.compaction_malloc_trim_fallback = "10s"
+engine: compaction.enabled = true, malloc_trim = true, malloc_trim_fallback = Some(10s)
+== backlog.toml
+storage.compaction_malloc_trim = true; storage.compaction_malloc_trim_fallback = "10s"
+engine: compaction.enabled = false, malloc_trim = true, malloc_trim_fallback = Some(10s)
