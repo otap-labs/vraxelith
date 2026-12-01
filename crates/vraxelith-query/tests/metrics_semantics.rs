@@ -675,6 +675,102 @@ fn integer_counters_keep_full_precision() {
     });
 }
 
+/// One histogram point with any number of buckets; `count` is the sum of
+/// `buckets`, which must fit in 64 bits (a valid OTLP point).
+fn wide_histogram_request(
+    name: &str,
+    temporality: i32,
+    start: u64,
+    t: u64,
+    bounds: &[f64],
+    buckets: &[u64],
+) -> OtlpRequest {
+    let count = buckets
+        .iter()
+        .try_fold(0u64, |a, b| a.checked_add(*b))
+        .expect("count fits in 64 bits");
+    let dp = HistogramDataPoint {
+        attributes: vec![kv_str("route", "/big")],
+        start_time_unix_nano: T + start * SEC,
+        time_unix_nano: T + t * SEC,
+        count,
+        sum: Some(0.5),
+        bucket_counts: buckets.to_vec(),
+        explicit_bounds: bounds.to_vec(),
+        ..Default::default()
+    };
+    let h = Data::Histogram(Histogram {
+        data_points: vec![dp],
+        aggregation_temporality: temporality,
+    });
+    request("api", vec![metric(name, h)])
+}
+
+/// The three bucket-count precision fixtures of `histogram-buckets`: for
+/// each metric, its points as (temporality, start, time, buckets), all with
+/// the bounds `[1]`.
+const P63: u64 = 1 << 63;
+type WidePt = (i32, u64, u64, [u64; 2]);
+const WIDE: [(&str, &[WidePt]); 3] = [
+    // A delta bucket count above i64::MAX.
+    ("h_delta", &[(DELTA, 0, 10, [P63, 0])]),
+    // Two cumulative readings above i64::MAX, 1 apart.
+    (
+        "h_cum",
+        &[
+            (CUMULATIVE, 0, 10, [P63, 0]),
+            (CUMULATIVE, 0, 20, [P63 + 1, 0]),
+        ],
+    ),
+    // Two delta points whose total exceeds u64::MAX.
+    (
+        "h_total",
+        &[
+            (DELTA, 0, 10, [u64::MAX, 0]),
+            (DELTA, 10, 20, [u64::MAX, 0]),
+        ],
+    ),
+];
+
+/// The expected `histogram-buckets` rows of the `WIDE` fixtures:
+/// (metric, window start, window end, rows).
+const WIDE_EXPECTED: [(&str, u64, u64, [&str; 2]); 4] = [
+    ("h_delta", 0, 60, ["1|1|9223372036854775808", "1|2|0"]),
+    ("h_cum", 10, 60, ["1|1|1", "1|2|0"]),
+    ("h_cum", 0, 60, ["1|1|9223372036854775809", "1|2|0"]),
+    ("h_total", 0, 60, ["1|1|36893488147419103230", "1|2|0"]),
+];
+
+/// Bucket counts are unsigned 64-bit: the reference query keeps them exact
+/// above i64::MAX, in differences and in totals beyond 64 bits. Read from
+/// flushed segments.
+#[test]
+fn histogram_bucket_counts_keep_full_precision() {
+    let d = tempfile::tempdir().unwrap();
+    rt().block_on(async {
+        let (engine, q) = open(d.path()).await;
+        for (name, pts) in WIDE {
+            for &(temporality, start, t, buckets) in pts {
+                engine
+                    .ingest(
+                        "h",
+                        wide_histogram_request(name, temporality, start, t, &[1.0], &buckets),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        engine.flush(true).await.unwrap();
+        for (name, from, to, want) in WIDE_EXPECTED {
+            assert_eq!(
+                rows(&q, "h", "histogram-buckets", name, from, to).await,
+                want,
+                "{name} ({from}, {to}]"
+            );
+        }
+    });
+}
+
 /// One histogram point as a request (the fixture rows of
 /// `ingest_histograms`).
 fn histogram_request(name: &str, p: &HistPt) -> OtlpRequest {
@@ -902,6 +998,20 @@ fn documented_answers_hold_after_compaction() {
             CUMULATIVE,
             &[(Some(0), 20, Some(BIG))],
         ));
+        let mut seg = 0;
+        for (name, pts) in WIDE {
+            for &(temporality, start, t, buckets) in pts {
+                segs[seg % 4].push(wide_histogram_request(
+                    name,
+                    temporality,
+                    start,
+                    t,
+                    &[1.0],
+                    &buckets,
+                ));
+                seg += 3;
+            }
+        }
         let mut rows_in = 0;
         for reqs in segs {
             for r in reqs {
@@ -1021,6 +1131,13 @@ fn documented_answers_hold_after_compaction() {
             rows(&q, K, "sum-increase", "p_big", 0, 60).await,
             ["9223372036854775808|0.0"]
         );
+        for (name, from, to, want) in WIDE_EXPECTED {
+            assert_eq!(
+                rows(&q, K, "histogram-buckets", name, from, to).await,
+                want,
+                "{name} ({from}, {to}]"
+            );
+        }
         assert_eq!(increase(&q, K, "p_dec", 10, 60).await, (BIG as i128, 0.0));
         assert_eq!(
             overlap_kinds(&q, K, "p_dec").await,
