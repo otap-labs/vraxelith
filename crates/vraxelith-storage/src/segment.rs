@@ -22,6 +22,7 @@ use arrow::compute::{
     SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch,
 };
 use arrow::datatypes::TimestampNanosecondType;
+use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
@@ -132,15 +133,7 @@ pub fn parquet_writer_props(
     opts: &SegmentOptions,
     schema: &arrow::datatypes::Schema,
 ) -> Result<WriterProperties> {
-    let sorting: Vec<SortingColumn> = signal
-        .sort_columns()
-        .iter()
-        .map(|n| SortingColumn {
-            column_idx: schema.index_of(n).expect("sort column in schema") as i32,
-            descending: false,
-            nulls_first: true,
-        })
-        .collect();
+    let sorting = sorting_columns(signal, schema)?;
     let mut b = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(opts.zstd_level)?))
         .set_max_row_group_row_count(Some(opts.max_row_group_rows))
@@ -160,6 +153,40 @@ pub fn parquet_writer_props(
         }
     }
     Ok(b.build())
+}
+
+/// The signal's sort key (`Signal::sort_columns`, ascending, nulls first, as
+/// `sort_batch` and the streaming merge order rows) as Parquet sorting
+/// columns. `SortingColumn::column_idx` is a leaf-column index in the
+/// Parquet schema, which `ArrowWriter` derives from `schema` with the same
+/// converter (`coerce_types` off, the writer default). Nested fields before
+/// a key (attribute maps, lists) add leaves, so a top-level Arrow position
+/// would name a different column.
+fn sorting_columns(
+    signal: Signal,
+    schema: &arrow::datatypes::Schema,
+) -> Result<Vec<SortingColumn>> {
+    let leaves = ArrowSchemaConverter::new().convert(schema)?;
+    signal
+        .sort_columns()
+        .iter()
+        .map(|name| {
+            let idx = leaves
+                .columns()
+                .iter()
+                .position(|c| c.path().parts() == [*name])
+                .ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "sort column {name} is not a top-level leaf of the {signal} schema"
+                    ))
+                })?;
+            Ok(SortingColumn {
+                column_idx: idx as i32,
+                descending: false,
+                nulls_first: true,
+            })
+        })
+        .collect()
 }
 
 /// `Write` adapter that tracks CRC32C and length of everything written.
