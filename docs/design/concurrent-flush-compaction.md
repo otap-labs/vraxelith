@@ -54,6 +54,15 @@ lock; each worker then exits at its next wake.
   reservation are released, and only then (`after_round`) does the worker
   notify the flush worker if a flush is due and run `malloc_trim` on a
   blocking thread. Retention runs from this worker every 60 s.
+- **Fallback trim worker** (added later; on by default, 10 s;
+  `CompactionOptions::malloc_trim_fallback`).
+  - While a round is merging, it trims once the interval has passed since
+    the last trim ended, including during one long merge.
+  - It holds no slot, lock or reservation across the trim.
+  - A round-end trim is skipped while a fallback trim runs or within 2 s
+    after one.
+  - Shutdown wakes and joins it with the other two workers.
+  - Evidence: `bench-results/2026-11-29-trim-fallback-75k/`.
 - **Removed:** the single loop, `maintenance_pass`, the `yield_to_flush`
   rule and the pre-trim flush. Explicit `compact()` runs a whole round,
   as before.

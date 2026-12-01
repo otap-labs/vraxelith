@@ -589,6 +589,19 @@ Short form. Full description and mitigation for each risk are in
   - Trims run only after a compaction round, and the peak fell in the
     longest round (139.5 s, 154 s without a trim).
   - No allocation was attributed to a subsystem.
+- **Fallback trim during compaction rounds (2026-11-29,
+  `bench-results/2026-11-29-trim-fallback-75k/`, ABBA at 75k).**
+  - **What it does.** While a round is merging, the engine also trims 10 s
+    after the last trim, including during one long merge.
+  - **Measured.** Peak RSS fell from 10.9-11.4 GB to 4.2-4.4 GB, and the
+    longest gap between trims from 133-153 s to 16 s. CPU per record,
+    ingest and query p99, flush delay and acknowledgement gaps showed no
+    regression, and delivery was exact.
+  - **Now the default** on Linux/glibc (`storage.compaction_malloc_trim_fallback`,
+    `"off"` for round-end only). `compaction_malloc_trim = false` still
+    disables both trims.
+  - **R-28 stays open.** This bounds how long freed memory stays resident,
+    not live memory: there is still no process-wide budget.
 - **Mitigation / next step:** PLAN step 13: a shared memory budget with
   admission control and tenant allocations underneath (with R-10); bound
   decoded compaction memory, not just compressed input; choose allocator

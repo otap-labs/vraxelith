@@ -122,7 +122,8 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.partition_duration` | `1h` | Time partition size for segments |
 | `storage.compaction*` | - | Size-tiered compaction within partitions |
 | `storage.maintenance_memory_bytes` | 1.5 GiB | Byte budget for flush and merge preparation. A part, the flush reserve (4 x (`memtable_flush_bytes` + max record size)), only flushes take; merges use the rest, shrinking or waiting for a later round when it is short. Startup refuses a budget below the flush reserve plus a minimum merge (`compaction_max_input_bytes` plus two 4K-row inputs). It counts reservations and checkpointed measurements, not RSS. See (3) |
-| `storage.compaction_malloc_trim` | `true` | After a compaction round that merged, and after it released its slot and memory, wake the flush worker if a flush is due (it runs concurrently), then return free allocator memory to the OS (`malloc_trim`). Linux with glibc only; ignored elsewhere. See (2) |
+| `storage.compaction_malloc_trim` | `true` | Master switch for returning free allocator memory to the OS (`malloc_trim`); `false` disables both trims below. After a compaction round that merged, and after it released its slot and memory, wake the flush worker if a flush is due (it runs concurrently), then trim. Linux with glibc only; ignored elsewhere. See (2) |
+| `storage.compaction_malloc_trim_fallback` | `10s` | With `compaction_malloc_trim`: also trim while a compaction round is merging, once this long has passed since the last trim ended, even during one long merge. Rounds that merge nothing (an idle server) never trigger it. `"off"` keeps trimming enabled but only after rounds (the behaviour before this default). Must be greater than zero; `"0s"` is rejected at startup. See (2) |
 
 1. `always`: fsync before acknowledging. `interval`: acknowledges after the
    write reaches the operating system. While writes remain unsynced, the
@@ -137,8 +138,25 @@ defaults are in the Default column ("-" = none listed). An example file is
 2. glibc keeps memory freed by compaction merges resident. Without the
    trim, server RSS grew 10-13 MB/s at 50,000 records/s and stayed near
    5 GB after load; with it, about 1 GB between rounds and 0.4-0.5 GB idle,
-   for about 2% CPU (`bench-results/2026-11-23-trim-streaming-50k/`). It
-   does not cap memory inside a compaction round (RISKS R-28).
+   for about 2% CPU (`bench-results/2026-11-23-trim-streaming-50k/`).
+   - **Why the fallback.** Trimming only after rounds left memory freed
+     during a long round resident until the round ended: 10.9-11.4 GB
+     peaks at 75,000 records/s, in rounds of up to 2.5 minutes.
+   - **Measured with it** (`bench-results/2026-11-29-trim-fallback-75k/`,
+     two runs per arm): peaks of 4.2-4.4 GB, with no measurable CPU or
+     latency cost and exact delivery.
+   - **What it bounds.** It bounds how long freed memory stays resident,
+     not live memory (RISKS R-28).
+   - **Trims never overlap.** A round-end trim is skipped (counted as
+     coalesced) while a fallback trim runs or within 2 s after one.
+   - **Interval start.** The interval counts from the end of the last trim,
+     not from the start of a round. While nothing merges, no trim runs.
+     Once a merge starts after an idle period longer than the interval,
+     the fallback trims at once, without waiting another interval.
+   - **Residue after a short round.** If that round then ends within 2 s,
+     its own trim is coalesced. Memory its merges freed after the fallback
+     started stays resident until the next trim, which comes at the next
+     merging round (`bench-results/2026-11-30-trim-fallback-default-smoke/`).
 3. Reservations are claims taken before allocating; their sum never
    exceeds the budget. Allocations are measured at checkpoints and can
    exceed reservations between them; the excess is reported
@@ -276,8 +294,10 @@ one JSON object per row, keyed by column name.
 
 * engine gauges (`vraxelith_engine_*`): ingested/rejected rows, memtable
   bytes, segments, WAL segments, compactions, `malloc_trims` and
-  `malloc_trim_micros` (count and total duration of the trims after
-  compaction), maintenance memory (`maintenance_reserved_bytes`, its peak,
+  `malloc_trim_micros` (count and total duration of all trims),
+  `malloc_trim_fallbacks` (those started by the fallback interval) and
+  `malloc_trims_coalesced` (round-end trims skipped because a fallback
+  trim was running or had just ended), maintenance memory (`maintenance_reserved_bytes`, its peak,
   flush and merge overshoot counters, `merge_memory_abandons`,
   `merge_memory_deferred`, `compaction_unfit_groups`),
   `vraxelith_engine_fatal`;

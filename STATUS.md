@@ -159,7 +159,12 @@ In `PLAN.md` order:
    `d35e69e`: on by default on Linux/glibc (`storage.compaction_malloc_trim`
    to disable), running a due flush first. Ordering A/B
    (`bench-results/2026-11-23-trim-order-50k/`): far fewer flushes wait
-   behind the trim, at the same memory and CPU. Flush priority between
+   behind the trim, at the same memory and CPU. A 10 s fallback trim
+   during merging rounds is now on by default
+   (`storage.compaction_malloc_trim_fallback`; `"off"` for round-end
+   only). At 75k it cut peak RSS from 10.9-11.4 to 4.2-4.4 GB with no
+   measured CPU or latency cost
+   (`bench-results/2026-11-29-trim-fallback-75k/`). Flush priority between
    merges promoted (`f657e85`). Due flushes no longer wait for additional
    merges (45-75 s per run before, about 1 s after), and the longest flush
    wait fell from 17-19.5 to 10-16 s. A flush still waits for the merge

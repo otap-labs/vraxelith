@@ -141,9 +141,9 @@ pub struct StorageSection {
     /// merged (Linux with glibc; ignored elsewhere).
     pub compaction_malloc_trim: bool,
     /// With `compaction_malloc_trim`: also trim when this long has passed
-    /// since the last trim while a compaction round is merging (for
-    /// example "10s"). Unset (the default): trim only after rounds.
-    pub compaction_malloc_trim_fallback: Option<String>,
+    /// since the last trim while a compaction round is merging (default
+    /// "10s"). "off": trim only after rounds. Must be > 0.
+    pub compaction_malloc_trim_fallback: String,
     pub maintenance_interval: String,
     /// Byte budget for flush and merge preparation; must hold the flush
     /// reserve (4 x (memtable_flush_bytes + max record bytes)) plus a
@@ -167,7 +167,10 @@ impl Default for StorageSection {
             compaction_min_segments: e.compaction.min_segments,
             compaction_max_input_bytes: e.compaction.max_input_bytes,
             compaction_malloc_trim: e.compaction.malloc_trim,
-            compaction_malloc_trim_fallback: None,
+            compaction_malloc_trim_fallback: match e.compaction.malloc_trim_fallback {
+                Some(d) => format!("{}s", d.as_secs()),
+                None => "off".into(),
+            },
             maintenance_interval: "1s".into(),
             maintenance_memory_bytes: e.maintenance_memory_bytes,
         }
@@ -347,11 +350,16 @@ impl Config {
         e.compaction.min_segments = s.compaction_min_segments;
         e.compaction.max_input_bytes = s.compaction_max_input_bytes;
         e.compaction.malloc_trim = s.compaction_malloc_trim;
-        e.compaction.malloc_trim_fallback = s
-            .compaction_malloc_trim_fallback
-            .as_deref()
-            .map(d)
-            .transpose()?;
+        e.compaction.malloc_trim_fallback = match s.compaction_malloc_trim_fallback.trim() {
+            "off" => None,
+            v => match d(v)? {
+                z if z.is_zero() => anyhow::bail!(
+                    "storage.compaction_malloc_trim_fallback must be > 0 \
+                     (\"off\": trim only after compaction rounds)"
+                ),
+                v => Some(v),
+            },
+        };
         e.maintenance_memory_bytes = s.maintenance_memory_bytes;
         let mut retention = HashMap::new();
         for (sig, v) in [
@@ -411,6 +419,47 @@ mod tests {
             "data_dir = \"/x\"\n[[auth.keys]]\nid = \"a\"\ntenant = \"../t\"\nroles = [\"ingest\"]\nfrom_env = \"K\"\n",
         ] {
             assert!(Config::from_toml(bad).is_err(), "should reject:\n{bad}");
+        }
+    }
+
+    fn storage(extra: &str) -> anyhow::Result<EngineConfig> {
+        Config::from_toml(&format!(
+            "data_dir = \"/tmp/x\"\n[auth]\nmode = \"none\"\n[storage]\n{extra}\n"
+        ))?
+        .engine_config()
+    }
+
+    /// The fallback trim is on by default, at the embedded engine's default
+    /// interval; "off" keeps round-end trims only; zero is rejected; the
+    /// master switch stays independent.
+    #[test]
+    fn malloc_trim_fallback_settings() {
+        let embedded = EngineConfig::new("/tmp/x").compaction;
+        assert!(embedded.malloc_trim);
+        assert_eq!(embedded.malloc_trim_fallback, Some(Duration::from_secs(10)));
+        assert_eq!(
+            StorageSection::default().compaction_malloc_trim_fallback,
+            "10s"
+        );
+        let c = storage("").unwrap().compaction;
+        assert!(c.malloc_trim);
+        assert_eq!(c.malloc_trim_fallback, embedded.malloc_trim_fallback);
+        let c = storage("compaction_malloc_trim_fallback = \"off\"")
+            .unwrap()
+            .compaction;
+        assert!(c.malloc_trim, "round-end trims stay on");
+        assert_eq!(c.malloc_trim_fallback, None);
+        let c = storage("compaction_malloc_trim_fallback = \"30s\"")
+            .unwrap()
+            .compaction;
+        assert_eq!(c.malloc_trim_fallback, Some(Duration::from_secs(30)));
+        let c = storage("compaction_malloc_trim = false")
+            .unwrap()
+            .compaction;
+        assert!(!c.malloc_trim, "the master switch disables both trims");
+        for bad in ["\"0s\"", "\"0ms\"", "\"10\"", "\"never\"", "10"] {
+            let r = storage(&format!("compaction_malloc_trim_fallback = {bad}"));
+            assert!(r.is_err(), "should reject {bad}");
         }
     }
 }

@@ -221,6 +221,60 @@ fn disabled_trim_never_trims() {
     scenario.teardown();
 }
 
+/// The fallback trim is on by default in the embedded engine config; zero
+/// is refused at open (it would trim back to back while a round merges).
+#[test]
+fn the_fallback_is_on_by_default_and_zero_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = config(d.path());
+    assert!(cfg.compaction.malloc_trim);
+    assert_eq!(
+        cfg.compaction.malloc_trim_fallback,
+        Some(vraxelith_storage::DEFAULT_MALLOC_TRIM_FALLBACK)
+    );
+    assert_eq!(
+        vraxelith_storage::DEFAULT_MALLOC_TRIM_FALLBACK,
+        Duration::from_secs(10)
+    );
+    cfg.compaction.malloc_trim_fallback = Some(Duration::ZERO);
+    match rt().block_on(Engine::open(cfg)) {
+        Err(vraxelith_storage::Error::Config(m)) => assert!(m.contains("malloc_trim_fallback")),
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("a zero fallback interval was accepted"),
+    }
+}
+
+/// The master switch also disables the fallback: with trimming off, a merge
+/// paused far beyond the fallback interval triggers no trim of either kind.
+#[test]
+fn disabled_trim_disables_the_fallback() {
+    let scenario = fail::FailScenario::setup();
+    let d = tempfile::tempdir().unwrap();
+    let rt = rt();
+    let mut cfg = config(d.path());
+    cfg.compaction.malloc_trim = false;
+    cfg.compaction.malloc_trim_fallback = Some(Duration::from_millis(20));
+    let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+    let mut model = Model::default();
+    segments(&rt, &engine, "t", 1, 3, &mut model);
+    let merge = Gate::at("compaction-before-write", || {});
+    let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_millis(50)));
+    merge.wait_reached();
+    std::thread::sleep(Duration::from_millis(300));
+    merge.release();
+    assert!(wait_until(Duration::from_secs(10), || engine
+        .stats()
+        .compactions
+        == 1));
+    std::thread::sleep(Duration::from_millis(200));
+    let st = engine.stats();
+    assert_eq!((st.malloc_trims, st.malloc_trim_fallbacks), (0, 0));
+    stop(&rt, &engine, maint, Duration::from_secs(10));
+    teardown();
+    model.check(&engine);
+    scenario.teardown();
+}
+
 /// Rounds without a merge trim nothing.
 #[test]
 fn a_round_without_a_merge_does_not_trim() {
@@ -249,6 +303,40 @@ fn a_round_without_a_merge_does_not_trim() {
 mod trim_enabled {
     use super::*;
 
+    /// Round-end only (`malloc_trim_fallback = None`, the behaviour before
+    /// the fallback, selected with "off" in the server config): a merge
+    /// paused for 500 ms triggers no trim; the round's end trims once.
+    #[test]
+    fn without_the_fallback_only_the_round_end_trims() {
+        let scenario = fail::FailScenario::setup();
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        cfg.compaction.malloc_trim_fallback = None;
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let mut model = Model::default();
+        segments(&rt, &engine, "t", 1, 3, &mut model);
+        let merge = Gate::at("compaction-before-write", || {});
+        let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_secs(30)));
+        merge.wait_reached();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(engine.stats().malloc_trims, 0, "no trim inside the round");
+        merge.release();
+        assert!(wait_until(Duration::from_secs(10), || engine
+            .stats()
+            .malloc_trims
+            == 1));
+        let st = engine.stats();
+        assert_eq!(
+            (st.malloc_trim_fallbacks, st.malloc_trims_coalesced),
+            (0, 0)
+        );
+        stop(&rt, &engine, maint, Duration::from_secs(10));
+        teardown();
+        model.check(&engine);
+        scenario.teardown();
+    }
+
     /// The trim starts only after the round has released `compaction_slot`
     /// and every merge reservation: while it is paused, an explicit
     /// `compact()` takes the slot at once. A memtable due by age (no size
@@ -264,6 +352,8 @@ mod trim_enabled {
         let rt = rt();
         let mut cfg = config(d.path());
         assert!(cfg.compaction.malloc_trim, "on by default");
+        // The round-end trim alone (the fallback has its own tests).
+        cfg.compaction.malloc_trim_fallback = None;
         cfg.memtable_max_age = Duration::from_millis(1);
         let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
         let mut model = Model::default();
@@ -386,6 +476,88 @@ mod trim_enabled {
         stop(&rt, &engine, maint, Duration::from_secs(10));
         teardown();
         let model = model.lock().unwrap().clone();
+        model.check(&engine);
+        drop(engine);
+        reopen_and_check(&rt, cfg, &model);
+        scenario.teardown();
+    }
+
+    /// Idle to active. The fallback deadline counts from the end of the
+    /// last trim, not from the start of a round:
+    /// - after a trim and an idle period longer than the interval (rounds
+    ///   keep running but merge nothing), no trim runs;
+    /// - when a merge then starts, the fallback fires at once, while that
+    ///   merge is still paused, without waiting another interval;
+    /// - that short round ends within 2 s of the fallback trim, so its own
+    ///   round-end trim is coalesced. Memory the merge freed after the
+    ///   fallback started stays resident until the next trim: with no
+    ///   further merge, none runs.
+    #[test]
+    fn after_idle_the_fallback_fires_as_soon_as_a_merge_starts() {
+        let scenario = fail::FailScenario::setup();
+        let d = tempfile::tempdir().unwrap();
+        let rt = rt();
+        let mut cfg = config(d.path());
+        let every = Duration::from_secs(2);
+        cfg.compaction.malloc_trim_fallback = Some(every);
+        let (engine, _) = rt.block_on(Engine::open(cfg.clone())).unwrap();
+        let mut model = Model::default();
+        segments(&rt, &engine, "t", 1, 3, &mut model);
+        let maint = rt.spawn(engine.clone().run_maintenance(Duration::from_millis(50)));
+        assert!(wait_until(Duration::from_secs(10), || {
+            let st = engine.stats();
+            st.compactions == 1 && st.malloc_trims >= 1
+        }));
+        std::thread::sleep(Duration::from_millis(200));
+        let before = engine.stats();
+
+        // Idle for more than twice the interval: rounds run, nothing trims.
+        std::thread::sleep(every * 2 + Duration::from_millis(500));
+        let idle = engine.stats();
+        assert!(idle.compaction_rounds >= before.compaction_rounds + 10);
+        assert_eq!(
+            (
+                idle.malloc_trims,
+                idle.malloc_trim_fallbacks,
+                idle.compactions
+            ),
+            (before.malloc_trims, before.malloc_trim_fallbacks, 1),
+            "no trim while idle"
+        );
+
+        // A fresh merge: the fallback fires while it is paused.
+        let merge = Gate::at("compaction-before-write", || {});
+        segments(&rt, &engine, "u", 1, 3, &mut model);
+        merge.wait_reached();
+        let reached = Instant::now();
+        assert!(
+            wait_until(every, || engine.stats().malloc_trim_fallbacks
+                == idle.malloc_trim_fallbacks + 1),
+            "the fallback fired without waiting another interval"
+        );
+        assert!(reached.elapsed() < every / 2, "{:?}", reached.elapsed());
+        assert_eq!(engine.stats().compactions, 1, "the merge is still paused");
+        merge.release();
+        assert!(wait_until(Duration::from_secs(10), || {
+            let st = engine.stats();
+            st.compactions == 2 && st.malloc_trims_coalesced == idle.malloc_trims_coalesced + 1
+        }));
+        let after = engine.stats();
+        assert_eq!(
+            after.malloc_trims,
+            idle.malloc_trims + 1,
+            "the round-end trim coalesced"
+        );
+
+        // Idle again: no further trim until the next merge.
+        std::thread::sleep(every * 2 + Duration::from_millis(500));
+        let end = engine.stats();
+        assert_eq!(
+            (end.malloc_trims, end.malloc_trims_coalesced),
+            (after.malloc_trims, after.malloc_trims_coalesced)
+        );
+        stop(&rt, &engine, maint, Duration::from_secs(10));
+        teardown();
         model.check(&engine);
         drop(engine);
         reopen_and_check(&rt, cfg, &model);
