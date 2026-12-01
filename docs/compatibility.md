@@ -97,6 +97,22 @@ still refused, by the older-converter WAL check, with a different message.
   written when a released format must be carried forward; its fixture then
   proves it.
 
+## Segment sort-key declaration (2026-11-30)
+
+Metrics segments written before this date declare their Parquet `sorting_columns` by
+top-level Arrow position. Read through the leaf schema, the declaration names
+`(metric_name, is_monotonic, series_id)` instead of `(metric_name, series_id, timestamp)`.
+Logs and spans are unaffected ([ADR-0003](adr/0003-segment-format-and-sort-keys.md)).
+
+No migration was needed:
+- the rows are correctly sorted;
+- Vraxelith's reader ignores the declaration;
+- compaction rewrites a file with the correct declaration.
+
+`current_build_reads_a_schema_v2_database_written_by_aa1cc07` checks that the fixture's
+metrics segment carries the old declaration and still reads exactly as written. It also
+checks that segments the current build writes beside it declare the contract.
+
 ## Limits
 
 * Fixtures come from two commits, not releases; Gate 10 (upgrade across two

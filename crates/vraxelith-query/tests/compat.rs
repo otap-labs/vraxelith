@@ -11,11 +11,19 @@
 //! * `v2-ceb07b3`: the last manifest format 1 (no `wal_required`; RISKS
 //!   R-37). The current build adopts it (format 2, `wal_required = true`)
 //!   and reads the same rows; once upgraded, a lost `wal/` is refused.
+//!
+//! Metrics segments written before the sorting-columns fix declare their
+//! Parquet sort key by top-level Arrow position instead of leaf-column
+//! position, so the declaration names other columns. The reader ignores the
+//! declaration: those files read exactly as before, and segments the
+//! current build writes declare the contract.
 
 use std::path::{Path, PathBuf};
 
+use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+use vraxelith_model::Signal;
 use vraxelith_query::{QueryConfig, QueryEngine};
-use vraxelith_storage::{Engine, EngineConfig, Error};
+use vraxelith_storage::{Engine, EngineConfig, Error, StreamKey};
 
 const TENANT: &str = "compat";
 
@@ -120,6 +128,27 @@ fn queries_are_the_generators() {
     }
 }
 
+/// The sort key a segment declares, resolved to physical column paths.
+fn declared_sort(path: &Path) -> Vec<String> {
+    let r = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+    let md = r.metadata();
+    let leaves = md.file_metadata().schema_descr();
+    md.row_group(0)
+        .sorting_columns()
+        .expect("sorting_columns declared")
+        .iter()
+        .map(|c| leaves.column(c.column_idx as usize).path().string())
+        .collect()
+}
+
+fn contract(signal: Signal) -> Vec<String> {
+    signal
+        .sort_columns()
+        .iter()
+        .map(|c| c.to_string())
+        .collect()
+}
+
 #[test]
 fn current_build_reads_a_schema_v2_database_written_by_aa1cc07() {
     let expected = std::fs::read_to_string(fixtures().join("v2-aa1cc07.rows.txt")).unwrap();
@@ -142,11 +171,34 @@ fn current_build_reads_a_schema_v2_database_written_by_aa1cc07() {
             info.wal_records_replayed > 0,
             "fixture has WAL-only records"
         );
+        // The old metrics segment declares the wrong sort key; it reads
+        // exactly as written.
+        let metrics = StreamKey::new(TENANT, Signal::Metrics);
+        let old = engine.snapshot(&metrics).segments;
+        assert!(!old.is_empty(), "fixture has a metrics segment");
+        for s in &old {
+            assert_ne!(declared_sort(&s.path), contract(Signal::Metrics));
+        }
         assert_eq!(dump(&engine).await, expected);
         assert!(engine.verify().await.unwrap().errors.is_empty());
+        let signals = [Signal::Logs, Signal::Traces, Signal::Metrics];
+        let before: Vec<PathBuf> = signals
+            .iter()
+            .flat_map(|s| engine.snapshot(&StreamKey::new(TENANT, *s)).segments)
+            .map(|h| h.path.clone())
+            .collect();
         // The current build keeps working on the old directory: flush the
         // replayed records into new segments, then reopen.
         assert!(engine.flush(true).await.unwrap() > 0);
+        // New segments declare the contract, beside the old ones.
+        for signal in signals {
+            let segs = engine.snapshot(&StreamKey::new(TENANT, signal)).segments;
+            let new: Vec<_> = segs.iter().filter(|s| !before.contains(&s.path)).collect();
+            assert!(!new.is_empty(), "{signal}: a segment written by this build");
+            for s in new {
+                assert_eq!(declared_sort(&s.path), contract(signal), "{signal}");
+            }
+        }
         engine.shutdown().await.unwrap();
     });
     rt.block_on(async {
