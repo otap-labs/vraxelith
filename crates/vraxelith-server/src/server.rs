@@ -1,5 +1,6 @@
 //! Server lifecycle: startup, TLS, graceful shutdown.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,10 +26,117 @@ pub struct ServerHandle {
     pub http_addr: SocketAddr,
     pub state: Arc<AppState>,
     pub recovery: RecoveryInfo,
-    shutdown_tx: watch::Sender<bool>,
-    servers: Vec<JoinHandle<anyhow::Result<()>>>,
+    shutdown_tx: watch::Sender<Shutdown>,
+    servers: Vec<Server>,
     maintenance: JoinHandle<()>,
     grace: Duration,
+}
+
+/// The shutdown signal: `None` while serving, then the instant the grace
+/// period ends.
+type Shutdown = Option<tokio::time::Instant>;
+
+/// A listener task. `bounded`: it closes and joins every connection task
+/// itself by the deadline (the HTTPS listener), so `shutdown` waits for it
+/// past the deadline; the others (tonic, axum) are waited for until the
+/// deadline only.
+struct Server {
+    task: JoinHandle<anyhow::Result<()>>,
+    bounded: bool,
+}
+
+/// After aborting connection tasks at the deadline, how long to wait for
+/// them to be dropped (they are cancelled at their next poll).
+const ABORT_JOIN: Duration = Duration::from_secs(5);
+
+/// Spawned tasks counted while alive, with their abort handles: the HTTPS
+/// listener's connection tasks and the HTTP/2 stream tasks hyper spawns for
+/// them, so shutdown can wait for them and, at the deadline, abort them.
+///
+/// Registration and the forced cutoff (`close_and_abort`) take the same
+/// lock: a task is either registered before the cutoff, and then aborted by
+/// it, or offered after it and refused (never spawned; its future is
+/// dropped, which resets an HTTP/2 stream).
+#[derive(Clone)]
+struct Tracked {
+    live: Arc<watch::Sender<usize>>,
+    reg: Arc<parking_lot::Mutex<Registry>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// Set by the cutoff; no task is spawned after it.
+    closed: bool,
+    aborts: Vec<tokio::task::AbortHandle>,
+}
+
+/// Decrements the live count when its task ends, however it ends.
+struct Live(Arc<watch::Sender<usize>>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Tracked {
+    fn new() -> Self {
+        Self {
+            live: Arc::new(watch::channel(0).0),
+            reg: Arc::default(),
+        }
+    }
+
+    /// Spawns `f` unless the cutoff has passed; returns whether it did.
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) -> bool {
+        let mut reg = self.reg.lock();
+        if reg.closed {
+            return false;
+        }
+        self.live.send_modify(|n| *n += 1);
+        let live = Live(self.live.clone());
+        let h = tokio::spawn(async move {
+            let _live = live;
+            f.await
+        });
+        reg.aborts.retain(|h| !h.is_finished());
+        reg.aborts.push(h.abort_handle());
+        true
+    }
+
+    fn len(&self) -> usize {
+        *self.live.borrow()
+    }
+
+    async fn idle(&self) {
+        let _ = self.live.subscribe().wait_for(|n| *n == 0).await;
+    }
+
+    /// The forced cutoff: refuse every later task and abort every
+    /// registered one.
+    fn close_and_abort(&self) {
+        let mut reg = self.reg.lock();
+        reg.closed = true;
+        for h in reg.aborts.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl<F> hyper::rt::Executor<F> for Tracked
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("https-child-before-register");
+        if !self.spawn(async move {
+            fut.await;
+        }) {
+            tracing::debug!("HTTP/2 stream refused: HTTPS connections are being closed");
+        }
+    }
 }
 
 fn load_tls(t: &TlsSection) -> anyhow::Result<(Vec<u8>, Vec<u8>, rustls::ServerConfig)> {
@@ -52,8 +160,104 @@ fn load_tls(t: &TlsSection) -> anyhow::Result<(Vec<u8>, Vec<u8>, rustls::ServerC
     Ok((cert_pem, key_pem, cfg))
 }
 
-async fn until_shutdown(mut rx: watch::Receiver<bool>) {
-    let _ = rx.wait_for(|v| *v).await;
+/// Resolves once shutdown begins, with the end of the grace period.
+async fn shutdown_deadline(mut rx: watch::Receiver<Shutdown>) -> tokio::time::Instant {
+    match rx.wait_for(|v| v.is_some()).await {
+        Ok(v) => v.expect("set"),
+        // The handle was dropped without `shutdown`: stop now.
+        Err(_) => tokio::time::Instant::now(),
+    }
+}
+
+async fn until_shutdown(rx: watch::Receiver<Shutdown>) {
+    shutdown_deadline(rx).await;
+}
+
+/// The HTTPS listener. Each connection runs on a tracked task: the TLS
+/// handshake (bounded by 10 s), then HTTP/1 or HTTP/2.
+///
+/// On shutdown it stops accepting and every connection is asked to finish:
+/// a handshake in progress is dropped; an established connection shuts down
+/// gracefully (requests in progress complete, idle connections close). At
+/// the deadline the remaining connection and stream tasks are aborted
+/// (their sockets close) and joined, so none outlives `shutdown`.
+async fn serve_https(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    router: axum::Router,
+    rx: watch::Receiver<Shutdown>,
+) -> anyhow::Result<()> {
+    let tasks = Tracked::new();
+    let deadline = loop {
+        tokio::select! {
+            d = shutdown_deadline(rx.clone()) => break d,
+            accepted = listener.accept() => {
+                let (tcp, peer) = match accepted {
+                    Ok(a) => a,
+                    Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
+                };
+                let svc = hyper_util::service::TowerToHyperService::new(router.clone());
+                // Accepting stops before the cutoff, so this is never refused.
+                tasks.spawn(serve_https_connection(
+                    tcp, peer, acceptor.clone(), svc, tasks.clone(), rx.clone(),
+                ));
+            }
+        }
+    };
+    drop(listener);
+    if tokio::time::timeout_at(deadline, tasks.idle())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            tasks = tasks.len(),
+            "grace period elapsed: closing HTTPS connections still open"
+        );
+        tasks.close_and_abort();
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("https-after-cutoff");
+        if tokio::time::timeout(ABORT_JOIN, tasks.idle())
+            .await
+            .is_err()
+        {
+            anyhow::bail!(
+                "{} HTTPS connection task(s) still running {ABORT_JOIN:?} after they were aborted",
+                tasks.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn serve_https_connection(
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    svc: hyper_util::service::TowerToHyperService<axum::Router>,
+    executor: Tracked,
+    rx: watch::Receiver<Shutdown>,
+) {
+    let tls = tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)) => match r {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => { tracing::debug!(%peer, error = %e, "TLS handshake failed"); return; }
+            Err(_) => { tracing::debug!(%peer, "TLS handshake timed out"); return; }
+        },
+        _ = until_shutdown(rx.clone()) => return,
+    };
+    let builder = hyper_util::server::conn::auto::Builder::new(executor);
+    let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(tls), svc);
+    tokio::pin!(conn);
+    let r = tokio::select! {
+        r = conn.as_mut() => r,
+        _ = until_shutdown(rx) => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    if let Err(e) = r {
+        tracing::debug!(%peer, error = %e, "HTTP connection error");
+    }
 }
 
 /// Open storage, run recovery, bind listeners, and start serving.
@@ -88,7 +292,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         started: Instant::now(),
     });
     let maintenance = tokio::spawn(engine.clone().run_maintenance(maintenance_interval));
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel::<Shutdown>(None);
 
     let grpc_task = {
         let mut b = tonic::transport::Server::builder();
@@ -124,36 +328,15 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         }
         Some((_, _, tls_cfg)) => {
             let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
-            let mut rx = shutdown_rx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = rx.wait_for(|v| *v) => break,
-                        accepted = http_listener.accept() => {
-                            let (tcp, peer) = match accepted {
-                                Ok(a) => a,
-                                Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
-                            };
-                            let acceptor = acceptor.clone();
-                            let svc = hyper_util::service::TowerToHyperService::new(http_router.clone());
-                            tokio::spawn(async move {
-                                let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
-                                    Ok(Ok(s)) => s,
-                                    Ok(Err(e)) => { tracing::debug!(%peer, error = %e, "TLS handshake failed"); return; }
-                                    Err(_) => { tracing::debug!(%peer, "TLS handshake timed out"); return; }
-                                };
-                                let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                                if let Err(e) = builder.serve_connection(hyper_util::rt::TokioIo::new(tls), svc).await {
-                                    tracing::debug!(%peer, error = %e, "HTTP connection error");
-                                }
-                            });
-                        }
-                    }
-                }
-                Ok(())
-            })
+            tokio::spawn(serve_https(
+                http_listener,
+                acceptor,
+                http_router,
+                shutdown_rx.clone(),
+            ))
         }
     };
+    let https = state.config.tls.is_some();
 
     tracing::info!(%grpc_addr, %http_addr, tls = state.config.tls.is_some(), "Vraxelith listening");
     Ok(ServerHandle {
@@ -162,7 +345,16 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         state,
         recovery,
         shutdown_tx,
-        servers: vec![grpc_task, http_task],
+        servers: vec![
+            Server {
+                task: grpc_task,
+                bounded: false,
+            },
+            Server {
+                task: http_task,
+                bounded: https,
+            },
+        ],
         maintenance,
         grace,
     })
@@ -174,12 +366,25 @@ impl ServerHandle {
     }
 
     /// Stop accepting requests, drain in-flight requests (up to the grace
-    /// period), flush buffered data, and close the WAL.
+    /// period), flush buffered data, and close the WAL. HTTPS connections
+    /// still open when the grace period ends are closed, and their tasks
+    /// joined, before the engine shuts down.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         tracing::info!("shutting down");
-        let _ = self.shutdown_tx.send(true);
-        let drain = futures::future::join_all(self.servers);
-        match tokio::time::timeout(self.grace, drain).await {
+        let deadline = tokio::time::Instant::now() + self.grace;
+        let _ = self.shutdown_tx.send(Some(deadline));
+        let (bounded, other): (Vec<_>, Vec<_>) = self.servers.into_iter().partition(|s| s.bounded);
+        let other = tokio::time::timeout_at(
+            deadline,
+            futures::future::join_all(other.into_iter().map(|s| s.task)),
+        );
+        // A bounded listener returns by the deadline plus `ABORT_JOIN`.
+        let bounded = tokio::time::timeout_at(
+            deadline + ABORT_JOIN + Duration::from_secs(1),
+            futures::future::join_all(bounded.into_iter().map(|s| s.task)),
+        );
+        let (other, bounded) = tokio::join!(other, bounded);
+        match other {
             Ok(results) => {
                 for r in results {
                     match r {
@@ -191,13 +396,108 @@ impl ServerHandle {
             }
             Err(_) => tracing::warn!("grace period elapsed with requests still in flight"),
         }
-        self.state
+        // A listener that joins its connections must have done so; if not,
+        // report it, after still shutting the engine down.
+        let mut failure: Option<anyhow::Error> = None;
+        match bounded {
+            Ok(results) => {
+                for r in results {
+                    let e = match r {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => e,
+                        Err(e) => anyhow::Error::new(e).context("HTTPS listener task failed"),
+                    };
+                    failure.get_or_insert(e);
+                }
+            }
+            Err(_) => {
+                failure.get_or_insert(anyhow::anyhow!(
+                    "HTTPS listener did not stop after the grace period"
+                ));
+            }
+        }
+        if let Some(e) = &failure {
+            tracing::error!(error = %e, "HTTPS connections did not all stop");
+        }
+        let engine = self
+            .state
             .engine
             .shutdown()
             .await
-            .context("flushing storage engine")?;
+            .context("flushing storage engine");
         self.maintenance.abort();
-        tracing::info!("shutdown complete");
-        Ok(())
+        match (failure, engine) {
+            (None, Ok(())) => {
+                tracing::info!("shutdown complete");
+                Ok(())
+            }
+            (Some(e), Ok(())) => Err(e.context("shutdown incomplete")),
+            (None, Err(e)) => Err(e),
+            (Some(h), Err(e)) => Err(e.context(format!("also: {h:#}"))),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "failpoints"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// Registration and the forced cutoff agree: a task registered before
+    /// the cutoff is aborted by it, and an HTTP/2 child whose registration
+    /// is paused across the cutoff is refused when it resumes (its future
+    /// is dropped, never run). Both futures would otherwise run forever, so
+    /// the tracker goes idle only if neither is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_registered_across_the_cutoff_is_refused() {
+        let scenario = fail::FailScenario::setup();
+        let tasks = Tracked::new();
+        let before = Arc::new(());
+        let b = before.clone();
+        assert!(tasks.spawn(async move {
+            let _b = b;
+            std::future::pending::<()>().await
+        }));
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (r, rel) = (reached.clone(), release.clone());
+        fail::cfg_callback("https-child-before-register", move || {
+            r.store(true, SeqCst);
+            let t = std::time::Instant::now();
+            while !rel.load(SeqCst) && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .unwrap();
+        let after = Arc::new(());
+        let (a, t2, rt) = (
+            after.clone(),
+            tasks.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let child = std::thread::spawn(move || {
+            let _rt = rt.enter();
+            hyper::rt::Executor::execute(&t2, async move {
+                let _a = a;
+                std::future::pending::<()>().await
+            });
+        });
+        while !reached.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tasks.close_and_abort();
+        release.store(true, SeqCst);
+        child.join().unwrap();
+        fail::remove("https-child-before-register");
+
+        tokio::time::timeout(Duration::from_secs(2), tasks.idle())
+            .await
+            .expect("no tracked task left running after the cutoff");
+        assert_eq!(tasks.len(), 0);
+        assert_eq!(Arc::strong_count(&before), 1, "registered task aborted");
+        assert_eq!(Arc::strong_count(&after), 1, "late child refused, dropped");
+        assert!(!tasks.spawn(async {}), "nothing spawns after the cutoff");
+        scenario.teardown();
     }
 }
