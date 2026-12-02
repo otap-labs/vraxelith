@@ -31,6 +31,15 @@ pub struct Tls {
 /// A TLS server config (self-signed `localhost`) with `grace`, and a
 /// client connector that trusts it.
 pub fn setup(grace: &str) -> Tls {
+    setup_with(grace, true)
+}
+
+/// The same server config without TLS (plaintext HTTP and gRPC).
+pub fn setup_plain(grace: &str) -> Tls {
+    setup_with(grace, false)
+}
+
+fn setup_with(grace: &str, tls: bool) -> Tls {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let d = tempfile::tempdir().unwrap();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -51,14 +60,19 @@ id = "acme-ingest"
 sha256 = "{key}"
 tenant = "acme"
 roles = ["ingest"]
-[tls]
-cert_path = "{cert}"
-key_path = "{pkey}"
+{tls}
 "#,
         data = data.display(),
         key = hex::encode(sha2::Sha256::digest(INGEST.as_bytes())),
-        cert = d.path().join("cert.pem").display(),
-        pkey = d.path().join("key.pem").display(),
+        tls = if tls {
+            format!(
+                "[tls]\ncert_path = \"{}\"\nkey_path = \"{}\"",
+                d.path().join("cert.pem").display(),
+                d.path().join("key.pem").display()
+            )
+        } else {
+            String::new()
+        },
     );
     let config = Config::from_toml(&text).unwrap();
     let mut roots = rustls::RootCertStore::empty();

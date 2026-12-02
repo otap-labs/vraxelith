@@ -36,13 +36,11 @@ pub struct ServerHandle {
 /// period ends.
 type Shutdown = Option<tokio::time::Instant>;
 
-/// A listener task. `bounded`: it closes and joins every connection task
-/// itself by the deadline (the HTTPS listener), so `shutdown` waits for it
-/// past the deadline; the others (tonic, axum) are waited for until the
-/// deadline only.
+/// A listener task. Each one closes and joins its connections by the
+/// deadline plus `ABORT_JOIN`, or fails naming its `transport`.
 struct Server {
+    transport: &'static str,
     task: JoinHandle<anyhow::Result<()>>,
-    bounded: bool,
 }
 
 /// After aborting connection tasks at the deadline, how long to wait for
@@ -158,6 +156,241 @@ fn load_tls(t: &TlsSection) -> anyhow::Result<(Vec<u8>, Vec<u8>, rustls::ServerC
         .with_single_cert(certs, key)?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((cert_pem, key_pem, cfg))
+}
+
+/// Connections accepted for axum (plaintext HTTP) and tonic (gRPC), each
+/// wrapped so the forced cutoff can close it. Those servers spawn and own
+/// their connection tasks, so unlike `Tracked` this cannot abort tasks; it
+/// ends them through their I/O: once killed, reads return end of stream and
+/// writes fail, and a task waiting on the connection is woken. As in
+/// `Tracked`, registration and the cutoff take one lock: a connection
+/// accepted after the cutoff starts killed.
+#[derive(Clone)]
+struct Conns {
+    live: Arc<watch::Sender<usize>>,
+    reg: Arc<parking_lot::Mutex<ConnRegistry>>,
+}
+
+#[derive(Default)]
+struct ConnRegistry {
+    closed: bool,
+    conns: Vec<std::sync::Weak<KillState>>,
+}
+
+#[derive(Default)]
+struct KillState {
+    killed: std::sync::atomic::AtomicBool,
+    /// The read and write wakers of the task using the connection.
+    wakers: parking_lot::Mutex<[Option<std::task::Waker>; 2]>,
+}
+
+impl KillState {
+    fn killed(&self) -> bool {
+        self.killed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn kill(&self) {
+        self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+        for w in self.wakers.lock().iter_mut() {
+            if let Some(w) = w.take() {
+                w.wake();
+            }
+        }
+    }
+
+    /// Registers `cx` to be woken by `kill`; returns whether already killed.
+    fn watch(&self, slot: usize, cx: &std::task::Context<'_>) -> bool {
+        let mut w = self.wakers.lock();
+        if !w[slot].as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            w[slot] = Some(cx.waker().clone());
+        }
+        self.killed()
+    }
+}
+
+/// A connection registered in `Conns`.
+struct Killable<T> {
+    inner: T,
+    state: Arc<KillState>,
+    _live: Live,
+}
+
+impl Conns {
+    fn new() -> Self {
+        Self {
+            live: Arc::new(watch::channel(0).0),
+            reg: Arc::default(),
+        }
+    }
+
+    fn wrap<T>(&self, inner: T) -> Killable<T> {
+        let state = Arc::new(KillState::default());
+        let mut reg = self.reg.lock();
+        if reg.closed {
+            state.kill();
+        }
+        reg.conns.retain(|w| w.strong_count() > 0);
+        reg.conns.push(Arc::downgrade(&state));
+        self.live.send_modify(|n| *n += 1);
+        Killable {
+            inner,
+            state,
+            _live: Live(self.live.clone()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        *self.live.borrow()
+    }
+
+    /// The forced cutoff: kill every connection, and any accepted later.
+    fn kill_all(&self) {
+        let mut reg = self.reg.lock();
+        reg.closed = true;
+        for w in reg.conns.drain(..) {
+            if let Some(s) = w.upgrade() {
+                s.kill();
+            }
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Killable<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.watch(0, cx) {
+            #[cfg(feature = "failpoints")]
+            fail::fail_point!("conn-read-after-kill");
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+fn killed_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "connection closed by shutdown",
+    )
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Killable<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.state.watch(1, cx) {
+            return std::task::Poll::Ready(Err(killed_error()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.state.watch(1, cx) {
+            return std::task::Poll::Ready(Err(killed_error()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.watch(1, cx) {
+            return std::task::Poll::Ready(Err(killed_error()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.killed() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl<T: tonic::transport::server::Connected> tonic::transport::server::Connected for Killable<T> {
+    type ConnectInfo = T::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+/// axum's listener for plaintext HTTP: its own `TcpListener` accept loop
+/// (with its error handling), each connection wrapped in `Killable`.
+struct KillableListener {
+    inner: TcpListener,
+    conns: Conns,
+}
+
+impl axum::serve::Listener for KillableListener {
+    type Io = Killable<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
+        (self.conns.wrap(io), addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Runs a server that drains on the shutdown signal and returns once every
+/// connection task it spawned has ended (axum's and tonic's graceful
+/// shutdown). Until the deadline it drains; then every connection is
+/// killed, which ends those tasks; if the server has still not returned
+/// `ABORT_JOIN` later, this fails naming `transport`.
+async fn drain_or_kill(
+    transport: &'static str,
+    serve: impl Future<Output = anyhow::Result<()>>,
+    conns: Conns,
+    rx: watch::Receiver<Shutdown>,
+) -> anyhow::Result<()> {
+    tokio::pin!(serve);
+    let deadline = tokio::select! {
+        r = serve.as_mut() => return r,
+        d = shutdown_deadline(rx) => d,
+    };
+    if let Ok(r) = tokio::time::timeout_at(deadline, serve.as_mut()).await {
+        return r;
+    }
+    tracing::warn!(
+        connections = conns.len(),
+        transport,
+        "grace period elapsed: closing connections still open"
+    );
+    conns.kill_all();
+    match tokio::time::timeout(ABORT_JOIN, serve).await {
+        Ok(r) => r,
+        Err(_) => anyhow::bail!(
+            "{transport}: {} connection(s) still open {ABORT_JOIN:?} after they were closed",
+            conns.len()
+        ),
+    }
 }
 
 /// Resolves once shutdown begins, with the end of the grace period.
@@ -304,14 +537,23 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         }
         let router = b.add_routes(grpc::router(state.clone()));
         let rx = shutdown_rx.clone();
+        let conns = Conns::new();
+        let c = conns.clone();
+        // tonic's incoming stream: accepted connections, wrapped. Accept
+        // errors are passed to tonic, which logs them and continues.
+        let incoming = futures::stream::unfold((grpc_listener, c), |(l, c)| async move {
+            let r = l.accept().await.map(|(tcp, _)| c.wrap(tcp));
+            Some((r, (l, c)))
+        });
         tokio::spawn(async move {
-            router
-                .serve_with_incoming_shutdown(
-                    tonic::transport::server::TcpIncoming::from(grpc_listener),
-                    until_shutdown(rx),
-                )
-                .await
-                .context("gRPC server")
+            let signal = until_shutdown(rx.clone());
+            let serve = async move {
+                router
+                    .serve_with_incoming_shutdown(incoming, signal)
+                    .await
+                    .context("gRPC server")
+            };
+            drain_or_kill("gRPC", serve, conns, rx).await
         })
     };
 
@@ -319,11 +561,20 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     let http_task = match tls {
         None => {
             let rx = shutdown_rx.clone();
+            let conns = Conns::new();
+            let listener = KillableListener {
+                inner: http_listener,
+                conns: conns.clone(),
+            };
             tokio::spawn(async move {
-                axum::serve(http_listener, http_router)
-                    .with_graceful_shutdown(until_shutdown(rx))
-                    .await
-                    .context("HTTP server")
+                let signal = until_shutdown(rx.clone());
+                let serve = async move {
+                    axum::serve(listener, http_router)
+                        .with_graceful_shutdown(signal)
+                        .await
+                        .context("HTTP server")
+                };
+                drain_or_kill("HTTP", serve, conns, rx).await
             })
         }
         Some((_, _, tls_cfg)) => {
@@ -336,7 +587,11 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
             ))
         }
     };
-    let https = state.config.tls.is_some();
+    let http_transport = if state.config.tls.is_some() {
+        "HTTPS"
+    } else {
+        "HTTP"
+    };
 
     tracing::info!(%grpc_addr, %http_addr, tls = state.config.tls.is_some(), "Vraxelith listening");
     Ok(ServerHandle {
@@ -347,12 +602,12 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         shutdown_tx,
         servers: vec![
             Server {
+                transport: "gRPC",
                 task: grpc_task,
-                bounded: false,
             },
             Server {
+                transport: http_transport,
                 task: http_task,
-                bounded: https,
             },
         ],
         maintenance,
@@ -366,74 +621,80 @@ impl ServerHandle {
     }
 
     /// Stop accepting requests, drain in-flight requests (up to the grace
-    /// period), flush buffered data, and close the WAL. HTTPS connections
-    /// still open when the grace period ends are closed, and their tasks
-    /// joined, before the engine shuts down.
+    /// period), flush buffered data, and close the WAL.
+    ///
+    /// Connections still open when the grace period ends (HTTP, HTTPS and
+    /// gRPC) are closed, and their tasks have ended, before the engine shuts
+    /// down. Success means the data directory is free: nothing references
+    /// the storage engine any more (a caller holding a clone of
+    /// [`ServerHandle::engine`] must drop it first). Otherwise this returns
+    /// an error naming what did not stop, after still shutting the engine
+    /// down.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         tracing::info!("shutting down");
-        let deadline = tokio::time::Instant::now() + self.grace;
-        let _ = self.shutdown_tx.send(Some(deadline));
-        let (bounded, other): (Vec<_>, Vec<_>) = self.servers.into_iter().partition(|s| s.bounded);
-        let other = tokio::time::timeout_at(
-            deadline,
-            futures::future::join_all(other.into_iter().map(|s| s.task)),
-        );
-        // A bounded listener returns by the deadline plus `ABORT_JOIN`.
-        let bounded = tokio::time::timeout_at(
-            deadline + ABORT_JOIN + Duration::from_secs(1),
-            futures::future::join_all(bounded.into_iter().map(|s| s.task)),
-        );
-        let (other, bounded) = tokio::join!(other, bounded);
-        match other {
-            Ok(results) => {
-                for r in results {
-                    match r {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::warn!(error = %e, "server exited with error"),
-                        Err(e) => tracing::warn!(error = %e, "server task failed"),
-                    }
+        let ServerHandle {
+            state,
+            shutdown_tx,
+            servers,
+            maintenance,
+            grace,
+            ..
+        } = self;
+        let deadline = tokio::time::Instant::now() + grace;
+        let _ = shutdown_tx.send(Some(deadline));
+        // Each listener returns by the deadline plus `ABORT_JOIN`.
+        let bound = deadline + ABORT_JOIN + Duration::from_secs(1);
+        let results =
+            futures::future::join_all(servers.into_iter().map(|s| async move {
+                match tokio::time::timeout_at(bound, s.task).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => Err(anyhow::Error::new(e)
+                        .context(format!("{}: listener task failed", s.transport))),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "{}: listener did not stop after the grace period",
+                        s.transport
+                    )),
                 }
-            }
-            Err(_) => tracing::warn!("grace period elapsed with requests still in flight"),
+            }))
+            .await;
+        let mut failures: Vec<String> = results
+            .into_iter()
+            .filter_map(|r| r.err().map(|e| format!("{e:#}")))
+            .collect();
+        for e in &failures {
+            tracing::error!(error = %e, "connections did not all stop");
         }
-        // A listener that joins its connections must have done so; if not,
-        // report it, after still shutting the engine down.
-        let mut failure: Option<anyhow::Error> = None;
-        match bounded {
-            Ok(results) => {
-                for r in results {
-                    let e = match r {
-                        Ok(Ok(())) => continue,
-                        Ok(Err(e)) => e,
-                        Err(e) => anyhow::Error::new(e).context("HTTPS listener task failed"),
-                    };
-                    failure.get_or_insert(e);
-                }
-            }
-            Err(_) => {
-                failure.get_or_insert(anyhow::anyhow!(
-                    "HTTPS listener did not stop after the grace period"
-                ));
-            }
+        let engine = state.engine.clone();
+        let flushed = engine.shutdown().await.context("flushing storage engine");
+        maintenance.abort();
+        let _ = tokio::time::timeout(ABORT_JOIN, maintenance).await;
+        // Success means the directory lock is free: wait for the last
+        // reference (for example a request handler still finishing on a
+        // stream task of a closed connection).
+        let engine_ref = Arc::downgrade(&engine);
+        drop(engine);
+        drop(state);
+        let t = tokio::time::Instant::now();
+        while engine_ref.strong_count() > 0 && t.elapsed() < ABORT_JOIN {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if let Some(e) = &failure {
-            tracing::error!(error = %e, "HTTPS connections did not all stop");
+        if engine_ref.strong_count() > 0 {
+            failures.push(format!(
+                "the storage engine is still referenced {ABORT_JOIN:?} after shutdown \
+                 (a request handler or a caller still holds it)"
+            ));
         }
-        let engine = self
-            .state
-            .engine
-            .shutdown()
-            .await
-            .context("flushing storage engine");
-        self.maintenance.abort();
-        match (failure, engine) {
-            (None, Ok(())) => {
+        match (flushed, failures.is_empty()) {
+            (Ok(()), true) => {
                 tracing::info!("shutdown complete");
                 Ok(())
             }
-            (Some(e), Ok(())) => Err(e.context("shutdown incomplete")),
-            (None, Err(e)) => Err(e),
-            (Some(h), Err(e)) => Err(e.context(format!("also: {h:#}"))),
+            (Ok(()), false) => Err(anyhow::anyhow!(
+                "shutdown incomplete: {}",
+                failures.join("; ")
+            )),
+            (Err(e), true) => Err(e),
+            (Err(e), false) => Err(e.context(format!("also: {}", failures.join("; ")))),
         }
     }
 }
