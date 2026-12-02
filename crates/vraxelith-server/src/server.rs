@@ -52,10 +52,22 @@ const ABORT_JOIN: Duration = Duration::from_secs(5);
 /// Spawned tasks counted while alive, with their abort handles: the HTTPS
 /// listener's connection tasks and the HTTP/2 stream tasks hyper spawns for
 /// them, so shutdown can wait for them and, at the deadline, abort them.
+///
+/// Registration and the forced cutoff (`close_and_abort`) take the same
+/// lock: a task is either registered before the cutoff, and then aborted by
+/// it, or offered after it and refused (never spawned; its future is
+/// dropped, which resets an HTTP/2 stream).
 #[derive(Clone)]
 struct Tracked {
     live: Arc<watch::Sender<usize>>,
-    aborts: Arc<parking_lot::Mutex<Vec<tokio::task::AbortHandle>>>,
+    reg: Arc<parking_lot::Mutex<Registry>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// Set by the cutoff; no task is spawned after it.
+    closed: bool,
+    aborts: Vec<tokio::task::AbortHandle>,
 }
 
 /// Decrements the live count when its task ends, however it ends.
@@ -71,20 +83,25 @@ impl Tracked {
     fn new() -> Self {
         Self {
             live: Arc::new(watch::channel(0).0),
-            aborts: Arc::default(),
+            reg: Arc::default(),
         }
     }
 
-    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) {
+    /// Spawns `f` unless the cutoff has passed; returns whether it did.
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) -> bool {
+        let mut reg = self.reg.lock();
+        if reg.closed {
+            return false;
+        }
         self.live.send_modify(|n| *n += 1);
         let live = Live(self.live.clone());
         let h = tokio::spawn(async move {
             let _live = live;
             f.await
         });
-        let mut a = self.aborts.lock();
-        a.retain(|h| !h.is_finished());
-        a.push(h.abort_handle());
+        reg.aborts.retain(|h| !h.is_finished());
+        reg.aborts.push(h.abort_handle());
+        true
     }
 
     fn len(&self) -> usize {
@@ -95,8 +112,12 @@ impl Tracked {
         let _ = self.live.subscribe().wait_for(|n| *n == 0).await;
     }
 
-    fn abort_all(&self) {
-        for h in self.aborts.lock().drain(..) {
+    /// The forced cutoff: refuse every later task and abort every
+    /// registered one.
+    fn close_and_abort(&self) {
+        let mut reg = self.reg.lock();
+        reg.closed = true;
+        for h in reg.aborts.drain(..) {
             h.abort();
         }
     }
@@ -108,9 +129,13 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        self.spawn(async move {
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("https-child-before-register");
+        if !self.spawn(async move {
             fut.await;
-        });
+        }) {
+            tracing::debug!("HTTP/2 stream refused: HTTPS connections are being closed");
+        }
     }
 }
 
@@ -172,6 +197,7 @@ async fn serve_https(
                     Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
                 };
                 let svc = hyper_util::service::TowerToHyperService::new(router.clone());
+                // Accepting stops before the cutoff, so this is never refused.
                 tasks.spawn(serve_https_connection(
                     tcp, peer, acceptor.clone(), svc, tasks.clone(), rx.clone(),
                 ));
@@ -184,15 +210,20 @@ async fn serve_https(
         .is_err()
     {
         tracing::warn!(
-            connections = tasks.len(),
+            tasks = tasks.len(),
             "grace period elapsed: closing HTTPS connections still open"
         );
-        tasks.abort_all();
+        tasks.close_and_abort();
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("https-after-cutoff");
         if tokio::time::timeout(ABORT_JOIN, tasks.idle())
             .await
             .is_err()
         {
-            tracing::error!(tasks = tasks.len(), "HTTPS connection tasks did not stop");
+            anyhow::bail!(
+                "{} HTTPS connection task(s) still running {ABORT_JOIN:?} after they were aborted",
+                tasks.len()
+            );
         }
     }
     Ok(())
@@ -353,27 +384,120 @@ impl ServerHandle {
             futures::future::join_all(bounded.into_iter().map(|s| s.task)),
         );
         let (other, bounded) = tokio::join!(other, bounded);
-        for results in [other, bounded] {
-            match results {
-                Ok(results) => {
-                    for r in results {
-                        match r {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => tracing::warn!(error = %e, "server exited with error"),
-                            Err(e) => tracing::warn!(error = %e, "server task failed"),
-                        }
+        match other {
+            Ok(results) => {
+                for r in results {
+                    match r {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!(error = %e, "server exited with error"),
+                        Err(e) => tracing::warn!(error = %e, "server task failed"),
                     }
                 }
-                Err(_) => tracing::warn!("grace period elapsed with requests still in flight"),
+            }
+            Err(_) => tracing::warn!("grace period elapsed with requests still in flight"),
+        }
+        // A listener that joins its connections must have done so; if not,
+        // report it, after still shutting the engine down.
+        let mut failure: Option<anyhow::Error> = None;
+        match bounded {
+            Ok(results) => {
+                for r in results {
+                    let e = match r {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => e,
+                        Err(e) => anyhow::Error::new(e).context("HTTPS listener task failed"),
+                    };
+                    failure.get_or_insert(e);
+                }
+            }
+            Err(_) => {
+                failure.get_or_insert(anyhow::anyhow!(
+                    "HTTPS listener did not stop after the grace period"
+                ));
             }
         }
-        self.state
+        if let Some(e) = &failure {
+            tracing::error!(error = %e, "HTTPS connections did not all stop");
+        }
+        let engine = self
+            .state
             .engine
             .shutdown()
             .await
-            .context("flushing storage engine")?;
+            .context("flushing storage engine");
         self.maintenance.abort();
-        tracing::info!("shutdown complete");
-        Ok(())
+        match (failure, engine) {
+            (None, Ok(())) => {
+                tracing::info!("shutdown complete");
+                Ok(())
+            }
+            (Some(e), Ok(())) => Err(e.context("shutdown incomplete")),
+            (None, Err(e)) => Err(e),
+            (Some(h), Err(e)) => Err(e.context(format!("also: {h:#}"))),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "failpoints"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// Registration and the forced cutoff agree: a task registered before
+    /// the cutoff is aborted by it, and an HTTP/2 child whose registration
+    /// is paused across the cutoff is refused when it resumes (its future
+    /// is dropped, never run). Both futures would otherwise run forever, so
+    /// the tracker goes idle only if neither is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_registered_across_the_cutoff_is_refused() {
+        let scenario = fail::FailScenario::setup();
+        let tasks = Tracked::new();
+        let before = Arc::new(());
+        let b = before.clone();
+        assert!(tasks.spawn(async move {
+            let _b = b;
+            std::future::pending::<()>().await
+        }));
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (r, rel) = (reached.clone(), release.clone());
+        fail::cfg_callback("https-child-before-register", move || {
+            r.store(true, SeqCst);
+            let t = std::time::Instant::now();
+            while !rel.load(SeqCst) && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .unwrap();
+        let after = Arc::new(());
+        let (a, t2, rt) = (
+            after.clone(),
+            tasks.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let child = std::thread::spawn(move || {
+            let _rt = rt.enter();
+            hyper::rt::Executor::execute(&t2, async move {
+                let _a = a;
+                std::future::pending::<()>().await
+            });
+        });
+        while !reached.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tasks.close_and_abort();
+        release.store(true, SeqCst);
+        child.join().unwrap();
+        fail::remove("https-child-before-register");
+
+        tokio::time::timeout(Duration::from_secs(2), tasks.idle())
+            .await
+            .expect("no tracked task left running after the cutoff");
+        assert_eq!(tasks.len(), 0);
+        assert_eq!(Arc::strong_count(&before), 1, "registered task aborted");
+        assert_eq!(Arc::strong_count(&after), 1, "late child refused, dropped");
+        assert!(!tasks.spawn(async {}), "nothing spawns after the cutoff");
+        scenario.teardown();
     }
 }

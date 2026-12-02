@@ -4113,6 +4113,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "fail",
  "flate2",
  "futures",
  "hex",
@@ -4138,6 +4139,7 @@ dependencies = [
  "tracing-subscriber",
  "vraxelith-model",
  "vraxelith-query",
+ "vraxelith-server",
  "vraxelith-storage",
  "zstd 0.13.5",
 ]

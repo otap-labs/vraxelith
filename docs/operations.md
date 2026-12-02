@@ -86,7 +86,7 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `server.http_addr` | `127.0.0.1:4318` | OTLP/HTTP, `/api/v1/*`, `/health/*`, `/metrics`, `/admin/*` |
 | `server.max_request_bytes` | 32 MiB | Max decoded request size, enforced after decompression |
 | `server.backup_dir` | - | Directory admin backups are written into (required for backups) |
-| `server.shutdown_grace` | `30s` | Time to drain requests on SIGTERM. Listeners stop accepting; requests in progress may finish; idle connections close. With TLS, HTTPS connections still open when it ends, including unfinished TLS handshakes, are closed and their tasks joined before storage shuts down. Plaintext HTTP connections still open then are not closed yet (known limitation) |
+| `server.shutdown_grace` | `30s` | Time to drain requests on SIGTERM. Listeners stop accepting; requests in progress may finish; idle connections close. With TLS, HTTPS connections still open when it ends, including unfinished TLS handshakes, are closed and their tasks joined before storage shuts down; if any task is still running 5 s after being aborted, shutdown reports an error (storage is still shut down). Plaintext HTTP and gRPC connections still open when it ends are not closed yet (known limitation) |
 
 ### `tls`
 
