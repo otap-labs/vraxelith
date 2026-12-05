@@ -93,6 +93,9 @@ struct Args {
     sample_ms: u64,
     #[arg(long, default_value_t = 250)]
     query_pause_ms: u64,
+    /// Send no queries (ingestion-only profiles); fixtures are still written.
+    #[arg(long, default_value_t = false)]
+    no_queries: bool,
     #[arg(long, default_value_t = 5)]
     smaps_every_s: u64,
     /// Safety stop: server RSS ceiling (GiB).
@@ -782,10 +785,11 @@ async fn main() -> anyhow::Result<()> {
             c.clone(),
         );
         let pause = Duration::from_millis(args.query_pause_ms);
+        let no_queries = args.no_queries;
         tokio::spawn(async move {
             let mut i = 0usize;
             while !stop.load(Relaxed) {
-                if idle.load(Relaxed) {
+                if idle.load(Relaxed) || no_queries {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
