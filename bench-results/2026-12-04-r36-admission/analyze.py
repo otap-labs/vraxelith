@@ -130,8 +130,9 @@ for sg in ("logs", "spans", "metrics"):
         continue
     sh, conv, tot = share[k]
     cmed = rng(conv)[0]
-    P(f"- col8k {sg}: conversion share {rng(sh)[0]:.0%}; at 2 refusals/s the avoidable conversion CPU is "
-      f"{2 * cmed / 1e6:.4f} core (threshold 0.25).")
+    P(f"- col8k {sg}: conversion share {rng(sh)[0]:.0%}; conversion per refused batch {cmed / 1e3:.2f} ms; "
+      f"at the modeled 2 refusals/s the avoidable conversion CPU is {2 * cmed / 1e6:.4f} core; "
+      f"0.25 core is reached at {0.25e6 / cmed:,.0f} refusals/s.")
 gen = [rng(tim[("gen500", s)]["convert"])[0] for s in ("logs", "spans", "metrics") if ("gen500", s) in tim]
 if gen:
     mix = 0.5 * gen[0] + 0.3 * gen[1] + 0.2 * gen[2]

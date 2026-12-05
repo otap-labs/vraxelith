@@ -249,7 +249,9 @@ accepted rows' Arrow bytes. A request's own size cannot stand in for it:
 a partially valid request may fit when the whole would not, and a request
 with no valid rows returns partial success without being charged. Skipping
 conversion for refused requests was measured and not adopted: it is
-30-58% of a refused request's CPU and under 0.01 core at OTLP retry rates
+30-58% of a refused request's CPU, 3.5-4.8 ms per refused Collector-sized
+batch: under 0.01 core at a modeled 2 refusals/s, about 0.03 core at the
+roughly 4-6/s observed in older serialized 75k runs
 (`bench-results/2026-12-04-r36-admission/`).
 
 ```mermaid

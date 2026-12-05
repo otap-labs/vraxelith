@@ -58,7 +58,7 @@ Per process: convert / (gunzip + prost decode + ingest refused). `ingest refused
 
 ## Criteria
 
-- col8k logs: conversion share 30%; at 2 refusals/s the avoidable conversion CPU is 0.0070 core (threshold 0.25).
-- col8k spans: conversion share 37%; at 2 refusals/s the avoidable conversion CPU is 0.0092 core (threshold 0.25).
-- col8k metrics: conversion share 58%; at 2 refusals/s the avoidable conversion CPU is 0.0096 core (threshold 0.25).
+- col8k logs: conversion share 30%; conversion per refused batch 3.50 ms; at the modeled 2 refusals/s the avoidable conversion CPU is 0.0070 core; 0.25 core is reached at 71 refusals/s.
+- col8k spans: conversion share 37%; conversion per refused batch 4.60 ms; at the modeled 2 refusals/s the avoidable conversion CPU is 0.0092 core; 0.25 core is reached at 54 refusals/s.
+- col8k metrics: conversion share 58%; conversion per refused batch 4.81 ms; at the modeled 2 refusals/s the avoidable conversion CPU is 0.0096 core; 0.25 core is reached at 52 refusals/s.
 - gen500 stress bound (50/30/20 mix): 235 us of conversion per refused request; 9 cores of conversion alone would need 38,350 refusals/s.

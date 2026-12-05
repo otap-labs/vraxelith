@@ -9,9 +9,19 @@ section 5.
   Conversion is 30% (logs), 37% (spans) and 58% (metrics) of that.
   Transport decoding (gzip plus prost) is most of the rest, and no
   admission order can skip it.
-- At the refusal rate the established Collector configuration can
-  produce (at most 2/s), skipping conversion would save under 0.01 core,
-  against a 0.25-core threshold.
+- **Per refused batch, conversion costs 3.5 ms (logs), 4.6 ms (spans)
+  and 4.8 ms (metrics)** for Collector-sized requests. Avoidable CPU in
+  cores is the refusal rate per second times that cost in seconds. The
+  0.25-core threshold is reached at about 52-71 refusals/s.
+- **At 2 refusals/s, the modeled sustained retry rate**, skipping
+  conversion would save under 0.01 core.
+  - The model assumes 10 exporter consumers, each retrying every 5 s.
+  - It is not an upper bound; see the clarification under criterion 2.
+- **Refusals actually observed in the saved 75k runs.**
+  - None in the 8 runs on the current concurrent design.
+  - Roughly 4-6/s while memtables sat at the limit in the 4 runs on the
+    older serialized design. That would make about 0.03 core of avoidable
+    conversion.
 - No exact early decision is available. Capacity is charged on the
   accepted rows' Arrow bytes. A request's own size misjudges partially
   valid (D1) and all-invalid (E) requests. The exact lower bounds
@@ -144,6 +154,24 @@ report per-process medians and the min-max across processes.
    batch no faster than every 5 s, so at most 2 refusals/s. The refusal
    counts in the saved runs on the current design (0 in the 75k concurrent
    A/Bs) are reported alongside.
+
+   *Clarification (added 2026-12-05, after the results; the criterion
+   above is unchanged).*
+   - **The 2/s figure is a model, not a bound.** It is the sustained
+     retry rate under the stated assumption: ten consumers, each retrying
+     every 5 s.
+   - **The pinned Collector does not match that assumption exactly.**
+     - It runs one sending queue per signal pipeline. The OTLP exporter
+       is instantiated per signal, so there are three queues of 10
+       consumers.
+     - Its retry intervals are jittered by +-50% (`randomization_factor`
+       0.5) and then grow 1.5x per attempt.
+     - So the instantaneous rate can exceed 2/s, and the long-stall rate
+       falls below the model.
+   - **This is a separate question from what the saved runs observed**
+     (section 5, "Refusal rates: modeled and observed").
+   - **Estimating CPU at your own rate.** Multiply the refusal rate by
+     the measured conversion cost per refused batch (section 5).
 3. **Exactness.** The early decision gives the same outcome as today for
    cases A-E and H, using only information available before conversion,
    except for the timing race that already exists (a flush can free room
@@ -242,9 +270,53 @@ WAL record: 6 shape and signal combinations x 45 calls x 5 processes.
 | Criterion | Measured | Verdict |
 |---|---|---|
 | 1. Conversion >= 50% of a refused col8k request's CPU | logs 30%, spans 37%, metrics 58%; the 50/30/20 mix is 36% | **Not met** (met for metrics only) |
-| 2. >= 0.25 core avoidable at <= 2 refusals/s | 0.0070 (logs), 0.0092 (spans), 0.0096 (metrics) core | **Not met** (25-36x short). Saved 75k runs on the concurrent design: 0 rejections |
+| 2. >= 0.25 core avoidable at the modeled 2 refusals/s | 0.0070 (logs), 0.0092 (spans), 0.0096 (metrics) core | **Not met** (25-36x short). Observed refusals: below |
 | 3. Exact early decision for A-E, H | none available (below) | **Not met** |
 | 4. No ordinary-ingest cost | not applicable, no change | - |
+
+### Refusal rates: modeled and observed
+
+**Measured conversion cost per refused batch.** Thread CPU, median of
+per-process medians (min-max). This is the CPU an early refusal could
+avoid; transport decoding is paid regardless.
+
+| Shape | Logs | Spans | Metrics |
+|---|---|---|---|
+| col8k (about 8,500 records) | 3.50 ms (3.43-3.76) | 4.60 ms (4.33-9.32) | 4.81 ms (4.65-5.57) |
+| gen500 (about 500 records) | 0.20 ms (0.20-0.34) | 0.25 ms (0.25-0.26) | 0.28 ms (0.28-0.29) |
+
+Avoidable cores = refusals per second x cost per refused batch in
+seconds. For col8k, the 0.25-core threshold is reached at about 71
+(logs), 54 (spans) and 52 (metrics) refusals/s.
+
+**Two different rates.**
+
+- **Modeled: 2/s.** This is the criterion's rate: ten consumers, each
+  retrying every 5 s. It is a model of a sustained stall, not an upper
+  bound.
+  - The pinned Collector has three per-signal queues of 10 consumers,
+    and its intervals are jittered by +-50%.
+  - The same per-consumer assumption over 30 consumers gives 6/s, about
+    0.03 core for col8k.
+- **Observed: zero on the current design.** The saved 75k runs had no
+  refusals:
+  - the four concurrent-design runs of the 2026-11-28 A/Bs
+    (`cab-b-1`, `cab-b-2`, `rab-b-1`, `rab-b-2`);
+  - all four 2026-11-29 trim-fallback runs.
+- **Observed: refusals on the older serialized design.** The four
+  serialized-design (A) runs of the same A/Bs had refusals.
+  - Counts: 83-163 refusals, while memtables sat at the limit for 13-39 s
+    (`cab-a-1` 163 in 39 s; `cab-a-2` 83 in 13 s; `rab-a-1` 97 in 16 s;
+    `rab-a-2` 161 in 33 s).
+  - That is roughly 4-6 refusals/s while at the limit, above the 2/s
+    model and consistent with three queues.
+  - Rough: refusals near but not at the limit are counted in the
+    numerator.
+  - At 6.4/s and about 4.1 ms per refusal (50/30/20 mix of signals),
+    that would be about 0.03 core.
+
+All of these are 8x or more below the threshold rate. The decision does
+not depend on which rate is used.
 
 ### Why there is no safe early decision
 

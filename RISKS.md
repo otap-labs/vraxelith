@@ -745,9 +745,15 @@ Short form. Full description and mitigation for each risk are in
   - **Cost.** A capacity-refused Collector-sized request costs 8.4-12.5 ms
     of server CPU. Conversion is 30-58% of that, and transport decoding
     (gzip, prost) is most of the rest.
-  - **Rate.** The Collector's 5 s backoff allows at most 2 refusals/s, so
-    skipping conversion would save under 0.01 core. The 75k runs on the
-    concurrent design had no refusals.
+  - **Cost per refused batch.** Conversion costs 3.5-4.8 ms per refused
+    Collector-sized batch. Avoidable cores = refusals/s x that cost; the
+    0.25-core threshold is reached at about 52-71 refusals/s.
+  - **Modeled rate.** At 2/s, the sustained retry rate modeled from ten
+    consumers retrying every 5 s, the saving is under 0.01 core.
+  - **Observed rates.**
+    - The saved 75k runs on the concurrent design had no refusals.
+    - Older serialized runs refused roughly 4-6/s while at the limit,
+      about 0.03 core.
   - **No exact early decision.** Capacity is charged on the accepted
     rows' Arrow bytes. Exact lower bounds reach only 8-36% of them, and
     computing them needs a pass over the records.
