@@ -1,0 +1,7 @@
+2026-12-05T04:56:41-08:00 arm=B wal_raw=1 server=0cf6d80920ef997d
+{"rows":300,"sha256":"252efa968088bae16eb5ed02d0773452fe8170dbe6d249afabcedeafcdcbc3ff"}
+wal_records_replayed: 7
+{"rows":300,"sha256":"252efa968088bae16eb5ed02d0773452fe8170dbe6d249afabcedeafcdcbc3ff"}
+clean shutdown exit=0
+{"rows":300,"sha256":"252efa968088bae16eb5ed02d0773452fe8170dbe6d249afabcedeafcdcbc3ff"}
+final shutdown exit=0
