@@ -778,6 +778,38 @@ Setup:
   early release alone.
 - Limits: two runs per build, diagnostic builds, one host.
 
+### Conversion before memtable admission, per refused request (2026-12-04)
+
+- **Setup.** In-process `admission_probe` at `a40029d`:
+  - free memtable room set exactly; five fresh processes;
+  - thread CPU per stage;
+  - criteria committed before the runs:
+    [`bench-results/2026-12-04-r36-admission/`](bench-results/2026-12-04-r36-admission/README.md).
+
+**Kept as is: skipping conversion for refused requests would save little,
+and no exact early decision exists.**
+
+| Collector-sized request (about 8,500 records) | Logs | Spans | Metrics |
+|---|---|---|---|
+| Refused, server CPU (gunzip + prost + `Engine::ingest`) | 11.8 ms | 12.5 ms | 8.4 ms |
+| of which conversion | 3.5 ms (30%) | 4.6 ms (37%) | 4.8 ms (58%) |
+| Avoidable at 2 refusals/s (modeled: ten consumers retrying every 5 s) | 0.007 core | 0.009 core | 0.010 core |
+| Refusal rate at which skipping conversion saves 0.25 core | about 71/s | about 54/s | about 52/s |
+| Accepted with headroom, caller CPU / wall | 13.0 / 19.5 ms | 10.9 / 15.5 ms | 10.1 / 14.3 ms |
+
+- **Outcomes match the current rules.**
+  - Fits exactly: accepted. One byte over: 503 / `UNAVAILABLE`, with no
+    WAL record.
+  - A partially valid request is charged only for its accepted rows.
+  - An all-invalid request at zero room gets 200 with partial success.
+  - Reopen replays exactly the accepted records.
+- **Refusal rates.**
+  - 2/s is a modeled sustained rate, not a bound.
+  - The saved 75k runs on the concurrent design had no refusals.
+  - The older serialized runs refused roughly 4-6/s while at the limit.
+- **Exact bounds are partial.** Before building the batch, exact lower
+  bounds on the charge reach 8-36% of it.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
