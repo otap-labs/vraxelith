@@ -1,0 +1,2 @@
+2026-12-05T12:09:20-08:00 start pilot-1 phases=warm:30:30000:5000,burst:90:300000:5000,recover:45:30000:5000,idle:15:0:0 load=1.95 6.65 4.88 mem_available_gib=26.8 server=324b2cad1ab39d97 driver=e5f855fe88149ea2
+2026-12-05T12:12:25-08:00 end pilot-1 exit=0 server exit=0 load=5.50 6.66 5.22
