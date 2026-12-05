@@ -272,6 +272,16 @@ Short form. Full description and mitigation for each risk are in
 
 - **Risk:** no per-tenant ingest quotas or fair scheduling; one tenant can
   fill the shared memtable budget.
+- **Measured (2026-12-05, `bench-results/2026-12-05-memory-baseline/`).**
+  - **Cross-tenant refusals.** While a noisy tenant burst at 300,000
+    records/s, a steady tenant at 5,000 records/s was refused on 7.0-8.8%
+    of its requests, holding at most 78 MiB of the 1 GiB limit.
+  - **Flush stall under pressure** (isolated probe). Reaching the limit
+    never makes a memtable due. When every stream is below the per-stream
+    flush threshold, admission refuses until a memtable ages out (up to
+    5 min).
+  - **Design for review:** per-tenant floors with pressure freezing
+    (`docs/design/memory-budget.md`).
 - **Mitigation / next step:** per-tenant memory accounting and token buckets
   under a process-wide budget (milestone 4, PLAN step 13; see R-28).
 
