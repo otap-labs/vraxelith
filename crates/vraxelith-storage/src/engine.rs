@@ -354,7 +354,47 @@ impl SegmentIds {
 /// last lease is dropped, so a writer that outlives its async owner keeps
 /// another engine from opening the directory until it has finished.
 #[derive(Clone)]
-struct DirLease(#[allow(dead_code)] Arc<fs::File>);
+struct DirLease(Arc<LockFile>);
+
+/// The locked `LOCK` file. Closing it releases the lock; `released` is set
+/// only after the close, so a [`DirLockWatch`] never reports the lock free
+/// before another engine could take it.
+struct LockFile {
+    file: Option<fs::File>,
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+impl DirLease {
+    fn new(file: fs::File) -> Self {
+        Self(Arc::new(LockFile {
+            file: Some(file),
+            released: Arc::default(),
+        }))
+    }
+}
+
+/// Observes an engine's data-directory lock (`LOCK`). The lock is shared by
+/// the engine, every blocking task still writing in the directory, and
+/// every obsolete segment handle still referenced (by a query or a
+/// retained [`StreamSnapshot`]), whose drop deletes its files. It is
+/// released, and another engine can open the directory, only once the last
+/// of them is gone; the watch does not keep it held.
+#[derive(Clone)]
+pub struct DirLockWatch(Arc<AtomicBool>);
+
+impl DirLockWatch {
+    /// Whether the lock has been released (the `LOCK` file is closed).
+    pub fn is_released(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 /// A live segment. Files are deleted when the segment has been removed from
 /// the manifest *and* the last query holding a reference drops it.
@@ -655,7 +695,7 @@ impl Engine {
         // requires absolute paths.
         cfg.data_dir = fs::canonicalize(&cfg.data_dir).map_err(|e| Error::io(&cfg.data_dir, e))?;
         let dir = cfg.data_dir.clone();
-        let lease = DirLease(Arc::new(acquire_lock(&dir)?));
+        let lease = DirLease::new(acquire_lock(&dir)?);
         // Compatibility checks are read-only and run before recovery changes
         // anything on disk (files or directories), so a refused start leaves
         // the directory exactly as the build that wrote it expects.
@@ -1087,6 +1127,11 @@ impl Engine {
     }
 
     /// Consistent snapshot of a stream: committed memtable rows plus segments.
+    /// A watch on this engine's data-directory lock (see [`DirLockWatch`]).
+    pub fn dir_lock_watch(&self) -> DirLockWatch {
+        DirLockWatch(self.lease.0.released.clone())
+    }
+
     pub fn snapshot(&self, key: &StreamKey) -> StreamSnapshot {
         let committed = self.wal.committed_seq();
         let st = self.state.read();
@@ -3890,6 +3935,37 @@ mod tests {
         if let Err(e) = held {
             std::panic::resume_unwind(e.into_panic());
         }
+    }
+
+    /// The directory lock watch reports the lock released only once its last
+    /// holder is gone: after the engine is shut down and dropped, a segment
+    /// compacted away but still referenced by a snapshot keeps the lock (and
+    /// its file) until the snapshot is released, which deletes the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lock_watch_waits_for_obsolete_segments_still_referenced() {
+        let d = tempfile::tempdir().unwrap();
+        let key = StreamKey::new("t", Signal::Logs);
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        let mut n = 0;
+        for i in 0..3 {
+            n += ingest(&engine, i, BASE, MINUTE / 6).await;
+            engine.flush(true).await.unwrap();
+        }
+        let snap = engine.snapshot(&key);
+        assert_eq!(engine.compact().await.unwrap(), 1);
+        let watch = engine.dir_lock_watch();
+        engine.shutdown().await.unwrap();
+        drop(engine);
+        assert!(!watch.is_released(), "held by the obsolete segments");
+        assert!(Engine::open(config(d.path())).await.is_err());
+        let paths: Vec<PathBuf> = snap.segments.iter().map(|s| s.path.clone()).collect();
+        assert!(paths.iter().all(|p| p.exists()));
+        drop(snap);
+        assert!(watch.is_released(), "released with the last holder");
+        assert!(paths.iter().all(|p| !p.exists()), "obsolete files deleted");
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        assert_eq!(rows(&engine, &key), n);
+        engine.shutdown().await.unwrap();
     }
 
     /// Background compaction deferred for memory (the whole merge share is

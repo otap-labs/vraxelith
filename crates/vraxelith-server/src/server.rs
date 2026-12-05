@@ -625,11 +625,11 @@ impl ServerHandle {
     ///
     /// Connections still open when the grace period ends (HTTP, HTTPS and
     /// gRPC) are closed, and their tasks have ended, before the engine shuts
-    /// down. Success means the data directory is free: nothing references
-    /// the storage engine any more (a caller holding a clone of
-    /// [`ServerHandle::engine`] must drop it first). Otherwise this returns
-    /// an error naming what did not stop, after still shutting the engine
-    /// down.
+    /// down. Success means the data directory is free: its lock has been
+    /// released (see `vraxelith_storage::DirLockWatch`). A caller must
+    /// first drop its clones of [`ServerHandle::engine`] and any snapshot
+    /// segments it retains. Otherwise this returns an error naming what did
+    /// not stop, after still shutting the engine down.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         tracing::info!("shutting down");
         let ServerHandle {
@@ -668,20 +668,22 @@ impl ServerHandle {
         let flushed = engine.shutdown().await.context("flushing storage engine");
         maintenance.abort();
         let _ = tokio::time::timeout(ABORT_JOIN, maintenance).await;
-        // Success means the directory lock is free: wait for the last
-        // reference (for example a request handler still finishing on a
-        // stream task of a closed connection).
-        let engine_ref = Arc::downgrade(&engine);
+        // Success means the directory is free: wait for its lock to be
+        // released. Besides the engine, the lock is held by any writer still
+        // running and by obsolete segment handles a caller still references
+        // (a retained snapshot), which delete their files when dropped.
+        let lock = engine.dir_lock_watch();
         drop(engine);
         drop(state);
         let t = tokio::time::Instant::now();
-        while engine_ref.strong_count() > 0 && t.elapsed() < ABORT_JOIN {
+        while !lock.is_released() && t.elapsed() < ABORT_JOIN {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if engine_ref.strong_count() > 0 {
+        if !lock.is_released() {
             failures.push(format!(
-                "the storage engine is still referenced {ABORT_JOIN:?} after shutdown \
-                 (a request handler or a caller still holds it)"
+                "the data directory lock is still held {ABORT_JOIN:?} after shutdown \
+                 (an engine reference, a retained snapshot of compacted segments, \
+                 or a request handler still holds it)"
             ));
         }
         match (flushed, failures.is_empty()) {
