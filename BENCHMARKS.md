@@ -810,6 +810,40 @@ and no exact early decision exists.**
 - **Exact bounds are partial.** Before building the batch, exact lower
   bounds on the charge reach 8-36% of it.
 
+### Successful ingestion CPU, and reusing HTTP request bytes in the WAL (2026-12-05)
+
+- **Setup.** Diagnostic build of `3a869d2` (exact stage timers, WAL wait
+  timers, a pprof window) serving real traffic. Method and criteria were
+  committed before the runs:
+  [`bench-results/2026-12-05-ingest-profile/`](bench-results/2026-12-05-ingest-profile/README.md).
+  - **gRPC:** the Collector pipeline at 75,000 records/s, three runs.
+  - **HTTP logs:** identical protobuf bodies at 50 and 500 records per
+    request, alternating A/B, 8 runs per size.
+
+**Kept as is.** Background compaction and flush dominate ingestion CPU;
+reusing request bytes saves 4.2%, under the 5% bar.
+
+| gRPC, real server | Median share of server CPU (10.6-11.3 s per M accepted records) |
+|---|---|
+| Compaction / flush (background) | 36.5% / 29.8% |
+| Prost decode | 9.4% |
+| Arrow conversion | 7.5% |
+| WAL payload encode (re-encode 4.8%, envelope 0.4%) | 5.2% |
+| Request free | 3.8% |
+| gzip, WAL writer, transport, trim, runtime | 2.4%, 1.6%, 1.4%, 1.4%, 0.4% |
+
+- **HTTP logs, reused request bytes (B) vs current (A).**
+  - Server CPU -4.2% at both 50 and 500 records per request; every B run
+    is below both A runs of its block.
+  - Ack p99 is within A's range.
+  - Responses, stored rows and WAL replay are identical.
+  - WAL records grow with client-sent unknown fields or non-canonical
+    encodings, up to 7.3x within the request limit.
+- **WAL waits (gRPC, means).** Queue 0.16 ms, `fdatasync` 3.5 ms per
+  batch, handover to commit 5.7 ms.
+- **Borrowed views not evaluated.** Prost decode plus request free is
+  12-14% of server CPU, under the 20% bar.
+
 ## Segment format: Parquet vs Arrow IPC (2026-11-15)
 
 Evidence for [ADR-0009](docs/adr/0009-segment-format-evidence.md). It
