@@ -1,7 +1,22 @@
 # R-36 admission: is conversion before the capacity check worth avoiding?
 
-Status: **criteria written before any measurement** (this commit). Results
-follow in later commits in this directory.
+**Result: keep the current implementation; no production change.**
+Sections 1-4 were committed before any measurement (`428c67a`); the
+probe and baseline data are in `74da6cf`; results and decision are in
+section 5.
+
+- A refused Collector-sized request costs 8.4-12.5 ms of server CPU.
+  Conversion is 30% (logs), 37% (spans) and 58% (metrics) of that.
+  Transport decoding (gzip plus prost) is most of the rest, and no
+  admission order can skip it.
+- At the refusal rate the established Collector configuration can
+  produce (at most 2/s), skipping conversion would save under 0.01 core,
+  against a 0.25-core threshold.
+- No exact early decision is available. Capacity is charged on the
+  accepted rows' Arrow bytes. A request's own size misjudges partially
+  valid (D1) and all-invalid (E) requests. The exact lower bounds
+  available before building the batch reach 8-36% of the charged bytes,
+  and computing them needs a pass over the records.
 
 Base: `a40029d` (main after PR #22). R-36's remaining item reads "admit or
 reject before converting" (RISKS.md R-36: "Admission control checks the
@@ -163,3 +178,146 @@ implemented.
    the `ingest_order` lock, so concurrent requests are never admitted
    against the same room.
 6. Accepted rows survive a reopen; refused ones are absent.
+
+## 5. Results
+
+`admission_probe` at `74da6cf`, five fresh processes, 40 timed
+iterations after 5 warm-up iterations per stage, one thread. Full tables:
+[`analysis.md`](analysis.md); raw lines: `raw/baseline.jsonl`; run log
+with host load: `raw/baseline-runs.log`. AMD EPYC 7763, 16 vCPU, WSL2,
+shared host; load 3.5-5.0 during the runs (the tail of a build).
+
+### Outcomes (identical in all five runs)
+
+| Case | Result | Client sees | WAL record | Reopen |
+|---|---|---|---|---|
+| A. fits exactly (room = 3,636,349 B) | accepted 8,500 | 200 / OK | yes | 5 records, 42,500 rows |
+| B. exceeds by 1 byte | `ResourceExhausted` | 503 + `Retry-After: 1` / `UNAVAILABLE` | no | 4 records, 34,000 rows |
+| C. 1-record request, room of B | accepted 1 | 200 / OK | yes | 34,001 rows |
+| C'. 1-record request, room = its 5,702 B | accepted 1 | 200 / OK | yes | 34,001 rows |
+| D1. 850 valid / 7,650 invalid, room = 367,832 B | accepted 850, rejected 7,650 with first error | 200 / OK + partial success | yes | 34,850 rows |
+| D2. same, room 1 byte short | `ResourceExhausted` | 503 / `UNAVAILABLE`; invalid rows not reported | no | 34,000 rows |
+| E. all 8,500 invalid, room 0 | accepted 0, rejected 8,500 | 200 / OK + partial success | no | 34,000 rows |
+| H. headroom (1 GiB) | accepted 8,500 | 200 / OK | yes | - |
+
+The D1 request would charge 3,637,714 bytes if every record were valid,
+10 times its accepted 367,832. The refused timing iterations also wrote no
+WAL record: 6 shape and signal combinations x 45 calls x 5 processes.
+
+### Where a refused request's CPU goes (thread CPU, median of per-process medians, min-max)
+
+| Shape | Signal | gunzip | prost decode | convert | `Engine::ingest` refused | Refused total | Conversion share |
+|---|---|---|---|---|---|---|---|
+| col8k | logs | 1,736 us | 4,974 us | 3,497 us | 5,076 us | 11,795 us (11,745-11,833) | 30% (29-32%) |
+| col8k | spans | 1,699 us | 4,629 us | 4,604 us | 6,168 us | 12,498 us (11,935-21,610) | 37% (35-43%) |
+| col8k | metrics | 333 us | 2,446 us | 4,809 us | 5,609 us | 8,358 us (8,217-8,684) | 58% (56-64%) |
+| gen500 | logs | 99 us | 283 us | 203 us | 296 us | 678 us | 30% |
+| gen500 | spans | 79 us | 285 us | 254 us | 355 us | 719 us | 35% |
+| gen500 | metrics | 30 us | 151 us | 284 us | 351 us | 532 us | 53% |
+
+- **What the columns cover.**
+  - `Engine::ingest` refused = conversion, plus the batch size and the
+    check, plus dropping the request and the batch (1.3-1.6 ms for col8k
+    logs and spans).
+  - Not measured: axum and tonic framing, authorization, and the HTTP
+    body copy. These are paid on every refusal, so the shares above are
+    upper bounds.
+- **Ordinary ingest with headroom** (caller thread, includes WAL payload
+  encoding): 10.1-13.0 ms per col8k request; 14-19 ms wall including the
+  group-commit `fdatasync`.
+- **Run-to-run variation.**
+  - Across the 30 stage medians (6 combinations x 5 stages), the middle
+    three of five processes span 1.4% of the median (at most 7.5%).
+  - The full five-process range spans 7.8% (median), and 19 of 30 stages
+    stay within 10%.
+  - Single-process outliers reach 2x, for example one process with a
+    9.6 ms spans decode.
+  - Two earlier sessions, with earlier revisions of the probe (a clippy
+    idiom, then the added string-bytes bound), gave medians within the
+    same ranges. Only their 3-iteration smoke output is kept
+    (`raw/smoke-first-revision.jsonl`).
+
+### Criteria
+
+| Criterion | Measured | Verdict |
+|---|---|---|
+| 1. Conversion >= 50% of a refused col8k request's CPU | logs 30%, spans 37%, metrics 58%; the 50/30/20 mix is 36% | **Not met** (met for metrics only) |
+| 2. >= 0.25 core avoidable at <= 2 refusals/s | 0.0070 (logs), 0.0092 (spans), 0.0096 (metrics) core | **Not met** (25-36x short). Saved 75k runs on the concurrent design: 0 rejections |
+| 3. Exact early decision for A-E, H | none available (below) | **Not met** |
+| 4. No ordinary-ingest cost | not applicable, no change | - |
+
+### Why there is no safe early decision
+
+- **The charge is the accepted rows' Arrow bytes**
+  (`get_array_memory_size`). It exists only after the batch is built.
+- **A request's own size misjudges some cases.** Wire bytes, record
+  counts and an all-valid estimate would refuse D1 (the request would
+  charge 10x its accepted rows) and E (no valid rows: 200 today at room
+  0). Both are outcome changes.
+- **Exact lower bounds are partial.** Before the batch exists, only these
+  are exact:
+  1. fixed-width columns x accepted rows: 8.4-25.8% of the charged bytes;
+  2. the same plus top-level string bytes: 32.9-36.3%.
+  Both need a pass over every record to count valid rows and string
+  lengths. An exact early refusal could therefore only fire when the free
+  room is below about a third of the request. The rest of the refusals
+  would still convert, and the pass itself would add cost to every
+  accepted request.
+
+### The 2026-11-21 stress client (derived, not measured here)
+
+- **The client.** The in-process `sustained` generator had up to 2,048
+  requests in flight, each retrying 5 ms after a refusal.
+- **What a refusal costs in process.** There is no transport decoding in
+  process. For gen500 with a 50/30/20 mix:
+  - a refusal costs about 0.33 ms (`Engine::ingest` refused);
+  - conversion is 0.23 ms of that.
+- **CPU this client demands.** About 2,048 x s / (5 ms + s) cores, where
+  s is the cost of one refusal:
+  - about 125 cores today;
+  - about 37 with conversion skipped (27-41 per signal).
+  Both exceed the 16-core host, so the 9 busy cores would have stayed
+  busy.
+- **What would help.** Pacing retries, or fewer refusals; not cheaper
+  refusals.
+
+### Options that would change client-visible behavior (not implemented)
+
+1. **Refuse before transport decoding or conversion once the memtables
+   are full.**
+   - Saves the larger part (decoding).
+   - Changes outcomes: small requests that still fit (C, C'), partially
+     valid requests whose accepted rows fit (D1), and all-invalid
+     requests (E) would get 503 instead of 200.
+2. **Pace retries.**
+   - A larger or load-dependent `Retry-After` on HTTP, and gRPC
+     `RetryInfo` (today: `Retry-After: 1`, no RetryInfo).
+   - Changes what clients are told.
+
+Neither is warranted by the established workload. Revisit if production
+shows refusal CPU. The rate of
+`vraxelith_ingest_requests_total{code="unavailable"}`, times the
+per-refusal cost above, estimates it.
+
+### Side finding (separate decision)
+
+- `Engine::ingest` increments the engine's `ingest_requests` and
+  `rejected_rows` counters before the capacity check.
+- So a refused, partially valid request adds its invalid rows again on
+  every retry.
+- Exported as `vraxelith_engine_ingest_requests`,
+  `vraxelith_engine_rejected_rows` and `/admin/stats`. The server's
+  `vraxelith_ingest_rejected_rows_total` counts successful responses
+  only.
+- Not changed here.
+
+### Remaining uncertainty
+
+- **Data.** Synthetic `synth` data. Real attribute-heavy or body-heavy
+  records shift both the conversion share and the bounds; the direction
+  is not established.
+- **Transport and threading.** In-process stage timing: no network
+  stack, no axum or tonic overhead, single thread. Concurrent refusals
+  may contend on the allocator.
+- **Refusal rates.** These depend on client retry policy. Only the
+  Collector bound and the saved run counts were used.

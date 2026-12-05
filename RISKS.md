@@ -67,7 +67,7 @@ Short form. Full description and mitigation for each risk are in
 | [R-32](#r-32) | `wal_sync = interval` makes unsynced data visible | Queries can return rows that an OS crash or power loss removes | Accepted (documented) |
 | [R-33](#r-33) | Ingest throughput regression after milestone 3B and the WAL watermark, not yet attributed | 7-52% lower in-process ingest throughput; up to ~50% more CPU per record | Open (PLAN step 12) |
 | [R-34](#r-34) | Compaction merged inputs without checking their checksums | A corrupt segment that still decodes was rewritten under a new, valid checksum, hiding the corruption from `verify` | **Resolved** |
-| [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
+| [R-36](#r-36) | A compaction round blocks flushes; admission rejects only after conversion (measured: kept) | Under sustained load memtables reach their limit and ingest stops for tens of seconds; retries burn CPU | Open (PLAN steps 13, 15) |
 | [R-37](#r-37) | Startup treated missing metadata as absent state | A deleted `MANIFEST`, a lost first unreclaimed WAL segment, or a lost `wal/` directory silently lost acknowledged rows | Mitigated (all three refused; residual: losses before the first start after upgrading, a foreign `wal/`, `MANIFEST` and `wal/` lost together with no segments) |
 | [R-38](#r-38) | Cancelling a maintenance caller released the manifest lock while its worker still ran | A cancelled compaction's merge overwrote a segment a later flush had published (wrong file under a valid manifest entry) | **Resolved** |
 | [R-39](#r-39) | A WAL failure did not wake commit waiters | A flush waiting for a record whose write failed hung forever, holding the manifest lock, and graceful shutdown hung behind it | **Resolved** |
@@ -740,6 +740,20 @@ Short form. Full description and mitigation for each risk are in
   concatenates and sorts its inputs in memory. Admission control checks the
   memtable limit only after converting a request, so every rejected retry
   converts it again.
+- **Conversion before admission, measured (2026-12-04,
+  `bench-results/2026-12-04-r36-admission/`): kept.**
+  - **Cost.** A capacity-refused Collector-sized request costs 8.4-12.5 ms
+    of server CPU. Conversion is 30-58% of that, and transport decoding
+    (gzip, prost) is most of the rest.
+  - **Rate.** The Collector's 5 s backoff allows at most 2 refusals/s, so
+    skipping conversion would save under 0.01 core. The 75k runs on the
+    concurrent design had no refusals.
+  - **No exact early decision.** Capacity is charged on the accepted
+    rows' Arrow bytes. Exact lower bounds reach only 8-36% of them, and
+    computing them needs a pass over the records.
+  - **The 2026-11-21 CPU burn** came from a client retrying every 5 ms.
+    The remedy is retry pacing or fewer refusals, which are client-visible
+    decisions.
 - **Measured (2026-11-21, `bench-results/2026-11-21-sustained/`):** at
   100,000 records/s a 93 s compaction round (one 68 s merge) delayed
   flushes by up to 100 s after their memtables were due; memtables reached
@@ -838,7 +852,8 @@ Short form. Full description and mitigation for each risk are in
   reach the limit at 75k. Spans streaming is now the default (2026-11-26); still open.
 - **Mitigation / next step:** PLAN steps 13 and 15: let flush run while a
   compaction round is in progress (or bound rounds by time and decoded
-  size), parallelize flush, and admit or reject before converting. Done
+  size), parallelize flush, and admit or reject before converting (measured
+  2026-12-04: not worthwhile, see above). Done
   (`bench-results/2026-11-22-compaction/`): a merge now releases its
   decoded batches right after concatenation; on the captured merge the
   peak live heap fell from 13.0 to 8.8 GB and the merge from 37-40 s to
