@@ -1,2 +1,8 @@
 2026-12-05T12:09:20-08:00 start pilot-1 phases=warm:30:30000:5000,burst:90:300000:5000,recover:45:30000:5000,idle:15:0:0 load=1.95 6.65 4.88 mem_available_gib=26.8 server=324b2cad1ab39d97 driver=e5f855fe88149ea2
 2026-12-05T12:12:25-08:00 end pilot-1 exit=0 server exit=0 load=5.50 6.66 5.22
+2026-12-05T12:14:31-08:00 start base-1 phases=warm:30:30000:5000,burst:90:300000:5000,recover:45:30000:5000,idle:15:0:0 load=1.99 5.05 4.82 mem_available_gib=26.8 server=324b2cad1ab39d97 driver=d72c5b83b2cf6a55
+2026-12-05T12:17:38-08:00 end base-1 exit=0 server exit=0 load=6.31 6.30 5.37
+2026-12-05T12:19:19-08:00 start base-2 phases=warm:30:30000:5000,burst:90:300000:5000,recover:45:30000:5000,idle:15:0:0 load=1.99 4.78 4.91 mem_available_gib=26.8 server=324b2cad1ab39d97 driver=d72c5b83b2cf6a55
+2026-12-05T12:22:29-08:00 end base-2 exit=0 server exit=0 load=7.49 6.68 5.66
+2026-12-05T12:24:04-08:00 start base-3 phases=warm:30:30000:5000,burst:90:300000:5000,recover:45:30000:5000,idle:15:0:0 load=1.96 5.00 5.15 mem_available_gib=26.8 server=324b2cad1ab39d97 driver=d72c5b83b2cf6a55
+2026-12-05T12:27:13-08:00 end base-3 exit=0 server exit=0 load=8.46 6.83 5.84
