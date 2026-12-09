@@ -1,0 +1,1129 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5e15790..dc8b71f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4103,6 +4103,7 @@ dependencies = [
+  "tracing",
+  "vraxelith-model",
+  "vraxelith-storage",
++ "vraxelith-wal",
+ ]
+ 
+ [[package]]
+@@ -4123,6 +4124,7 @@ dependencies = [
+  "hyper-util",
+  "opentelemetry-proto",
+  "parking_lot",
++ "pprof",
+  "prost",
+  "rcgen",
+  "reqwest",
+@@ -4142,6 +4144,7 @@ dependencies = [
+  "vraxelith-query",
+  "vraxelith-server",
+  "vraxelith-storage",
++ "vraxelith-wal",
+  "zstd 0.13.5",
+ ]
+ 
+@@ -4179,6 +4182,7 @@ dependencies = [
+  "bytes",
+  "crc32c",
+  "fail",
++ "libc",
+  "parking_lot",
+  "proptest",
+  "tempfile",
+diff --git a/crates/vraxelith-query/Cargo.toml b/crates/vraxelith-query/Cargo.toml
+index efef6d0..1bfd851 100644
+--- a/crates/vraxelith-query/Cargo.toml
++++ b/crates/vraxelith-query/Cargo.toml
+@@ -7,6 +7,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++vraxelith-wal = { path = "../vraxelith-wal" }
+ vraxelith-storage = { path = "../vraxelith-storage" }
+ vraxelith-model = { path = "../vraxelith-model" }
+ arrow.workspace = true
+diff --git a/crates/vraxelith-query/src/lib.rs b/crates/vraxelith-query/src/lib.rs
+index e33e841..ab3e83d 100644
+--- a/crates/vraxelith-query/src/lib.rs
++++ b/crates/vraxelith-query/src/lib.rs
+@@ -136,7 +136,9 @@ impl QueryEngine {
+         vraxelith_storage::validate_tenant(tenant)
+             .map_err(|e| QueryError::Invalid(e.to_string()))?;
+         let runtime = RuntimeEnvBuilder::new()
+-            .with_memory_pool(Arc::new(FairSpillPool::new(self.cfg.memory_limit_bytes)))
++            .with_memory_pool(Arc::new(diag_pool::DiagPool(Arc::new(FairSpillPool::new(
++                self.cfg.memory_limit_bytes,
++            )))))
+             .build_arc()?;
+         let segments = Arc::new(verified_store::VerifiedSegments::default());
+         let url = ObjectStoreUrl::parse(verified_store::URL)?;
+@@ -166,6 +168,7 @@ impl QueryEngine {
+             .clone()
+             .try_acquire_owned()
+             .map_err(|_| QueryError::Overloaded)?;
++        let _active = vraxelith_wal::diag::ActiveQuery::new();
+         let ctx = self.session(tenant)?;
+         let max_rows = self.cfg.max_result_rows;
+         let run = async {
+@@ -364,3 +367,56 @@ impl TableProvider for TelemetryTable {
+         UnionExec::try_new(inputs)
+     }
+ }
++
++/// DIAGNOSTIC ONLY: forwards to the session's pool and keeps a process-wide
++/// total of reserved bytes (`vraxelith_wal::diag::QUERY_POOL_RESERVED`).
++mod diag_pool {
++    use std::sync::Arc;
++    use std::sync::atomic::Ordering::Relaxed;
++
++    use datafusion::common::Result;
++    use datafusion::execution::memory_pool::{
++        MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
++    };
++    use vraxelith_wal::diag::QUERY_POOL_RESERVED as R;
++
++    #[derive(Debug)]
++    pub struct DiagPool(pub Arc<dyn MemoryPool>);
++
++    impl std::fmt::Display for DiagPool {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            write!(f, "DiagPool({})", self.0)
++        }
++    }
++
++    impl MemoryPool for DiagPool {
++        fn name(&self) -> &str {
++            self.0.name()
++        }
++        fn register(&self, c: &MemoryConsumer) {
++            self.0.register(c)
++        }
++        fn unregister(&self, c: &MemoryConsumer) {
++            self.0.unregister(c)
++        }
++        fn grow(&self, r: &MemoryReservation, n: usize) {
++            self.0.grow(r, n);
++            R.fetch_add(n as i64, Relaxed);
++        }
++        fn shrink(&self, r: &MemoryReservation, n: usize) {
++            self.0.shrink(r, n);
++            R.fetch_sub(n as i64, Relaxed);
++        }
++        fn try_grow(&self, r: &MemoryReservation, n: usize) -> Result<()> {
++            self.0.try_grow(r, n)?;
++            R.fetch_add(n as i64, Relaxed);
++            Ok(())
++        }
++        fn reserved(&self) -> usize {
++            self.0.reserved()
++        }
++        fn memory_limit(&self) -> MemoryLimit {
++            self.0.memory_limit()
++        }
++    }
++}
+diff --git a/crates/vraxelith-server/Cargo.toml b/crates/vraxelith-server/Cargo.toml
+index 0faa290..773ac1c 100644
+--- a/crates/vraxelith-server/Cargo.toml
++++ b/crates/vraxelith-server/Cargo.toml
+@@ -20,6 +20,8 @@ prost.workspace = true
+ tonic = { workspace = true, features = ["tls-ring"] }
+ tokio.workspace = true
+ bytes.workspace = true
++vraxelith-wal = { path = "../vraxelith-wal" }
++pprof = "0.15"
+ serde.workspace = true
+ serde_json.workspace = true
+ thiserror.workspace = true
+diff --git a/crates/vraxelith-server/src/http.rs b/crates/vraxelith-server/src/http.rs
+index 508fb9d..4826e0d 100644
+--- a/crates/vraxelith-server/src/http.rs
++++ b/crates/vraxelith-server/src/http.rs
+@@ -228,12 +228,18 @@ async fn otlp_ingest(
+     body: &Bytes,
+     signal: Signal,
+ ) -> Result<(u64, Option<String>), Response> {
++    use vraxelith_wal::diag as d;
+     let p = authorize(state, headers, Role::Ingest).map_err(IntoResponse::into_response)?;
+-    let raw = decode_body(headers, body, state.config.server.max_request_bytes)?;
++    let span = d::CpuSpan::start();
++    let raw = decode_body(headers, body, state.config.server.max_request_bytes);
++    span.stop(&d::CPU_HTTP_BODY);
++    let raw = raw?;
++    let _inflight = d::Inflight::new(raw.len());
+     let bad = |e: prost::DecodeError| {
+         error_response(StatusCode::BAD_REQUEST, format!("invalid protobuf: {e}"))
+     };
+-    let req = match signal {
++    let span = d::CpuSpan::start();
++    let req = (|| -> Result<OtlpRequest, Response> { Ok(match signal {
+         Signal::Logs => {
+             OtlpRequest::Logs(ExportLogsServiceRequest::decode(raw.as_slice()).map_err(bad)?)
+         }
+@@ -243,9 +249,18 @@ async fn otlp_ingest(
+         Signal::Metrics => {
+             OtlpRequest::Metrics(ExportMetricsServiceRequest::decode(raw.as_slice()).map_err(bad)?)
+         }
++    })})();
++    span.stop(&d::CPU_HTTP_DECODE);
++    let req = req?;
++    // Prototype arm: logs reuse the decompressed bytes in the WAL envelope.
++    // The current arm keeps `raw` alive until the handler returns, as today.
++    let (raw_for_wal, _raw_kept) = if signal == Signal::Logs && d::wal_raw() {
++        (Some(bytes::Bytes::from(raw)), None)
++    } else {
++        (None, Some(raw))
+     };
+     let o = state
+-        .ingest(&p, req, "http")
++        .ingest_with_raw(&p, req, raw_for_wal, "http")
+         .await
+         .map_err(IntoResponse::into_response)?;
+     Ok((o.rejected, o.first_error))
+diff --git a/crates/vraxelith-server/src/main.rs b/crates/vraxelith-server/src/main.rs
+index d38a2d5..d62cf32 100644
+--- a/crates/vraxelith-server/src/main.rs
++++ b/crates/vraxelith-server/src/main.rs
+@@ -6,6 +6,10 @@ use clap::{Parser, Subcommand};
+ use sha2::Digest;
+ use vraxelith_server::Config;
+ 
++// DIAGNOSTIC ONLY (bench-results/2026-12-05-ingest-profile).
++#[global_allocator]
++static ALLOC: vraxelith_wal::diag::CountingAlloc = vraxelith_wal::diag::CountingAlloc;
++
+ #[derive(Parser)]
+ #[command(
+     name = "vraxelith",
+@@ -100,7 +104,11 @@ fn main() -> anyhow::Result<()> {
+ }
+ 
+ async fn serve(cfg: Config) -> anyhow::Result<()> {
++    if std::env::var("VRAXELITH_DIAG_ALLOC").is_ok_and(|v| v == "1") {
++        vraxelith_wal::diag::ALLOC_ON.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
+     let handle = vraxelith_server::start(cfg).await?;
++    diag::spawn_marks(handle.state.engine.clone())?;
+     tracing::info!(recovery = ?handle.recovery, "recovery complete");
+     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+     tokio::select! {
+@@ -109,3 +117,263 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
+     }
+     handle.shutdown().await
+ }
++
++/// DIAGNOSTIC ONLY: window snapshots on SIGUSR1 (start) and SIGUSR2 (end),
++/// written as JSON lines to `VRAXELITH_DIAG_OUT`; with
++/// `VRAXELITH_DIAG_PROFILE_HZ`, a pprof profile of the same window written
++/// as folded stacks to `VRAXELITH_DIAG_PROFILE_OUT`.
++mod diag {
++    use std::fmt::Write as _;
++    use std::io::Write as _;
++    use std::sync::Arc;
++    use std::sync::atomic::Ordering::Relaxed;
++    use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++    use serde_json::{Map, Value, json};
++    use tokio::signal::unix::{SignalKind, signal};
++    use vraxelith_storage::Engine;
++    use vraxelith_wal::diag as d;
++
++    fn threads() -> Value {
++        let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
++        if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
++            for e in rd.flatten() {
++                let Ok(st) = std::fs::read_to_string(e.path().join("stat")) else {
++                    continue;
++                };
++                let (Some(a), Some(b)) = (st.find('('), st.rfind(')')) else {
++                    continue;
++                };
++                let comm = st[a + 1..b].to_string();
++                let f: Vec<&str> = st[b + 2..].split(' ').collect();
++                let (u, s) = (
++                    f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0u64),
++                    f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0u64),
++                );
++                let x = by.entry(comm).or_default();
++                x.0 += u;
++                x.1 += s;
++            }
++        }
++        json!(by
++            .into_iter()
++            .map(|(k, (u, s))| (k, json!({"utime_ticks": u, "stime_ticks": s})))
++            .collect::<Map<_, _>>())
++    }
++
++    fn timers() -> Value {
++        let mut m = Map::new();
++        for t in d::TIMERS.iter() {
++            let b: Map<String, Value> = t
++                .buckets
++                .iter()
++                .enumerate()
++                .filter_map(|(i, c)| {
++                    let c = c.load(Relaxed);
++                    (c > 0).then(|| (i.to_string(), json!(c)))
++                })
++                .collect();
++            m.insert(
++                t.name.to_string(),
++                json!({"count": t.count.load(Relaxed), "sum": t.sum.load(Relaxed),
++                       "max": t.max.load(Relaxed), "buckets": b}),
++            );
++        }
++        Value::Object(m)
++    }
++
++    fn per_signal(a: &[std::sync::atomic::AtomicU64; 3]) -> Value {
++        json!({"logs": a[0].load(Relaxed), "traces": a[1].load(Relaxed), "metrics": a[2].load(Relaxed)})
++    }
++
++    fn rss_kib() -> u64 {
++        std::fs::read_to_string("/proc/self/status")
++            .ok()
++            .and_then(|s| {
++                s.lines()
++                    .find(|l| l.starts_with("VmRSS:"))
++                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
++            })
++            .unwrap_or(0)
++    }
++
++    fn snapshot(label: &str, engine: Option<&Engine>, t0: Instant) -> Value {
++        let (allocs, bytes, frees, reallocs) = d::alloc_totals();
++        json!({
++            "label": label,
++            "t_s": t0.elapsed().as_secs_f64(),
++            "unix_s": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
++            "process_cpu_ns": d::process_cpu_ns(),
++            "clk_tck": d::clk_tck(),
++            "threads": threads(),
++            "timers": timers(),
++            "accepted_requests": per_signal(&d::ACCEPTED_REQUESTS),
++            "accepted_rows": per_signal(&d::ACCEPTED_ROWS),
++            "rejected_rows_ok": per_signal(&d::REJECTED_ROWS_OK),
++            "wal_payload_bytes": per_signal(&d::WAL_PAYLOAD_BYTES),
++            "alloc": {"on": d::ALLOC_ON.load(Relaxed), "calls": allocs, "bytes": bytes,
++                      "frees": frees, "reallocs": reallocs},
++            "rss_kib": rss_kib(),
++            "wal_raw": d::wal_raw(),
++            "engine": engine
++                .and_then(|e| serde_json::to_value(e.stats()).ok())
++                .unwrap_or(Value::Null),
++        })
++    }
++
++    enum Prof {
++        Start,
++        Stop,
++    }
++
++    fn write_folded(report: &pprof::Report, path: &str) -> std::io::Result<()> {
++        let mut out = String::new();
++        for (frames, count) in &report.data {
++            out.push_str(&frames.thread_name);
++            for frame in frames.frames.iter().rev() {
++                for symbol in frame.iter().rev() {
++                    let _ = write!(out, ";{}", symbol.name().replace(';', ":"));
++                }
++            }
++            let _ = writeln!(out, " {count}");
++        }
++        std::fs::write(path, out)
++    }
++
++    /// Holds the engine weakly: a strong reference would keep the data
++    /// directory locked after shutdown.
++    fn status_kib(s: &str, key: &str) -> u64 {
++        s.lines()
++            .find(|l| l.starts_with(key))
++            .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
++            .unwrap_or(0)
++    }
++
++    /// One memory sample (`VRAXELITH_DIAG_SAMPLES`), every 250 ms.
++    fn sample(engine: Option<&Engine>, t0: Instant) -> Value {
++        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
++        let (arena, inuse, free, mmap) = d::mallinfo();
++        let (retained, retained_n) = vraxelith_storage::diag_snapshot_retained();
++        let eng = engine.map(|e| {
++            let st = e.stats();
++            json!({
++                "memtable_bytes": st.memtable_bytes,
++                "memtable_by_tenant": e.diag_mem_by_tenant(),
++                "maintenance_reserved_bytes": st.maintenance_reserved_bytes,
++                "wal_inflight_bytes": e.diag_wal_inflight_bytes(),
++                "flushes": st.flushes, "compactions": st.compactions,
++                "backpressure_rejections": st.backpressure_rejections,
++                "malloc_trims": st.malloc_trims, "segments": st.segments,
++                "ingested_rows": st.ingested_rows,
++            })
++        });
++        json!({
++            "t_s": t0.elapsed().as_secs_f64(),
++            "unix_s": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
++            "process_cpu_ns": d::process_cpu_ns(),
++            "rss_kib": status_kib(&status, "VmRSS:"),
++            "rss_anon_kib": status_kib(&status, "RssAnon:"),
++            "rss_file_kib": status_kib(&status, "RssFile:"),
++            "live_heap_bytes": d::live_heap_bytes(),
++            "malloc_arena_bytes": arena, "malloc_inuse_bytes": inuse,
++            "malloc_free_bytes": free, "malloc_mmap_bytes": mmap,
++            "snapshot_retained_bytes": retained, "snapshot_retained_memtables": retained_n,
++            "query_pool_reserved_bytes": d::QUERY_POOL_RESERVED.load(Relaxed),
++            "active_queries": d::ACTIVE_QUERIES.load(Relaxed),
++            "ingest_inflight_requests": d::INGEST_INFLIGHT_REQUESTS.load(Relaxed),
++            "ingest_inflight_body_bytes": d::INGEST_INFLIGHT_BODY_BYTES.load(Relaxed),
++            "engine": eng,
++        })
++    }
++
++    fn spawn_sampler(engine: std::sync::Weak<Engine>) -> anyhow::Result<()> {
++        let Ok(path) = std::env::var("VRAXELITH_DIAG_SAMPLES") else {
++            return Ok(());
++        };
++        let t0 = Instant::now();
++        std::thread::Builder::new()
++            .name("diag-sampler".into())
++            .spawn(move || {
++                let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
++                else {
++                    return;
++                };
++                loop {
++                    let e = engine.upgrade();
++                    let line = sample(e.as_deref(), t0);
++                    drop(e);
++                    let _ = writeln!(f, "{line}");
++                    std::thread::sleep(std::time::Duration::from_millis(250));
++                }
++            })?;
++        Ok(())
++    }
++
++    pub fn spawn_marks(engine: Arc<Engine>) -> anyhow::Result<()> {
++        let engine = Arc::downgrade(&engine);
++        spawn_sampler(engine.clone())?;
++        let Ok(out) = std::env::var("VRAXELITH_DIAG_OUT") else {
++            return Ok(());
++        };
++        let hz: i32 = std::env::var("VRAXELITH_DIAG_PROFILE_HZ")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0);
++        let prof_out = std::env::var("VRAXELITH_DIAG_PROFILE_OUT").unwrap_or_default();
++        let (ptx, prx) = std::sync::mpsc::channel::<Prof>();
++        if hz > 0 {
++            std::thread::Builder::new()
++                .name("diag-profiler".into())
++                .spawn(move || {
++                    let mut guard = None;
++                    while let Ok(m) = prx.recv() {
++                        match m {
++                            Prof::Start => {
++                                guard = pprof::ProfilerGuardBuilder::default()
++                                    .frequency(hz)
++                                    .build()
++                                    .ok()
++                            }
++                            Prof::Stop => {
++                                if let Some(g) = guard.take()
++                                    && let Ok(r) = g.report().build()
++                                {
++                                    let _ = write_folded(&r, &prof_out);
++                                }
++                            }
++                        }
++                    }
++                })?;
++        }
++        let mut usr1 = signal(SignalKind::user_defined1())?;
++        let mut usr2 = signal(SignalKind::user_defined2())?;
++        let t0 = Instant::now();
++        tokio::spawn(async move {
++            let emit = |label: &str| {
++                let e = engine.upgrade();
++                let line = snapshot(label, e.as_deref(), t0);
++                drop(e);
++                if let Ok(mut f) = std::fs::OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(&out)
++                {
++                    let _ = writeln!(f, "{line}");
++                }
++            };
++            loop {
++                tokio::select! {
++                    _ = usr1.recv() => {
++                        emit("start");
++                        let _ = ptx.send(Prof::Start);
++                    }
++                    _ = usr2.recv() => {
++                        let _ = ptx.send(Prof::Stop);
++                        emit("end");
++                    }
++                }
++            }
++        });
++        Ok(())
++    }
++}
+diff --git a/crates/vraxelith-server/src/state.rs b/crates/vraxelith-server/src/state.rs
+index 5692c53..934f4b8 100644
+--- a/crates/vraxelith-server/src/state.rs
++++ b/crates/vraxelith-server/src/state.rs
+@@ -72,10 +72,21 @@ impl AppState {
+         p: &Principal,
+         req: OtlpRequest,
+         transport: &'static str,
++    ) -> Result<IngestOutcome, ApiError> {
++        self.ingest_with_raw(p, req, None, transport).await
++    }
++
++    /// DIAGNOSTIC ONLY: see `Engine::ingest_with_raw`.
++    pub async fn ingest_with_raw(
++        &self,
++        p: &Principal,
++        req: OtlpRequest,
++        raw: Option<bytes::Bytes>,
++        transport: &'static str,
+     ) -> Result<IngestOutcome, ApiError> {
+         let signal = req.signal();
+         let started = Instant::now();
+-        let r = self.engine.ingest(&p.tenant, req).await;
++        let r = self.engine.ingest_with_raw(&p.tenant, req, raw).await;
+         let code = match &r {
+             Ok(_) => "ok",
+             Err(e) if e.is_retryable() => "unavailable",
+diff --git a/crates/vraxelith-storage/src/engine.rs b/crates/vraxelith-storage/src/engine.rs
+index 6212e77..ea8bd63 100644
+--- a/crates/vraxelith-storage/src/engine.rs
++++ b/crates/vraxelith-storage/src/engine.rs
+@@ -1033,11 +1033,26 @@ impl Engine {
+     /// Validate, persist, and buffer one OTLP request. Returns once accepted
+     /// rows satisfy the WAL durability policy.
+     pub async fn ingest(&self, tenant: &str, req: OtlpRequest) -> Result<IngestOutcome> {
++        self.ingest_with_raw(tenant, req, None).await
++    }
++
++    /// DIAGNOSTIC ONLY: `raw` (the request's original bytes) replaces
++    /// `req.encode()` in the WAL payload (HTTP WAL-bytes A/B prototype).
++    pub async fn ingest_with_raw(
++        &self,
++        tenant: &str,
++        req: OtlpRequest,
++        raw: Option<Bytes>,
++    ) -> Result<IngestOutcome> {
++        use vraxelith_wal::diag as d;
+         validate_tenant(tenant)?;
+         self.check_writable()?;
+         let signal = req.signal();
+         let ingest_ns = now_ns();
+-        let conv = req.convert(ingest_ns)?;
++        let span = d::CpuSpan::start();
++        let conv = req.convert(ingest_ns);
++        span.stop(&d::CPU_CONVERT);
++        let conv = conv?;
+         self.counters
+             .ingest_requests
+             .fetch_add(1, Ordering::Relaxed);
+@@ -1060,13 +1075,24 @@ impl Engine {
+         // Tests: hold concurrent requests here, after the early check.
+         #[cfg(feature = "failpoints")]
+         fail::fail_point!("ingest-after-early-admission");
++        let request = match raw {
++            Some(b) => b,
++            None => {
++                let span = d::CpuSpan::start();
++                let b = req.encode();
++                span.stop(&d::CPU_WAL_REENCODE);
++                b
++            }
++        };
++        let span = d::CpuSpan::start();
+         let payload = IngestPayload {
+             signal,
+             tenant: tenant.to_string(),
+             ingest_ns,
+-            request: req.encode(),
++            request,
+         }
+         .encode();
++        span.stop(&d::CPU_WAL_ENVELOPE);
+         if payload.len() > self.cfg.max_record_bytes {
+             return Err(Error::InvalidArgument(format!(
+                 "encoded request of {} bytes exceeds the {} byte limit",
+@@ -1075,8 +1101,11 @@ impl Engine {
+             )));
+         }
+         let payload_len = payload.len() as u64;
++        let t_wait = std::time::Instant::now();
+         let pending = {
+             let _order = self.ingest_order.lock().await;
++            d::ORDER_WAIT.since(t_wait);
++            let t_hold = std::time::Instant::now();
+             self.check_writable()?;
+             // Final admission. Memtable inserts happen only under this lock,
+             // so buffered bytes cannot grow between this check and the insert
+@@ -1095,12 +1124,24 @@ impl Engine {
+             if self.insert_mem(StreamKey::new(tenant, signal), pending.seq(), conv.batch) {
+                 self.flush_needed.notify_one();
+             }
++            d::ORDER_HOLD.since(t_hold);
+             pending
+         };
++        let t_commit = std::time::Instant::now();
+         let seq = pending
+             .wait()
+             .await
+             .map_err(|e| self.set_fatal(format!("WAL commit failed: {e}")))?;
++        d::COMMIT_WAIT.since(t_commit);
++        let k = (signal.as_u8() as usize).saturating_sub(1).min(2);
++        d::ACCEPTED_REQUESTS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        d::ACCEPTED_ROWS[k].fetch_add(outcome.accepted, std::sync::atomic::Ordering::Relaxed);
++        d::REJECTED_ROWS_OK[k].fetch_add(outcome.rejected, std::sync::atomic::Ordering::Relaxed);
++        d::WAL_PAYLOAD_BYTES[k].fetch_add(payload_len, std::sync::atomic::Ordering::Relaxed);
++        // Timed where the request is dropped today: when ingest returns.
++        let span = d::CpuSpan::start();
++        drop(req);
++        span.stop(&d::CPU_REQUEST_DROP);
+         self.counters
+             .ingested_rows
+             .fetch_add(outcome.accepted, Ordering::Relaxed);
+@@ -1111,6 +1152,22 @@ impl Engine {
+         Ok(outcome)
+     }
+ 
++    /// DIAGNOSTIC ONLY: accounted memtable bytes (active + frozen) per tenant.
++    pub fn diag_mem_by_tenant(&self) -> BTreeMap<String, u64> {
++        let st = self.state.read();
++        let mut out = BTreeMap::new();
++        for (k, sm) in st.mem.iter() {
++            let b = sm.active.bytes + sm.frozen.iter().map(|m| m.bytes).sum::<usize>();
++            *out.entry(k.tenant.clone()).or_insert(0u64) += b as u64;
++        }
++        out
++    }
++
++    /// DIAGNOSTIC ONLY: WAL payload bytes submitted but not yet written.
++    pub fn diag_wal_inflight_bytes(&self) -> u64 {
++        self.wal.diag_inflight_bytes()
++    }
++
+     /// Streams known to the engine for a tenant.
+     pub fn streams(&self, tenant: &str) -> Vec<StreamKey> {
+         let st = self.state.read();
+@@ -1464,6 +1521,7 @@ impl Engine {
+             }
+             st.mem_bytes -= mt.bytes;
+         }
++        diag_offer_flushed(mt);
+         self.counters.flushes.fetch_add(1, Ordering::Relaxed);
+         self.counters
+             .flushed_rows
+@@ -4052,3 +4110,47 @@ mod tests {
+         assert_eq!(rows(&engine, &key), expected);
+     }
+ }
++
++// --- DIAGNOSTIC ONLY: memtable bytes still referenced after their flush ---
++
++static GRAVEYARD: parking_lot::Mutex<Vec<Arc<Memtable>>> = parking_lot::Mutex::new(Vec::new());
++
++/// Arrow bytes of `mt`'s columns that something other than `mt` still
++/// references: a column whose `Arc` is shared (a cloned `RecordBatch`, as
++/// in a query snapshot) or whose buffers are shared (a slice).
++fn shared_bytes(mt: &Memtable) -> u64 {
++    fn buffers_shared(d: &arrow::array::ArrayData) -> bool {
++        // `to_data` adds one reference to every buffer in the tree.
++        d.buffers().iter().any(|b| b.strong_count() > 2)
++            || d.nulls().is_some_and(|n| n.buffer().strong_count() > 2)
++            || d.child_data().iter().any(buffers_shared)
++    }
++    let mut n = 0u64;
++    for (_, b) in &mt.entries {
++        for col in b.columns() {
++            if Arc::strong_count(col) > 1 || buffers_shared(&col.to_data()) {
++                n += col.get_array_memory_size() as u64;
++            }
++        }
++    }
++    n
++}
++
++fn diag_offer_flushed(mt: Arc<Memtable>) {
++    if Arc::strong_count(&mt) == 1 && shared_bytes(&mt) > 0 {
++        GRAVEYARD.lock().push(mt);
++    }
++}
++
++/// (bytes, memtables) of flushed memtables whose Arrow data is still
++/// referenced; entries no longer shared are dropped (freed) here.
++pub fn diag_snapshot_retained() -> (u64, usize) {
++    let mut g = GRAVEYARD.lock();
++    let mut total = 0;
++    g.retain(|mt| {
++        let s = shared_bytes(mt);
++        total += s;
++        s > 0
++    });
++    (total, g.len())
++}
+diff --git a/crates/vraxelith-storage/src/lib.rs b/crates/vraxelith-storage/src/lib.rs
+index 4b78014..7da17ee 100644
+--- a/crates/vraxelith-storage/src/lib.rs
++++ b/crates/vraxelith-storage/src/lib.rs
+@@ -28,6 +28,8 @@ pub use engine::{
+     StreamSnapshot, validate_tenant,
+ };
+ #[doc(hidden)]
++pub use engine::diag_snapshot_retained;
++#[doc(hidden)]
+ pub use engine::{MergePhase, merge_segment_files, merge_segment_files_in_memory};
+ pub use error::{Error, Result};
+ pub use manifest::{Manifest, SegmentMeta, StreamKey};
+diff --git a/crates/vraxelith-wal/Cargo.toml b/crates/vraxelith-wal/Cargo.toml
+index 5964210..7d8c3e6 100644
+--- a/crates/vraxelith-wal/Cargo.toml
++++ b/crates/vraxelith-wal/Cargo.toml
+@@ -13,6 +13,7 @@ thiserror.workspace = true
+ tokio.workspace = true
+ tracing.workspace = true
+ parking_lot.workspace = true
++libc = "0.2"
+ fail = { version = "0.5", optional = true }
+ 
+ [dev-dependencies]
+diff --git a/crates/vraxelith-wal/src/diag.rs b/crates/vraxelith-wal/src/diag.rs
+new file mode 100644
+index 0000000..db3a218
+--- /dev/null
++++ b/crates/vraxelith-wal/src/diag.rs
+@@ -0,0 +1,314 @@
++//! DIAGNOSTIC ONLY (bench-results/2026-12-05-ingest-profile): timers,
++//! counters and a counting global allocator for the ingest profile and the
++//! HTTP WAL-bytes A/B. Applied as a patch in a disposable build; not
++//! production code.
++//!
++//! Timers keep cumulative count, sum, max and a histogram with 4 buckets
++//! per power of two (about 19% resolution). Window values are differences
++//! between two snapshots taken by the server binary on SIGUSR1 / SIGUSR2.
++
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::cell::Cell;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
++use std::time::Instant;
++
++const SUB: usize = 4;
++pub const BUCKETS: usize = 64 * SUB;
++
++pub struct Timer {
++    pub name: &'static str,
++    pub count: AtomicU64,
++    pub sum: AtomicU64,
++    pub max: AtomicU64,
++    pub buckets: [AtomicU64; BUCKETS],
++}
++
++/// Bucket index of `v`; the bucket's upper bound is `bucket_upper(i)`.
++pub fn bucket(v: u64) -> usize {
++    if v < SUB as u64 {
++        return v as usize;
++    }
++    let p = 63 - v.leading_zeros() as usize;
++    let sub = ((v >> (p - 2)) & 3) as usize;
++    p * SUB + sub
++}
++
++/// Smallest value that falls in a later bucket than `i`.
++pub fn bucket_upper(i: usize) -> u64 {
++    if i < 2 * SUB {
++        return i as u64 + 1;
++    }
++    let (p, sub) = (i / SUB, (i % SUB) as u64);
++    (1u64 << p) + ((sub + 1) << (p - 2))
++}
++
++impl Timer {
++    pub const fn new(name: &'static str) -> Self {
++        Timer {
++            name,
++            count: AtomicU64::new(0),
++            sum: AtomicU64::new(0),
++            max: AtomicU64::new(0),
++            buckets: [const { AtomicU64::new(0) }; BUCKETS],
++        }
++    }
++
++    pub fn record(&self, v: u64) {
++        self.count.fetch_add(1, Relaxed);
++        self.sum.fetch_add(v, Relaxed);
++        self.max.fetch_max(v, Relaxed);
++        self.buckets[bucket(v)].fetch_add(1, Relaxed);
++    }
++
++    pub fn since(&self, t: Instant) {
++        self.record(t.elapsed().as_nanos() as u64);
++    }
++}
++
++pub fn thread_cpu_ns() -> u64 {
++    let mut t = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: valid out pointer; the clock id is supported on Linux.
++    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
++    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
++}
++
++/// Thread CPU spent in a synchronous section.
++pub struct CpuSpan(u64);
++
++impl CpuSpan {
++    pub fn start() -> Self {
++        CpuSpan(thread_cpu_ns())
++    }
++    pub fn stop(self, t: &Timer) {
++        t.record(thread_cpu_ns().saturating_sub(self.0));
++    }
++}
++
++// Elapsed (ns).
++pub static WAL_QUEUE_WAIT: Timer = Timer::new("wal_queue_wait");
++pub static WAL_WRITE: Timer = Timer::new("wal_write");
++pub static WAL_FDATASYNC: Timer = Timer::new("wal_fdatasync");
++pub static WAL_SYNC: Timer = Timer::new("wal_sync");
++pub static WAL_RECORD_COMMIT: Timer = Timer::new("wal_record_commit");
++pub static ORDER_WAIT: Timer = Timer::new("order_wait");
++pub static ORDER_HOLD: Timer = Timer::new("order_hold");
++pub static COMMIT_WAIT: Timer = Timer::new("commit_wait");
++// Values are records per batch, not ns.
++pub static WAL_BATCH_RECORDS: Timer = Timer::new("wal_batch_records");
++// Thread CPU (ns).
++pub static CPU_CONVERT: Timer = Timer::new("cpu_convert");
++pub static CPU_WAL_REENCODE: Timer = Timer::new("cpu_wal_reencode");
++pub static CPU_WAL_ENVELOPE: Timer = Timer::new("cpu_wal_envelope");
++pub static CPU_REQUEST_DROP: Timer = Timer::new("cpu_request_drop");
++pub static CPU_HTTP_BODY: Timer = Timer::new("cpu_http_body");
++pub static CPU_HTTP_DECODE: Timer = Timer::new("cpu_http_decode");
++
++pub static TIMERS: [&Timer; 15] = [
++    &WAL_QUEUE_WAIT,
++    &WAL_WRITE,
++    &WAL_FDATASYNC,
++    &WAL_SYNC,
++    &WAL_RECORD_COMMIT,
++    &ORDER_WAIT,
++    &ORDER_HOLD,
++    &COMMIT_WAIT,
++    &WAL_BATCH_RECORDS,
++    &CPU_CONVERT,
++    &CPU_WAL_REENCODE,
++    &CPU_WAL_ENVELOPE,
++    &CPU_REQUEST_DROP,
++    &CPU_HTTP_BODY,
++    &CPU_HTTP_DECODE,
++];
++
++/// Per signal (index = WAL record kind - 1: logs, traces, metrics).
++pub static ACCEPTED_REQUESTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++pub static ACCEPTED_ROWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++pub static REJECTED_ROWS_OK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++pub static WAL_PAYLOAD_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// `VRAXELITH_DIAG_WAL_RAW=1`: OTLP/HTTP logs reuse their decompressed
++/// bytes in the WAL envelope (prototype arm).
++pub fn wal_raw() -> bool {
++    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *V.get_or_init(|| std::env::var("VRAXELITH_DIAG_WAL_RAW").is_ok_and(|v| v == "1"))
++}
++
++// --- Counting allocator -------------------------------------------------
++
++/// On from process start in this build, so live = allocated - freed.
++pub static ALLOC_ON: AtomicBool = AtomicBool::new(true);
++const SHARDS: usize = 64;
++
++#[repr(align(64))]
++struct Shard {
++    allocs: AtomicU64,
++    bytes: AtomicU64,
++    frees: AtomicU64,
++    reallocs: AtomicU64,
++    freed_bytes: AtomicU64,
++}
++
++static SHARD: [Shard; SHARDS] = [const {
++    Shard {
++        allocs: AtomicU64::new(0),
++        bytes: AtomicU64::new(0),
++        frees: AtomicU64::new(0),
++        reallocs: AtomicU64::new(0),
++        freed_bytes: AtomicU64::new(0),
++    }
++}; SHARDS];
++static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
++
++thread_local! {
++    // Const-initialized and without Drop: usable at any point of a
++    // thread's life, including from the allocator.
++    static SHARD_IX: Cell<usize> = const { Cell::new(usize::MAX) };
++}
++
++fn shard() -> &'static Shard {
++    let i = SHARD_IX
++        .try_with(|c| {
++            let mut i = c.get();
++            if i == usize::MAX {
++                i = NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS;
++                c.set(i);
++            }
++            i
++        })
++        .unwrap_or(0);
++    &SHARD[i]
++}
++
++/// Counts allocation calls and requested bytes while `ALLOC_ON` is set.
++pub struct CountingAlloc;
++
++// SAFETY: forwards every call to `System` unchanged; only counts.
++unsafe impl GlobalAlloc for CountingAlloc {
++    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
++        if ALLOC_ON.load(Relaxed) {
++            let s = shard();
++            s.allocs.fetch_add(1, Relaxed);
++            s.bytes.fetch_add(l.size() as u64, Relaxed);
++        }
++        unsafe { System.alloc(l) }
++    }
++    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
++        if ALLOC_ON.load(Relaxed) {
++            let s = shard();
++            s.allocs.fetch_add(1, Relaxed);
++            s.bytes.fetch_add(l.size() as u64, Relaxed);
++        }
++        unsafe { System.alloc_zeroed(l) }
++    }
++    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
++        if ALLOC_ON.load(Relaxed) {
++            let s = shard();
++            s.frees.fetch_add(1, Relaxed);
++            s.freed_bytes.fetch_add(l.size() as u64, Relaxed);
++        }
++        unsafe { System.dealloc(p, l) }
++    }
++    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
++        if ALLOC_ON.load(Relaxed) {
++            let s = shard();
++            s.reallocs.fetch_add(1, Relaxed);
++            s.bytes.fetch_add(new as u64, Relaxed);
++            s.freed_bytes.fetch_add(l.size() as u64, Relaxed);
++        }
++        unsafe { System.realloc(p, l, new) }
++    }
++}
++
++/// (allocation calls, requested bytes incl. realloc growth, frees, reallocs)
++pub fn alloc_totals() -> (u64, u64, u64, u64) {
++    SHARD.iter().fold((0, 0, 0, 0), |(a, b, f, r), s| {
++        (
++            a + s.allocs.load(Relaxed),
++            b + s.bytes.load(Relaxed),
++            f + s.frees.load(Relaxed),
++            r + s.reallocs.load(Relaxed),
++        )
++    })
++}
++
++/// Process CPU (user + system) from `getrusage(RUSAGE_SELF)`, in ns.
++pub fn process_cpu_ns() -> u64 {
++    // SAFETY: zeroed rusage is a valid out value.
++    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
++    // SAFETY: valid out pointer.
++    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
++    let tv = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
++    tv(r.ru_utime) + tv(r.ru_stime)
++}
++
++/// Clock ticks per second (units of `/proc/*/stat` utime and stime).
++pub fn clk_tck() -> i64 {
++    // SAFETY: sysconf has no preconditions.
++    unsafe { libc::sysconf(libc::_SC_CLK_TCK) }
++}
++
++/// Live heap: bytes allocated minus bytes freed through the global
++/// allocator since process start (requested sizes, not allocator
++/// overhead).
++pub fn live_heap_bytes() -> i64 {
++    SHARD.iter().fold(0i64, |a, s| {
++        a + s.bytes.load(Relaxed) as i64 - s.freed_bytes.load(Relaxed) as i64
++    })
++}
++
++/// glibc `mallinfo2`: (arena, in use, free in arenas, mmapped), bytes.
++pub fn mallinfo() -> (u64, u64, u64, u64) {
++    // SAFETY: mallinfo2 has no preconditions.
++    let m = unsafe { libc::mallinfo2() };
++    (m.arena as u64, m.uordblks as u64, m.fordblks as u64, m.hblkhd as u64)
++}
++
++pub static QUERY_POOL_RESERVED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
++pub static ACTIVE_QUERIES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
++pub static INGEST_INFLIGHT_REQUESTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
++pub static INGEST_INFLIGHT_BODY_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
++
++/// Counts one in-flight ingest request and its decompressed body bytes
++/// until dropped.
++pub struct Inflight(i64);
++
++impl Inflight {
++    pub fn new(body_bytes: usize) -> Self {
++        INGEST_INFLIGHT_REQUESTS.fetch_add(1, Relaxed);
++        INGEST_INFLIGHT_BODY_BYTES.fetch_add(body_bytes as i64, Relaxed);
++        Inflight(body_bytes as i64)
++    }
++}
++
++impl Drop for Inflight {
++    fn drop(&mut self) {
++        INGEST_INFLIGHT_REQUESTS.fetch_sub(1, Relaxed);
++        INGEST_INFLIGHT_BODY_BYTES.fetch_sub(self.0, Relaxed);
++    }
++}
++
++/// Counts one running query until dropped.
++pub struct ActiveQuery;
++
++impl ActiveQuery {
++    pub fn new() -> Self {
++        ACTIVE_QUERIES.fetch_add(1, Relaxed);
++        ActiveQuery
++    }
++}
++
++impl Default for ActiveQuery {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Drop for ActiveQuery {
++    fn drop(&mut self) {
++        ACTIVE_QUERIES.fetch_sub(1, Relaxed);
++    }
++}
+diff --git a/crates/vraxelith-wal/src/lib.rs b/crates/vraxelith-wal/src/lib.rs
+index 3fac4d7..5b95b02 100644
+--- a/crates/vraxelith-wal/src/lib.rs
++++ b/crates/vraxelith-wal/src/lib.rs
+@@ -76,6 +76,7 @@
+ //! existed (version 1 slots) makes recovery adopt the first surviving
+ //! segment once; a prefix lost before that cannot be detected.
+ 
++pub mod diag;
+ mod error;
+ pub mod format;
+ mod reader;
+@@ -196,6 +197,7 @@ enum Cmd {
+         payload: Bytes,
+         done: oneshot::Sender<Result<u64>>,
+         _permit: OwnedSemaphorePermit,
++        enqueued: Instant,
+     },
+     Sync {
+         done: oneshot::Sender<Result<u64>>,
+@@ -821,6 +823,7 @@ impl Wal {
+             payload,
+             done,
+             _permit: permit,
++            enqueued: Instant::now(),
+         })
+         .map_err(|_| WalError::Closed)?;
+         st.next_seq += 1;
+@@ -843,6 +846,11 @@ impl Wal {
+         rx.await.map_err(|_| WalError::Closed)?
+     }
+ 
++    /// DIAGNOSTIC ONLY: payload bytes submitted but not yet written.
++    pub fn diag_inflight_bytes(&self) -> u64 {
++        (self.config.max_inflight_bytes - self.inflight.available_permits()) as u64
++    }
++
+     /// Highest sequence number satisfying the sync policy.
+     pub fn committed_seq(&self) -> u64 {
+         *self.shared.committed.borrow()
+@@ -1100,7 +1108,10 @@ impl Writer {
+     /// to its current end (see `watermark` for the ordering argument).
+     fn do_sync(&mut self) -> std::io::Result<()> {
+         failpoint!("wal-sync");
+-        self.file.sync_data()?;
++        let tf = Instant::now();
++        let r = self.file.sync_data();
++        diag::WAL_FDATASYNC.since(tf);
++        r?;
+         let base = *self.shared.segments.lock().last().expect("active segment");
+         self.watermark.store(&Watermark {
+             segment_base: base,
+@@ -1195,6 +1206,17 @@ impl Writer {
+             Self::fail_batch(batch, || WalError::Poisoned(msg.clone()));
+             return;
+         }
++        let batch_start = Instant::now();
++        let mut n_appends = 0u64;
++        for c in batch.iter() {
++            if let Cmd::Append { enqueued, .. } = c {
++                diag::WAL_QUEUE_WAIT.record(batch_start.duration_since(*enqueued).as_nanos() as u64);
++                n_appends += 1;
++            }
++        }
++        if n_appends > 0 {
++            diag::WAL_BATCH_RECORDS.record(n_appends);
++        }
+         self.buf.clear();
+         let mut want_sync = force_sync || self.sync == SyncPolicy::Always;
+         let mut last = self.written_seq;
+@@ -1213,7 +1235,10 @@ impl Writer {
+             }
+         }
+         if !self.buf.is_empty() {
+-            if let Err(e) = self.do_write() {
++            let tw = Instant::now();
++            let wr = self.do_write();
++            diag::WAL_WRITE.since(tw);
++            if let Err(e) = wr {
+                 let msg = format!("write to {} failed: {e}", self.active_path().display());
+                 self.shared.poison(msg.clone());
+                 Self::fail_batch(batch, || WalError::Poisoned(msg.clone()));
+@@ -1223,7 +1248,10 @@ impl Writer {
+             self.written_seq = last;
+         }
+         if want_sync && self.written_seq > self.synced_seq {
+-            if let Err(e) = self.do_sync() {
++            let ts = Instant::now();
++            let sr = self.do_sync();
++            diag::WAL_SYNC.since(ts);
++            if let Err(e) = sr {
+                 let msg = format!("fsync of {} failed: {e}", self.active_path().display());
+                 self.shared.poison(msg.clone());
+                 Self::fail_batch(batch, || WalError::Poisoned(msg.clone()));
+@@ -1239,7 +1267,10 @@ impl Writer {
+         self.publish_committed(committed);
+         for c in batch.drain(..) {
+             match c {
+-                Cmd::Append { seq, done, .. } => {
++                Cmd::Append {
++                    seq, done, enqueued, ..
++                } => {
++                    diag::WAL_RECORD_COMMIT.since(enqueued);
+                     let _ = done.send(Ok(seq));
+                 }
+                 Cmd::Sync { done } => {
