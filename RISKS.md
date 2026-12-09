@@ -282,6 +282,8 @@ Short form. Full description and mitigation for each risk are in
     5 min).
   - **Design for review:** per-tenant floors with pressure freezing
     (`docs/design/memory-budget.md`).
+    - Revision 2 adds one admission rule for every batch, demand
+      registration and expiry, and a testable progress condition.
 - **Mitigation / next step:** per-tenant memory accounting and token buckets
   under a process-wide budget (milestone 4, PLAN step 13; see R-28).
 
