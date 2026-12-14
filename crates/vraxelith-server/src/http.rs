@@ -473,6 +473,21 @@ async fn metrics(State(s): S, headers: HeaderMap) -> Response {
             }
         }
     }
+    let refusals = st.admission_refusals;
+    let _ = writeln!(
+        out,
+        "# TYPE vraxelith_engine_admission_refusals_total counter"
+    );
+    for (reason, count) in [
+        ("limit", refusals.limit),
+        ("share", refusals.share),
+        ("capacity", refusals.capacity),
+    ] {
+        let _ = writeln!(
+            out,
+            "vraxelith_engine_admission_refusals_total{{reason=\"{reason}\"}} {count}"
+        );
+    }
     let _ = writeln!(
         out,
         "# TYPE vraxelith_engine_fatal gauge\nvraxelith_engine_fatal {}",

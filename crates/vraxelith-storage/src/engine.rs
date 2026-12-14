@@ -21,6 +21,9 @@ use crate::manifest::{Manifest, SegmentMeta, StreamKey, create_dir_durable};
 use crate::payload::IngestPayload;
 use crate::segment::{self, SegmentOptions, TraceFilter};
 
+mod admission;
+pub use admission::AdmissionRefusals;
+
 const WAL_DIR: &str = "wal";
 const SEGMENTS_DIR: &str = "segments";
 
@@ -77,8 +80,13 @@ pub struct EngineConfig {
     pub memtable_flush_bytes: usize,
     /// Freeze a memtable once its oldest entry is this old. Bounds WAL size and replay time.
     pub memtable_max_age: Duration,
-    /// Reject ingestion (retryable) once buffered memtable bytes exceed this.
+    /// Global limit for active plus frozen memtables. A batch larger than
+    /// this can never fit; the client must split it.
     pub memtable_hard_limit_bytes: usize,
+    /// Default: one quarter of the global limit. Capped at limit / active tenants.
+    pub memtable_tenant_floor_bytes: Option<usize>,
+    pub tenant_active_window: Duration,
+    pub memtable_pressure_freeze_min_bytes: usize,
     pub partition_duration: Duration,
     pub segment: SegmentOptions,
     pub compaction: CompactionOptions,
@@ -100,6 +108,9 @@ impl EngineConfig {
             memtable_flush_bytes: 64 << 20,
             memtable_max_age: Duration::from_secs(300),
             memtable_hard_limit_bytes: 1 << 30,
+            memtable_tenant_floor_bytes: None,
+            tenant_active_window: Duration::from_secs(60),
+            memtable_pressure_freeze_min_bytes: 1 << 20,
             partition_duration: Duration::from_secs(3600),
             segment: SegmentOptions::default(),
             compaction: CompactionOptions::default(),
@@ -491,6 +502,7 @@ struct State {
     mem: HashMap<StreamKey, StreamMem>,
     segments: HashMap<StreamKey, Vec<Arc<SegmentHandle>>>,
     mem_bytes: usize,
+    admission: admission::Admission,
 }
 
 /// Point-in-time view of one stream for queries.
@@ -507,7 +519,6 @@ struct Counters {
     ingested_rows: AtomicU64,
     rejected_rows: AtomicU64,
     ingest_bytes: AtomicU64,
-    backpressure_rejections: AtomicU64,
     flushes: AtomicU64,
     flushed_rows: AtomicU64,
     flushed_bytes: AtomicU64,
@@ -531,6 +542,9 @@ pub struct EngineStats {
     pub rejected_rows: u64,
     pub ingest_bytes: u64,
     pub backpressure_rejections: u64,
+    pub admission_refusals: AdmissionRefusals,
+    pub admission_refusals_by_tenant: BTreeMap<String, AdmissionRefusals>,
+    pub memtable_pressure_freezes: u64,
     pub flushes: u64,
     pub flushed_rows: u64,
     pub flushed_bytes: u64,
@@ -809,6 +823,7 @@ impl Engine {
                 mem: HashMap::new(),
                 segments,
                 mem_bytes: 0,
+                admission: Default::default(),
             }),
             segment_ids: SegmentIds::new(&manifest),
             memory,
@@ -1000,6 +1015,7 @@ impl Engine {
     /// Insert into the active memtable; returns whether a flush should be triggered.
     fn insert_mem(&self, key: StreamKey, seq: u64, batch: RecordBatch) -> bool {
         let mut st = self.state.write();
+        let tenant = key.tenant.clone();
         let sm = st.mem.entry(key).or_default();
         let first = sm.active.is_empty();
         let added = sm.active.push(seq, batch);
@@ -1012,22 +1028,14 @@ impl Engine {
             sm.freeze();
         }
         st.mem_bytes += added;
+        st.admission.tenants.entry(tenant).or_default().bytes += added;
         freeze
     }
 
-    /// Whether `batch_bytes` more fit under `memtable_hard_limit_bytes`;
-    /// otherwise a retryable `ResourceExhausted` (and a flush is requested).
-    fn admit_to_memtables(&self, batch_bytes: usize) -> Result<()> {
-        if self.state.read().mem_bytes + batch_bytes <= self.cfg.memtable_hard_limit_bytes {
-            return Ok(());
-        }
-        self.counters
-            .backpressure_rejections
-            .fetch_add(1, Ordering::Relaxed);
-        self.flush_needed.notify_one();
-        Err(Error::ResourceExhausted(
-            "memtable memory budget exceeded; retry later".into(),
-        ))
+    fn admit_to_memtables(&self, tenant: &str, batch_bytes: usize) -> Result<()> {
+        self.state
+            .write()
+            .check_admission(tenant, batch_bytes, &self.cfg, &self.flush_needed)
     }
 
     /// Validate, persist, and buffer one OTLP request. Returns once accepted
@@ -1056,7 +1064,14 @@ impl Engine {
         let batch_bytes = segment::batch_bytes(&conv.batch);
         // Early check: skip encoding a request that cannot fit now. The
         // decision is made again below, under the ingest-order lock.
-        self.admit_to_memtables(batch_bytes)?;
+        #[cfg(feature = "failpoints")]
+        fail::fail_point!("ingest-before-early-admission");
+        {
+            // Registration changes other tenants' headroom. It must not
+            // slip between a final grant and its WAL submit + insertion.
+            let _order = self.ingest_order.lock().await;
+            self.admit_to_memtables(tenant, batch_bytes)?;
+        }
         // Tests: hold concurrent requests here, after the early check.
         #[cfg(feature = "failpoints")]
         fail::fail_point!("ingest-after-early-admission");
@@ -1084,7 +1099,7 @@ impl Engine {
             // be admitted against the same room. A rejected request never
             // reaches the WAL. No engine state lock is held across the WAL
             // await.
-            self.admit_to_memtables(batch_bytes)?;
+            self.admit_to_memtables(tenant, batch_bytes)?;
             let pending = match self.wal.submit(signal.as_u8(), payload).await {
                 Ok(p) => p,
                 Err(e @ vraxelith_wal::WalError::RecordTooLarge { .. }) => {
@@ -1463,6 +1478,7 @@ impl Engine {
                 );
             }
             st.mem_bytes -= mt.bytes;
+            st.admission.tenants.get_mut(&key.tenant).unwrap().bytes -= mt.bytes;
         }
         self.counters.flushes.fetch_add(1, Ordering::Relaxed);
         self.counters
@@ -2169,7 +2185,7 @@ impl Engine {
     /// read guard, released before anything else is read.
     pub fn stats(&self) -> EngineStats {
         let c = &self.counters;
-        let (mem_bytes, n, bytes, rows) = {
+        let (mem_bytes, n, bytes, rows, refusals, by_tenant, freezes) = {
             let st = self.state.read();
             let (mut n, mut bytes, mut rows) = (0u64, 0u64, 0u64);
             for s in st.segments.values().flatten() {
@@ -2177,7 +2193,15 @@ impl Engine {
                 bytes += s.meta.file_bytes;
                 rows += s.meta.rows;
             }
-            (st.mem_bytes as u64, n, bytes, rows)
+            (
+                st.mem_bytes as u64,
+                n,
+                bytes,
+                rows,
+                st.admission.refusals,
+                st.admission.by_tenant.clone(),
+                st.admission.freezes,
+            )
         };
         #[cfg(feature = "failpoints")]
         fail::fail_point!("stats-after-state");
@@ -2187,7 +2211,10 @@ impl Engine {
             ingested_rows: c.ingested_rows.load(Ordering::Relaxed),
             rejected_rows: c.rejected_rows.load(Ordering::Relaxed),
             ingest_bytes: c.ingest_bytes.load(Ordering::Relaxed),
-            backpressure_rejections: c.backpressure_rejections.load(Ordering::Relaxed),
+            backpressure_rejections: refusals.share + refusals.capacity,
+            admission_refusals: refusals,
+            admission_refusals_by_tenant: by_tenant,
+            memtable_pressure_freezes: freezes,
             flushes: c.flushes.load(Ordering::Relaxed),
             flushed_rows: c.flushed_rows.load(Ordering::Relaxed),
             flushed_bytes: c.flushed_bytes.load(Ordering::Relaxed),

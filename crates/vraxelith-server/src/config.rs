@@ -132,6 +132,9 @@ pub struct StorageSection {
     pub memtable_flush_bytes: usize,
     pub memtable_max_age: String,
     pub memtable_hard_limit_bytes: usize,
+    pub memtable_tenant_floor_bytes: Option<usize>,
+    pub tenant_active_window: String,
+    pub memtable_pressure_freeze_min_bytes: usize,
     pub partition_duration: String,
     pub zstd_level: i32,
     pub compaction: bool,
@@ -161,6 +164,9 @@ impl Default for StorageSection {
             memtable_flush_bytes: e.memtable_flush_bytes,
             memtable_max_age: "5m".into(),
             memtable_hard_limit_bytes: e.memtable_hard_limit_bytes,
+            memtable_tenant_floor_bytes: e.memtable_tenant_floor_bytes,
+            tenant_active_window: "60s".into(),
+            memtable_pressure_freeze_min_bytes: e.memtable_pressure_freeze_min_bytes,
             partition_duration: "1h".into(),
             zstd_level: e.segment.zstd_level,
             compaction: true,
@@ -344,6 +350,9 @@ impl Config {
         e.memtable_flush_bytes = s.memtable_flush_bytes;
         e.memtable_max_age = d(&s.memtable_max_age)?;
         e.memtable_hard_limit_bytes = s.memtable_hard_limit_bytes;
+        e.memtable_tenant_floor_bytes = s.memtable_tenant_floor_bytes;
+        e.tenant_active_window = d(&s.tenant_active_window)?;
+        e.memtable_pressure_freeze_min_bytes = s.memtable_pressure_freeze_min_bytes;
         e.partition_duration = d(&s.partition_duration)?;
         e.segment.zstd_level = s.zstd_level;
         e.compaction.enabled = s.compaction;

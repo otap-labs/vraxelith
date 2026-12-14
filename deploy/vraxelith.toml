@@ -40,6 +40,9 @@ wal_sync = "always"                 # "always" = fsync before ack; "interval" = 
 memtable_flush_bytes = 67108864
 memtable_max_age = "5m"
 memtable_hard_limit_bytes = 1073741824
+# memtable_tenant_floor_bytes = 268435456  # omitted: hard limit / 4; 0 disables floors
+tenant_active_window = "60s"
+memtable_pressure_freeze_min_bytes = 1048576
 partition_duration = "1h"
 zstd_level = 3
 compaction = true

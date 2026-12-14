@@ -1,7 +1,7 @@
 # Process-wide memory budget and per-tenant admission
 
-Milestone 4, PLAN step 13 (R-10, R-28). **Status: proposal for review,
-revision 2.**
+Milestone 4, PLAN step 13 (R-10, R-28). **Status: section 6 implemented;
+the process-wide budget and snapshot-held charges remain design work.**
 
 **Revision 2** (after review of PR #25) replaces section 6 with:
 - one admission rule for every batch;
@@ -12,8 +12,7 @@ revision 2.**
 - a decision table and deterministic scenarios.
 
 Sections 1-5 (the trace and the baseline) are unchanged.
-This change set adds evidence and this design; production behavior is
-unchanged.
+The baseline describes production behavior *before* per-tenant admission.
 
 Evidence: [`bench-results/2026-12-05-memory-baseline/`](../../bench-results/2026-12-05-memory-baseline/README.md).
 Base: `1a7eda9`.
@@ -266,8 +265,8 @@ pressure-driven freezing.**
 | Term | Meaning |
 |---|---|
 | `L` | `memtable_hard_limit_bytes` |
-| `F` | `memtable_tenant_floor_bytes` (provisional default `L / 4`) |
-| `W` | `tenant_active_window` (provisional default 60 s) |
+| `F` | `memtable_tenant_floor_bytes` (default `L / 4`) |
+| `W` | `tenant_active_window` (default 60 s) |
 | `b` | Accounted bytes of the request's accepted rows (`get_array_memory_size` of the converted batch), known after conversion |
 | `m_u` | Tenant `u`'s accounted memtable bytes: active plus frozen, all signals. Maintained with `mem_bytes` under the same state lock |
 | `M` | The sum of `m_u` over all tenants (today's `mem_bytes`) |
@@ -343,8 +342,7 @@ every further batch from A would be refused. A would have lost its
 **When B's batch can be admitted.** Only when B is alone, after A's
 demand has expired with `m_A = 0`. While A stays active, no flush can
 make the batch fit. A client that keeps retrying it gets 503 until A
-leaves or the client's retry budget ends (6.7 and question 3 in
-section 8).
+leaves or the client's retry budget ends (6.7).
 
 A smaller batch from B fits now. For an 8 MiB batch, `n = 2`, `H_B = 12`
 and `4 + 8 + 12 = 24 <= 64`, so it is admitted and B registers demand.
@@ -562,12 +560,12 @@ Operators who expect more concurrently active tenants should lower
 | 3 | `M + b + H_t > L` | Refuse for capacity | **Yes** | **Yes**: credit frozen data first, then the largest eligible, then below the minimum, until `s` | 503 + `Retry-After` / `UNAVAILABLE` |
 | 4 | Otherwise | Admit | Yes | No | 200 (+ partial success when rows were rejected) |
 
-### 6.9 Configuration (provisional defaults)
+### 6.9 Configuration
 
 | Key | Default | Meaning |
 |---|---|---|
-| `storage.memtable_tenant_floor_bytes` | `memtable_hard_limit_bytes / 4` (provisional) | `F`, capped at `L / n`. `0` disables floors: the rule reduces to today's global check, plus check 1 |
-| `storage.tenant_active_window` | `60s` (provisional) | `W` |
+| `storage.memtable_tenant_floor_bytes` | `memtable_hard_limit_bytes / 4` | `F`, capped at `L / n`. `0` disables floors, not the global check or pressure freezing |
+| `storage.tenant_active_window` | `60s` | `W` |
 | `storage.memtable_pressure_freeze_min_bytes` | 1 MiB | Orders freeze candidates (6.4); never blocks progress |
 
 ### 6.10 Deterministic test scenarios
@@ -576,8 +574,8 @@ Operators who expect more concurrently active tenants should lower
 - `L` = 64 MiB; `memtable_flush_bytes` = 64 MiB, so nothing becomes due
   by size; `F` = 16 MiB.
 - No background workers; flushes are explicit `flush(false)` calls.
-- **Test clock.** Demand expiry uses an injected clock that the test
-  advances; this is an `EngineConfig` hook for tests.
+- **Test clock.** Demand expiry uses Tokio's monotonic clock, which the
+  test can pause and advance without sleeping.
 - **Making batches.** Batches of a chosen size are made from 500-record
   logs requests. A `b` that is not a multiple of a request uses a
   synthetic batch with known `get_array_memory_size`.
@@ -631,23 +629,10 @@ It does not:
    Report live versus RSS on `/metrics`. Per-tenant token buckets
    (R-10) build on the per-tenant accounting of step 1.
 
-## 8. Open questions for review
+## 8. Implementation decisions
 
-1. **Floor default.** `L / 4` is provisional. Should floors be per-tenant
-   configuration from the start?
-2. **Activity window.** 60 s is provisional. Too short and a quiet tenant
-   loses its floor between batches; too long and departed tenants hold
-   headroom.
-3. **Retryability of a share refusal (check 2).** A batch with
-   `S_t < b <= L` gets 503. It succeeds only once fewer tenants are
-   active, which may never happen while they stay busy. Should it be
-   non-retryable instead (for example 413)? The trade-off: such a client
-   would then drop data that a later retry could have stored.
-4. **Status for `b > L`.** 400 / `INVALID_ARGUMENT` (proposed, the class
-   already used for an over-size WAL record) or 413? Either changes
-   today's retryable 503.
-5. **Freeze order.** Pressure freezing takes the largest candidate first.
-   Should it prefer the oldest, which keeps WAL reclamation moving?
-
-Resolved in revision 2: snapshot accounting comes after tenant fairness
-(section 7, step 2).
+One configurable floor applies to all tenants, including on their first
+request. Share and capacity refusals are retryable; only an accepted batch
+larger than the entire limit requires splitting. Within each size tier,
+prefer the largest **useful credit**, then the oldest memtable.
+Snapshot-held bytes are the next step, not part of this guarantee.
