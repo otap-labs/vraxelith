@@ -33,6 +33,7 @@ failpoints = ["dep:fail", "fail/failpoints", "vraxelith-wal/failpoints"]
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 proptest.workspace = true
 fail = { version = "0.5", features = ["failpoints"] }
