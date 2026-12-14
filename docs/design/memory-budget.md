@@ -1,6 +1,17 @@
 # Process-wide memory budget and per-tenant admission
 
-Milestone 4, PLAN step 13 (R-10, R-28). **Status: proposal for review.**
+Milestone 4, PLAN step 13 (R-10, R-28). **Status: proposal for review,
+revision 2.**
+
+**Revision 2** (after review of PR #25) replaces section 6 with:
+- one admission rule for every batch;
+- defined demand registration and expiry;
+- defined pressure-freeze candidates;
+- a testable progress condition;
+- a corrected snapshot lifetime;
+- a decision table and deterministic scenarios.
+
+Sections 1-5 (the trace and the baseline) are unchanged.
 This change set adds evidence and this design; production behavior is
 unchanged.
 
@@ -117,9 +128,14 @@ last one.**
 - bytes of flushed memtables while any snapshot or result still holds
   them, which nothing counts today.
 
-Each buffer is counted once. This is step 2 of section 7; it is not part
-of the first change. Section 4.1 measures how large these bytes get and
-how long they live.
+Each buffer is counted once. This is step 2 of section 7, the next step
+after tenant fairness; it is not part of the first change. Section 4.1
+measures how large these bytes got in the baseline.
+
+**There is no time bound on how long these bytes stay held.**
+`Engine::snapshot` returns owned data, which an embedded caller can keep
+indefinitely. A server query holds its snapshot until its plan and results
+are dropped (6.6).
 
 ## 3. What the design must account for
 
@@ -236,63 +252,252 @@ pressure-driven freezing.**
 - It also closes the progress gap of section 4.3, which per-tenant
   limits would otherwise make easier to hit.
 
-### 6.1 Rule
+*Revision 2* (after review of PR #25):
+- one admission rule for every batch, with no exception for an empty
+  tenant;
+- defined demand registration and expiry;
+- a defined set of pressure-freeze candidates;
+- a testable progress condition in place of "one flush";
+- a corrected snapshot lifetime;
+- a decision table and deterministic scenarios.
 
-**Definitions:**
-- `L` = `memtable_hard_limit_bytes`.
-- `m_t` = tenant `t`'s accounted memtable bytes, active plus frozen, all
-  signals. This is maintained with `mem_bytes` under the same state
-  lock.
-- `M` = the sum of `m_t` over all tenants.
-- **Active tenants `A`:** tenants with `m_t > 0` or an admitted request
-  within `tenant_active_window`.
-- **Floor `g`** = `min(memtable_tenant_floor_bytes, L / |A|)`.
-- **Unused floors held for others:**
-  `H_t` = the sum of `max(0, g - m_u)` over every `u` in `A` other than
-  `t`.
+### 6.1 Terms
 
-**Admission of `b` accounted bytes for tenant `t`.** Both checks are made
-in the early check and again in the final check under `ingest_order`.
-1. **Global:** `M + b <= L` (unchanged).
-2. **Others' floors:** if `m_t + b > g`, also require `M + b + H_t <= L`.
-   A tenant within its own floor is never refused for others' floors.
+| Term | Meaning |
+|---|---|
+| `L` | `memtable_hard_limit_bytes` |
+| `F` | `memtable_tenant_floor_bytes` (provisional default `L / 4`) |
+| `W` | `tenant_active_window` (provisional default 60 s) |
+| `b` | Accounted bytes of the request's accepted rows (`get_array_memory_size` of the converted batch), known after conversion |
+| `m_u` | Tenant `u`'s accounted memtable bytes: active plus frozen, all signals. Maintained with `mem_bytes` under the same state lock |
+| `M` | The sum of `m_u` over all tenants (today's `mem_bytes`) |
+| Active | Tenant `u` is active if `m_u > 0`, or if it registered demand (6.3) less than `W` ago |
+| `A_t` | The active tenants, **with the requesting tenant `t` counted as active** |
+| `n` | The number of tenants in `A_t` |
+| `g` | The floor: `min(F, L / n)`. Floors never sum above `L` |
+| `H_t` | Unused floors of the other active tenants: the sum of `max(0, g - m_u)` over every `u` in `A_t` other than `t` |
+| `S_t` | The most one tenant can be granted while the others keep their floors: `L - (n - 1) * g` |
 
-**Consequences:**
-- **One tenant: unchanged.** `A` holds only that tenant, so `H_t = 0` and
-  the rule is today's global check.
-- **Two tenants with a floor of `L / 4` (256 MiB):** the steady tenant,
-  at most 78 MiB in the baseline, would never be refused. The noisy
-  tenant would be held to about `L - (256 MiB - m_steady)`, roughly
-  800-830 MiB.
-- **A newly active tenant** arriving while others already fill `L` waits
-  at most one flush. Its activity reserves its floor from then on.
-- **Progress for an empty tenant.** A tenant with `m_t = 0` is admitted
-  whenever rule 1 holds. Rule 2 would hold it back only above its floor,
-  and an empty tenant's first request is within it unless the batch
-  alone exceeds `g`. The final rule should check rule 1 alone when
-  `m_t = 0`, so a large single request can always make progress.
+### 6.2 One admission rule
 
-### 6.2 When the budget is exhausted
+The same rule applies to every batch: a tenant's first batch, its first
+batch after a flush, and every later one. There is no special case for
+`m_t = 0`.
 
-- **The refusal.** The request is refused before the WAL, as today:
-  `ResourceExhausted`, retryable.
-  - The message distinguishes "tenant `t` above its share while others
-    hold unused floors" from "memtable budget full".
-  - Nothing is written to the WAL or acknowledged.
-  - The refusal is counted per reason. A per-tenant count goes to
-    `/admin/stats`, not to Prometheus labels, which would have unbounded
-    cardinality.
-- **Pressure freezing (new).** On any refusal, the engine freezes the
-  refused tenant's largest active memtable, if it holds at least
-  `memtable_pressure_freeze_min_bytes`, and wakes the flush worker.
-  - If the global limit refused a tenant within its floor, it freezes
-    the largest active memtable of the tenant with the most bytes.
-  - Freezing is the existing `Memtable::freeze`. Frozen memtables are
-    flush-due, so the next flush pass writes them.
-  - Freezing happens under the state lock that admission already uses
-    for the final check.
+The checks below are evaluated in order, at the early check (before WAL
+encoding) and again at the final check under `ingest_order`.
+- The early check may refuse.
+- Only the final check admits.
 
-### 6.3 How a flush still makes progress
+0. **No accepted rows:** return as today, with no admission and no
+   registration.
+1. **`b > L`: refuse permanently.** No state could ever hold the batch.
+2. **`b > S_t`: refuse, retryable, for share.** The batch cannot fit
+   while the other active tenants keep their floors, even if every
+   memtable were flushed. A flush cannot help, so nothing is frozen and
+   no demand is registered (6.3).
+3. **`M + b + H_t > L`: refuse, retryable, for capacity.** Register
+   demand, and freeze candidates to cover the shortfall (6.4).
+4. **Otherwise admit,** and register demand.
+
+Check 3 is the whole fairness rule: a tenant may use free memory only as
+long as every other active tenant's unused floor stays free.
+- It implies today's global check, `M + b <= L`, because `H_t >= 0`.
+- With one active tenant, `n = 1`, `g = min(F, L)`, `H_t = 0` and
+  `S_t = L`, so the rule is today's check. Single-tenant behavior is
+  unchanged except for check 1 (6.7).
+
+**Why no exception for an empty tenant.** Revision 1 admitted an empty
+tenant on the global check alone. That let a large first batch take
+another tenant's protected headroom. The worked example shows this.
+
+#### Worked example
+
+`L = 64 MiB` and `F = 16 MiB`. Active tenant A holds 4 MiB. Tenant B is
+empty and inactive, and requests `b = 60 MiB`.
+
+| Step | Value |
+|---|---|
+| `A_B` | {A, B}, so `n = 2` |
+| `g` | `min(16, 64 / 2)` = **16 MiB** |
+| `H_B` | `max(0, 16 - 4)` = **12 MiB**: A's protected headroom |
+| Check 1 | `60 <= 64`: passes |
+| Check 2 | `S_B = 64 - (2 - 1) * 16` = 48 MiB, and 60 > 48: **refused for share** |
+
+**What B receives:** a retryable refusal.
+- HTTP 503 with `Retry-After: 1`, or gRPC `UNAVAILABLE`.
+- Message: `tenant B: accepted rows need 60 MiB; at most 48 MiB can be
+  granted to one tenant while 2 tenants are active`.
+- Nothing is written to the WAL, B registers no demand, and nothing is
+  frozen.
+
+**A keeps its headroom.** B did not become active, so A is still the
+only active tenant: `H_A = 0` and `S_A = 64 MiB`. A can still add 12 MiB
+(and more): `4 + 12 + 0 <= 64`.
+
+**Under revision 1**, B was empty, so only `M + b <= L` applied:
+`4 + 60 = 64 <= 64`. B would have been admitted, `M` would reach `L`, and
+every further batch from A would be refused. A would have lost its
+12 MiB.
+
+**When B's batch can be admitted.** Only when B is alone, after A's
+demand has expired with `m_A = 0`. While A stays active, no flush can
+make the batch fit. A client that keeps retrying it gets 503 until A
+leaves or the client's retry budget ends (6.7 and question 3 in
+section 8).
+
+A smaller batch from B fits now. For an 8 MiB batch, `n = 2`, `H_B = 12`
+and `4 + 8 + 12 = 24 <= 64`, so it is admitted and B registers demand.
+
+### 6.3 Demand: when a tenant gets a share
+
+**Registration.** A request registers demand for its tenant (sets
+`last_demand_t = now`) when **both** hold:
+- it is valid at admission: at least one accepted row (check 0 passes)
+  and `b <= L` (check 1 passes);
+- it is feasible: `b <= S_t` (check 2 passes).
+
+**Registration happens whether the request is then admitted (check 4) or
+refused for capacity (check 3).** A refused request still claims its
+tenant's floor:
+- from that moment, other tenants above their floors are held back by
+  `H`;
+- pressure freezing (6.4) frees room for the tenant's retry.
+
+**What does not register:**
+- requests refused before conversion: authentication, malformed
+  protobuf, an oversized body;
+- all-invalid requests (no accepted rows);
+- requests refused by check 1 or check 2.
+
+The last group matters: a tenant that keeps sending batches it cannot be
+granted (the 60 MiB batch of the example) does not hold back other
+tenants' headroom.
+
+**Expiry.** Tenant `t` stays active while `m_t > 0` (it holds memtable
+data), or until `W` after its latest registration. Expiry is evaluated
+when an admission decision reads the set; expired entries are dropped
+then. A tenant whose memtables were just flushed (`m_t = 0`) therefore
+keeps its floor for up to `W` after its last request. That covers its
+first batch after a flush.
+
+**Returning tenant.** A tenant whose demand expired is inactive and
+holds no floor. Its next valid, feasible request registers it, and that
+same request is evaluated with the tenant counted in `n` (`A_t` includes
+`t`). It is admitted if `M + b + H_t <= L`. Otherwise it is refused for
+capacity, stays registered, and triggers pressure freezing.
+
+**Simultaneous arrivals.**
+- **Decisions are serialized.** Registrations and admission decisions are
+  made under the state lock, and the deciding evaluation is the final
+  check under `ingest_order`. So decisions happen one at a time.
+- **Registration is idempotent.** It only sets a timestamp, so concurrent
+  registrations commute.
+- **Every check registers.** Each check that evaluates a valid, feasible
+  request registers it, the early check included. A request refused by
+  the early check is never re-evaluated (the existing early-refusal
+  behavior), and it has still claimed its floor.
+- **What a decision sees.** It uses the registrations present at that
+  moment. These can include tenants whose own requests are still in
+  flight, between their early and final checks.
+- **The outcome.** That can only make a decision more conservative than
+  strict one-at-a-time processing: it reserves floors for tenants that
+  have already arrived. It never admits more than `L`, and never takes an
+  active tenant's unused floor, under any interleaving.
+- **Progress.** A request refused this way is a capacity refusal (check
+  3). It is covered by the progress condition (6.5).
+
+**Existing behaviors preserved:**
+- **All-invalid requests:** 200 with partial success, no WAL record, no
+  registration.
+- **Partially valid requests:** admission uses the accepted rows' bytes
+  only.
+  - Admitted: 200 with partial success, as today.
+  - Refused: 503 with no partial-success detail, as today.
+
+### 6.4 Pressure freezing: when a flush can help
+
+**When it runs.** Only on a capacity refusal (check 3), at the check that
+refuses. Refusals by check 1 or 2 never freeze: no flush could make
+those batches fit.
+
+**Shortfall.** `s = M + b + H_t - L`, which is greater than 0.
+
+**Candidates.** Candidates are data whose flush lowers `M + H_t`:
+- every memtable of `t`, credited in full;
+- memtables of another tenant `u` with `m_u > g`, credited at most
+  `m_u - g` per tenant in total. Flushing `u` below its floor would raise
+  `H_t` by as much as it lowers `M`, so it would not help.
+
+Tenants at or below their floor are never candidates for another
+tenant's refusal.
+
+**Selection,** until the credited bytes reach `s`:
+1. **Data already frozen.** Frozen, unpublished candidate memtables are
+   credited first; a flush pass will publish them anyway. If they cover
+   `s`, nothing new is frozen and the flush worker is only woken.
+2. **The largest eligible memtable.** Then active candidate memtables of
+   at least `memtable_pressure_freeze_min_bytes` (1 MiB), largest first.
+3. **All candidates below the minimum.** If the credit is still short,
+   active candidates below the minimum, largest first.
+   - The minimum orders choices: small memtables are frozen only when
+     larger data cannot cover the shortfall. It never blocks progress.
+   - Segment count stays bounded. Each refusal freezes only enough to
+     cover its own shortfall, and already-frozen data is credited first.
+     So repeated refusals while a flush is pending freeze nothing more.
+
+Freezing is the existing `Memtable::freeze` (active becomes frozen, so
+it is flush-due), done under the state lock; the flush worker is then
+woken.
+
+**Counters.** `EngineStats` gains:
+- `memtable_pressure_freezes`: memtables frozen by pressure;
+- `admission_refusals`, by reason (`limit`, `share`, `capacity`),
+  with per-tenant counts in `/admin/stats` only.
+
+**The candidates always suffice.** From the definitions,
+`M + H_t = C + (n - 1) * g`, where `C` is the total candidate credit. So
+`s = C - (S_t - b)`. Check 2 passed, so `b <= S_t`, and therefore
+`s <= C`.
+
+**Requests larger than the entire limit** are refused by check 1: they
+are permanent, and nothing is frozen.
+
+### 6.5 Progress condition (replaces "one flush")
+
+A flush pass freezes due memtables. It then flushes every memtable that
+is frozen when the pass starts, in every stream, publishing each one
+(`flush_memtables` at `c843bf2`). Memtables frozen after the pass has
+started wait for the next pass.
+
+**P.** Let request `R` = (`t`, `b`) be refused for capacity (check 3).
+1. When the refusal returns, the frozen candidate bytes credited for `t`
+   are at least the shortfall `s` (6.4).
+2. Take the first flush pass that starts after the refusal. Suppose that
+   between the refusal and the end of that pass, no request is admitted
+   and no tenant newly registers demand. Then a retry of `R` after the
+   pass is admitted.
+3. If requests are admitted, or tenants register, in between:
+   - the pass still lowers `M + H_t` by at least `s`;
+   - the room it frees goes to whichever requests reach the final check
+     first, under the same rule.
+
+**P is testable without timing.** No background worker, and explicit
+`flush(false)` calls (6.10).
+
+**In production.** The refusal wakes the background flush worker, so
+the pass starts at once unless one is already running. In that case it
+starts after the running pass. How long a pass takes is measured, not
+promised.
+
+**P assumes:**
+- the engine is not fatal, and the flush succeeds;
+- every candidate byte is released at publication. This holds today.
+  Under snapshot accounting (section 7, step 2), bytes a snapshot still
+  holds stay charged after publication. They are not candidates, and
+  `S_t` must exclude them (6.6).
+
+### 6.6 How a flush keeps making progress
 
 1. **Admission never gates flushes.** A flush does not pass through
    ingest admission.
@@ -300,100 +505,121 @@ in the early check and again in the final check under `ingest_order`.
    budget's flush reserve, which only flushes may take, one flush at a
    time (existing invariant). Merges are asked to abandon if a flush
    needs more. Ingest and queries cannot hold any part of it.
-3. **Pressure makes data due.** Pressure freezing makes the refused
-   bytes flushable, closing the stall of section 4.3. Without it, a
-   tenant whose streams are each below `memtable_flush_bytes` could wait
-   until `memtable_max_age`.
-4. **Publication frees the room.** It subtracts the bytes from `m_t` and
-   `M`.
-   - Under step 2 (the ledger), bytes a snapshot still holds stay
-     charged until the snapshot drops. That is bounded by the query
-     timeout, 60 s, and in the baseline it was 1 s.
-   - So step 2 can delay admission but cannot block flushes.
+3. **Refused data becomes flushable.** Pressure freezing makes the
+   refused tenant's shortfall due (6.4). This closes the stall of
+   section 4.3, where nothing becomes due until `memtable_max_age`.
+4. **Snapshots and flush.** Snapshots never block a flush. In the next
+   step they can keep bytes charged after it.
+   - **Correction.** Revision 1 said a snapshot is bounded by the 60 s
+     query timeout. That is wrong:
+     - `Engine::snapshot` returns owned data, and an embedded caller can
+       keep it indefinitely;
+     - server queries hold their snapshot until the plan, and any results
+       sliced from it, are dropped, which is after the response is
+       written.
+   - **Consequence.** Once snapshot accounting lands (section 7, step 2),
+     a retained snapshot keeps its bytes charged to its stream's tenant
+     for as long as it is held.
+     - Those bytes are not flush candidates.
+     - The feasibility bound becomes `S_t - R_t`, where `R_t` is the
+       charged-but-retained bytes of `t` (and of others above their
+       floors).
+     - Embedded callers holding snapshots can therefore hold back their
+       tenant's admission; documentation and a retained-bytes metric
+       belong to that step.
 
-### 6.4 What clients observe
+### 6.7 What clients observe
 
 | Case | Today | After the change |
 |---|---|---|
-| Single tenant | 503 / `UNAVAILABLE` at the global limit | Unchanged |
-| A tenant within its floor while another fills the budget | Refused (7-9% in the baseline) | Admitted |
-| The tenant above its share | Refused only at the global limit | Refused earlier, at `L - H_t`: 503 + `Retry-After: 1` / `UNAVAILABLE`; message names the tenant share |
-| Streams all below the per-stream threshold fill the budget | Refused until a memtable ages out (up to 5 min) | Refused until the frozen memtable is flushed (one flush) |
-| Partial success, acknowledgement, WAL durability | - | Unchanged |
+| Single tenant | 503 / `UNAVAILABLE` at the global limit | Unchanged, except a batch above the whole limit (below) |
+| A tenant within its floor while another fills the budget | Refused (7-9% in the baseline) | Admitted. If the other tenant got above its floor before this tenant registered, the first request may be refused; the retry is admitted under P |
+| A tenant above its share | Refused only at the global limit | Refused at `L - H_t`: 503 + `Retry-After: 1` / `UNAVAILABLE`, with a message naming the share |
+| A batch above what one tenant can be granted (`S_t < b <= L`) | Admitted if the global check passes (example: B's 60 MiB) | 503 / `UNAVAILABLE`, retryable; the message gives `S_t` and `n`. Admitted once enough tenants are inactive |
+| A batch above the whole limit (`b > L`) | 503 / `UNAVAILABLE` forever: a retryable error that can never succeed | **400 / `INVALID_ARGUMENT`** (non-retryable), the class already used for "encoded request exceeds the byte limit". *Client-visible change, for review* |
+| Streams all below the per-stream threshold fill the budget | Refused until a memtable ages out (up to 5 min) | Refused until the first flush pass after the refusal publishes (P) |
+| All-invalid / partial success / ack / WAL durability | - | Unchanged |
 
-The extra freezing writes smaller segments under pressure, which means
-more compaction work. That cost should be measured in the enforcement PR.
+With production defaults (`L` = 1 GiB, `F` = 256 MiB):
+- `S_t` is 768 MiB with 2 active tenants and 256 MiB with 4.
+- It is `L / n` beyond 4 tenants, for example 85 MiB with 12.
+- The largest logs batch the server can produce is about 2.4 x
+  `max_request_bytes` = 77 MiB. So check 2 starts refusing maximum-size
+  batches at about 13 active tenants.
 
-### 6.5 Configuration
+Operators who expect more concurrently active tenants should lower
+`max_request_bytes` or raise `L`.
+
+### 6.8 Decision table
+
+`n` counts the requesting tenant.
+
+| # | Condition, in order | Decision | Registers demand | Freezes | Client sees |
+|---|---|---|---|---|---|
+| 0 | No accepted rows | Return before admission | No | No | 200 + partial success (unchanged) |
+| 1 | `b > L` | Refuse, permanent | No | No | 400 / `INVALID_ARGUMENT` |
+| 2 | `b > S_t = L - (n - 1) * g` | Refuse for share | No | No | 503 + `Retry-After` / `UNAVAILABLE` |
+| 3 | `M + b + H_t > L` | Refuse for capacity | **Yes** | **Yes**: credit frozen data first, then the largest eligible, then below the minimum, until `s` | 503 + `Retry-After` / `UNAVAILABLE` |
+| 4 | Otherwise | Admit | Yes | No | 200 (+ partial success when rows were rejected) |
+
+### 6.9 Configuration (provisional defaults)
 
 | Key | Default | Meaning |
 |---|---|---|
-| `storage.memtable_tenant_floor_bytes` | `memtable_hard_limit_bytes / 4` | Floor per active tenant (capped at `L / |A|`). `0` disables floors |
-| `storage.tenant_active_window` | `60s` | How long a tenant stays active after its last admitted request |
-| `storage.memtable_pressure_freeze_min_bytes` | 1 MiB | Smallest active memtable that pressure freezing freezes |
+| `storage.memtable_tenant_floor_bytes` | `memtable_hard_limit_bytes / 4` (provisional) | `F`, capped at `L / n`. `0` disables floors: the rule reduces to today's global check, plus check 1 |
+| `storage.tenant_active_window` | `60s` (provisional) | `W` |
+| `storage.memtable_pressure_freeze_min_bytes` | 1 MiB | Orders freeze candidates (6.4); never blocks progress |
 
-### 6.6 Regression tests
+### 6.10 Deterministic test scenarios
 
-Both tests go in `crates/vraxelith-storage/tests/admission.rs`. Both are
-deterministic: no background workers and no sleeps.
+**Common setup** (`crates/vraxelith-storage/tests/admission.rs`):
+- `L` = 64 MiB; `memtable_flush_bytes` = 64 MiB, so nothing becomes due
+  by size; `F` = 16 MiB.
+- No background workers; flushes are explicit `flush(false)` calls.
+- **Test clock.** Demand expiry uses an injected clock that the test
+  advances; this is an `EngineConfig` hook for tests.
+- **Making batches.** Batches of a chosen size are made from 500-record
+  logs requests. A `b` that is not a multiple of a request uses a
+  synthetic batch with known `get_array_memory_size`.
+- **Asserted in every scenario:** for each refusal, the error kind and
+  retryability, and that `wal_committed_seq` did not advance. After a
+  reopen, exactly the admitted rows are present.
 
-**Test 1: `a_tenant_within_its_floor_is_admitted_while_another_fills_the_budget`.**
-- **Setup.**
-  - `L` = 64 MiB; `memtable_flush_bytes` = 64 MiB, so nothing becomes
-    due by size.
-  - Floor 16 MiB; tenants `noisy` and `steady`.
-  - `steady` sends one request first, so it is active.
-- **Steps.**
-  1. `noisy` ingests 500-record logs requests until refused.
-  2. `steady` ingests requests while its own accounted bytes plus the
-     next batch stay at or below 16 MiB.
-- **Pass:**
-  - every `steady` request is admitted;
-  - `noisy`'s accounted bytes at its first refusal are at most
-    `L - (16 MiB - m_steady)`;
-  - the refusal is `ResourceExhausted` and is retryable;
-  - `wal_committed_seq` did not advance for refused requests;
-  - after a reopen, exactly the admitted rows are present.
-- **Today:** `steady`'s first request after `noisy` fills `L` is
-  refused, so the test fails.
+| # | Scenario | Pass condition | Today |
+|---|---|---|---|
+| T1 | **Worked example.** A holds 4 MiB; B (inactive) sends 60 MiB | B refused for share (503-class, retryable); B not active afterwards; nothing frozen; A then admitted for 12 MiB | B admitted; A's next request refused |
+| T2 | **Floor protection.** `steady` registers with one small request; `noisy` fills until refused; `steady` sends requests up to its floor | `noisy` is refused exactly when `M + b > L - (g - m_steady)`, and `M` never exceeds that bound through `noisy`'s admissions; every `steady` request up to 16 MiB admitted | `steady` refused once `noisy` fills `L` |
+| T3 | **Returning tenant.** `noisy` alone fills to 64 MiB; `steady` (inactive) sends 8 MiB | Refused for capacity; `steady` registered; frozen `noisy` credit at least `s`; one `flush(false)`; `steady`'s retry admitted (P) | Refused; the pass writes nothing; still refused |
+| T4 | **Expiry.** `steady` registers; its data is flushed with `flush(true)`, so `m = 0`; `noisy` is refused once `M + b > L - g` | At `W - 1 ms` after `steady`'s last registration, `noisy` is still limited to `L - g`. Advance to `W`: `noisy` is admitted up to `L` | No floors |
+| T5a | **Sequential arrivals.** `noisy` holds 56 MiB. B, then C (both inactive), send 8 MiB each; C starts after B's response | B admitted (`n = 2`, `H_B = 0`, `56 + 8 <= 64`). C refused for capacity (`n = 3`, `H_C = 16 - 8 = 8`, `64 + 8 + 8 > 64`, `s = 16`), registered. Pressure freezes `noisy` excess, crediting at least 16 MiB. One `flush(false)`; C's retry admitted | C refused; nothing flushable; still refused |
+| T5b | **Simultaneous arrivals.** The same, with B and C released together from a barrier at a new failpoint `ingest-before-early-admission`, in both release orders | For every interleaving: `M <= L` at every step; B and C are both registered; each is admitted or refused for capacity; after one `flush(false)`, every refused one's retry is admitted; `noisy`'s next request is refused unless `M + b + H_noisy <= L`, with B's and C's unused floors in `H` | No registration or floors |
+| T6 | **All-invalid and partial.** C sends an all-invalid request, then a partially valid one | All-invalid: 200 + partial success, no registration (`noisy`'s limit unchanged), no WAL. Partial: admission on accepted bytes, registration, 200 + partial success | Same responses; no registration exists |
+| T7 | **Candidates below the minimum.** `memtable_pressure_freeze_min_bytes` = 32 MiB; every candidate memtable is under 32 MiB | The refusal freezes candidates largest first until credit is at least `s`; one `flush(false)`; retry admitted | Nothing frozen; the pass writes nothing |
+| T8 | **Already frozen.** `memtable_flush_bytes` = 24 MiB, so `noisy`'s stream freezes on insert at 24 MiB, unpublished with no workers. `noisy` reaches 60 MiB; `steady` sends 8 MiB (`s = 4`) | The refusal freezes nothing new (`memtable_pressure_freezes` unchanged): the frozen 24 MiB is credited. One `flush(false)`; retry admitted | - |
+| T9 | **Larger than the limit.** Any tenant sends `b = 65 MiB` | Refused with `InvalidArgument` (400-class, not retryable); no registration; nothing frozen | 503-class, retryable, forever |
+| T10 | **Property.** Random tenants, batch sizes and orders; after each capacity refusal, one `flush(false)`, then a retry with no interleaving | Every retry admitted (P); `M <= L` at every step; after every admission of a tenant `t`, `M + H_t <= L`, so no admission takes another active tenant's unused floor. A newcomer's registration may leave the unused floors above the free room until the next flush; T10 checks admissions, not that state | - |
 
-**Test 2: `a_refusal_makes_the_refused_tenants_data_flushable`.**
-- **Setup.** `L` = 64 MiB, `memtable_flush_bytes` = 48 MiB. Two tenants
-  each hold about 32 MiB, as in the probe of section 4.3.
-- **Steps.**
-  1. The next request is refused.
-  2. `engine.flush(false)` runs: a non-forced pass, the one the
-     background worker runs.
-- **Pass:**
-  - the flush writes at least one memtable;
-  - a retry of the refused request is then admitted.
-- **Today:** the pass writes nothing (0 flushes) and the retry is
-  refused, so the test fails.
-
-**Later, with step 2:**
-`a_snapshot_keeps_flushed_memtable_bytes_charged_until_released`.
-- Hold a snapshot across a flush.
-- **Pass:** the memtable budget counts the memtable's bytes until the
-  snapshot drops, then returns exactly those bytes. Live heap moves with
-  them, as in section 4.2.
-
-### 6.7 What the first change does not do
+### 6.11 What the first change does not do
 
 It does not:
 - bound RSS;
-- count snapshot-held bytes;
+- count snapshot-held bytes (next step);
 - bound query or in-flight ingest memory;
 - add token buckets or rate limits per tenant.
-
-Those are the next steps below.
 
 ## 7. Next steps, in order
 
 1. **The first change** (section 6).
-2. **Count-once ledger.** Memtable entries carry a shared charge, and
-   snapshots and results hold it until they drop (section 2). Evidence:
-   section 4.2 (deterministic). Server peak 128 MiB for 1 s; up to the
-   60 s timeout in principle.
+2. **Count-once ledger: the next implementation step after tenant
+   fairness.**
+   - **What it does.** Memtable entries carry a shared charge, and
+     snapshots and results hold it until they drop (section 2).
+   - **Evidence.** Section 4.2 (deterministic); server peak 128 MiB for
+     1 s.
+   - **No time bound.** Embedded callers can hold snapshots
+     indefinitely (6.6). So this step must:
+     - exclude retained bytes from freeze candidates and from `S_t`;
+     - report retained bytes per tenant.
 3. **One process-wide query pool.** One shared DataFusion pool, for
    example 1 GiB, with a per-query cap, instead of 16 separate 512 MiB
    pools (8 GiB in total today). Baseline peak: 140 MiB.
@@ -407,15 +633,21 @@ Those are the next steps below.
 
 ## 8. Open questions for review
 
-1. **Floor default.** Is `L / 4` the right floor default, or should
-   floors be per-tenant configuration from the start?
-2. **Activity window.** Is 60 s right? Too short and a quiet tenant
+1. **Floor default.** `L / 4` is provisional. Should floors be per-tenant
+   configuration from the start?
+2. **Activity window.** 60 s is provisional. Too short and a quiet tenant
    loses its floor between batches; too long and departed tenants hold
    headroom.
-3. **Which memtable pressure freezing picks.** It freezes the refused
-   tenant's largest memtable. Should it prefer the oldest, which keeps
-   WAL reclamation moving?
-4. **Order of steps 1 and 2.** Should step 2 (the ledger) come first,
-   so the memtable budget reflects snapshot-held bytes before shares are
-   enforced on it? This baseline says it is smaller than the share
-   problem.
+3. **Retryability of a share refusal (check 2).** A batch with
+   `S_t < b <= L` gets 503. It succeeds only once fewer tenants are
+   active, which may never happen while they stay busy. Should it be
+   non-retryable instead (for example 413)? The trade-off: such a client
+   would then drop data that a later retry could have stored.
+4. **Status for `b > L`.** 400 / `INVALID_ARGUMENT` (proposed, the class
+   already used for an over-size WAL record) or 413? Either changes
+   today's retryable 503.
+5. **Freeze order.** Pressure freezing takes the largest candidate first.
+   Should it prefer the oldest, which keeps WAL reclamation moving?
+
+Resolved in revision 2: snapshot accounting comes after tenant fairness
+(section 7, step 2).
