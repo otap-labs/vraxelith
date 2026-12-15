@@ -1,7 +1,8 @@
 # Process-wide memory budget and per-tenant admission
 
-Milestone 4, PLAN step 13 (R-10, R-28). **Status: section 6 implemented;
-the process-wide budget and snapshot-held charges remain design work.**
+Milestone 4, PLAN step 13 (R-10, R-28). **Status: tenant floors, pressure
+flushing and snapshot-held charges implemented.** The shared query pool,
+transport budget and process-wide limit remain design work.
 
 **Revision 2** (after review of PR #25) replaces section 6 with:
 - one admission rule for every batch;
@@ -11,13 +12,13 @@ the process-wide budget and snapshot-held charges remain design work.**
 - a corrected snapshot lifetime;
 - a decision table and deterministic scenarios.
 
-Sections 1-5 (the trace and the baseline) are unchanged.
-The baseline describes production behavior *before* per-tenant admission.
+Sections 1 and 4 describe production behavior *before* per-tenant admission
+and snapshot accounting.
 
 Evidence: [`bench-results/2026-12-05-memory-baseline/`](../../bench-results/2026-12-05-memory-baseline/README.md).
 Base: `1a7eda9`.
 
-Sections 1-3 come from reading the code at `1a7eda9`. Sections 4 onward
+Section 1 comes from reading the code at `1a7eda9`. Sections 4 onward
 use measurements; each figure is labelled with its source:
 - **real server**: the diagnostic build serving OTLP/HTTP;
 - **isolated probe**: an in-process engine running production code.
@@ -89,31 +90,28 @@ flushes until a memtable ages out. Section 4.3 shows this.
 
 ## 2. Shared buffers: counting once
 
-A memtable batch's columns are `Arc`-shared arrays. A query snapshot
-clones the `RecordBatch`, sharing those arrays and their buffers.
+**Accounting unit: one original converted batch**, at its existing
+`get_array_memory_size()` on insertion (including replay). This is a
+conservative charge, not allocator telemetry. One small slice can keep the
+whole batch charged, but never another unreferenced batch in the same
+memtable. No result or snapshot is measured again.
 
-**What happens at flush publication today:**
-1. `memtable_bytes` drops by the memtable's accounted bytes.
-2. The memtable is dropped.
-3. If a snapshot still references the columns, the buffers stay
-   allocated until the plan, and any results sliced from it, are dropped.
-
-The bytes are then live but counted by nothing. Measured in sections 4.1
-(real server) and 4.2 (isolated probe).
-
-**Rule: one charge per allocation, shared by its holders, released by the
-last one.**
-- **Memtable entries.** A memtable entry carries a charge for its batch
-  (`Arc<Charge>`), taken at admission.
-- **Snapshots.** A snapshot clones the charge together with the batch.
-- **Release.** Flush publication drops the memtable's clone. The bytes
-  leave the budget when the last clone drops: immediately with no
-  snapshot, or at the snapshot's release.
-- **Slices and results.** A slice or projection of a charged batch
-  carries the same charge; it is never charged again with
-  `get_array_memory_size`, which would count the shared buffers twice.
-  Result batches sliced from a snapshot keep the snapshot's charges
-  until the response is written.
+- **Acquisition.** Each entry has a weak link to one shared reader token.
+  `snapshot` acquires the token under the state read lock, then constructs
+  Arrow views after unlocking. Each buffer owner keeps the original buffer
+  and token alive, including child arrays, offsets and validity bitmaps.
+  This allocates metadata only, not copies of the column data. No reader
+  token or view is allocated for a batch nobody reads.
+- **Publication.** Under the state write lock, subtract the buffered charge
+  and upgrade the weak link. If successful, transfer that batch's charge to
+  the retained ledger for its original tenant. Otherwise release it. The
+  upgrade keeps a concurrent last drop from racing the transfer.
+- **Release.** Dropping the last shared buffer removes the charge immediately.
+  Lock order is state then ledger; final drop takes only the ledger lock.
+  The token does not own the engine or directory lock. Clones taken from
+  `StreamSnapshot.mem`, projected arrays and sliced SQL results can escape
+  their original wrappers. An independent result such as `COUNT(*)` holds
+  no input charge once the plan and other views are gone.
 - **New allocations.** A flush's copies, a merge's batches and a query
   operator's state are new allocations, so they carry their own charges:
   the maintenance reservation and the query pool.
@@ -122,14 +120,9 @@ last one.**
   copy, and the flush reservation does not include the memtable input.
   That is the existing split.
 
-**How the ledger counts it.** The memtable budget would then count:
-- accounted bytes of unflushed memtables, as today;
-- bytes of flushed memtables while any snapshot or result still holds
-  them, which nothing counts today.
-
-Each buffer is counted once. This is step 2 of section 7, the next step
-after tenant fairness; it is not part of the first change. Section 4.1
-measures how large these bytes got in the baseline.
+`memtable_charged_bytes = memtable_bytes + memtable_retained_bytes`.
+Admission and stats observe both under the same locks. Only the first
+term is buffered (active or frozen); the second is already published.
 
 **There is no time bound on how long these bytes stay held.**
 `Engine::snapshot` returns owned data, which an embedded caller can keep
@@ -141,7 +134,7 @@ are dropped (6.6).
 | Component | Kind | Bounded today by | Planned bound |
 |---|---|---|---|
 | Unflushed memtable Arrow bytes | live | global memtable limit | per-tenant shares within it (first change) |
-| Flushed memtable bytes still held by snapshots | live | nothing | the same ledger entry until the last holder drops (step 2) |
+| Flushed memtable bytes still held by snapshots or results | live | memtable limit and tenant floors | same charge until the last shared buffer drops |
 | Flush and merge preparation | reserved, checked at checkpoints | maintenance budget, flush reserve | unchanged; the flush reserve is never lent |
 | Query operator state | reserved | 512 MiB per query, 16 queries | one process-wide query pool with a per-query cap (step 3) |
 | In-flight ingest requests (body, decoded request, batch) | live | per-request size only | an in-flight byte budget at the transport (step 4) |
@@ -268,8 +261,8 @@ pressure-driven freezing.**
 | `F` | `memtable_tenant_floor_bytes` (default `L / 4`) |
 | `W` | `tenant_active_window` (default 60 s) |
 | `b` | Accounted bytes of the request's accepted rows (`get_array_memory_size` of the converted batch), known after conversion |
-| `m_u` | Tenant `u`'s accounted memtable bytes: active plus frozen, all signals. Maintained with `mem_bytes` under the same state lock |
-| `M` | The sum of `m_u` over all tenants (today's `mem_bytes`) |
+| `m_u` | Tenant `u`'s charged bytes: active plus frozen plus published-but-retained, all signals |
+| `M` | The sum of `m_u` over all tenants (`memtable_charged_bytes`) |
 | Active | Tenant `u` is active if `m_u > 0`, or if it registered demand (6.3) less than `W` ago |
 | `A_t` | The active tenants, **with the requesting tenant `t` counted as active** |
 | `n` | The number of tenants in `A_t` |
@@ -423,8 +416,10 @@ those batches fit.
 
 **Shortfall.** `s = M + b + H_t - L`, which is greater than 0.
 
-**Candidates.** Candidates are data whose flush lowers `M + H_t`:
-- every memtable of `t`, credited in full;
+**Candidates.** Count only buffered entries without a live reader at
+selection. Already published charges and pinned buffered entries give
+zero flush credit. Candidates are data whose flush lowers `M + H_t`:
+- every memtable of `t`, credited for its unpinned bytes;
 - memtables of another tenant `u` with `m_u > g`, credited at most
   `m_u - g` per tenant in total. Flushing `u` below its floor would raise
   `H_t` by as much as it lowers `M`, so it would not help.
@@ -455,7 +450,7 @@ woken.
 - `admission_refusals`, by reason (`limit`, `share`, `capacity`),
   with per-tenant counts in `/admin/stats` only.
 
-**The candidates always suffice.** From the definitions,
+**Without readers the candidates always suffice.** From the definitions,
 `M + H_t = C + (n - 1) * g`, where `C` is the total candidate credit. So
 `s = C - (S_t - b)`. Check 2 passed, so `b <= S_t`, and therefore
 `s <= C`.
@@ -470,7 +465,11 @@ is frozen when the pass starts, in every stream, publishing each one
 (`flush_memtables` at `c843bf2`). Memtables frozen after the pass has
 started wait for the next pass.
 
-**P.** Let request `R` = (`t`, `b`) be refused for capacity (check 3).
+**P.** Let request `R` = (`t`, `b`) be refused for capacity (check 3)
+with enough releasable credit. If credit is insufficient, the refusal is
+still retryable but no new stream is frozen. Releasing published charges
+restores headroom directly; unpinning buffered data makes it eligible for
+the next pressure decision, not free before publication.
 1. When the refusal returns, the frozen candidate bytes credited for `t`
    are at least the shortfall `s` (6.4).
 2. Take the first flush pass that starts after the refusal. Suppose that
@@ -485,17 +484,15 @@ started wait for the next pass.
 **P is testable without timing.** No background worker, and explicit
 `flush(false)` calls (6.10).
 
-**In production.** The refusal wakes the background flush worker, so
+**In production.** A refusal with sufficient credit wakes the background flush worker, so
 the pass starts at once unless one is already running. In that case it
 starts after the running pass. How long a pass takes is measured, not
 promised.
 
 **P assumes:**
 - the engine is not fatal, and the flush succeeds;
-- every candidate byte is released at publication. This holds today.
-  Under snapshot accounting (section 7, step 2), bytes a snapshot still
-  holds stay charged after publication. They are not candidates, and
-  `S_t` must exclude them (6.6).
+- no new snapshot pins credited data between selection and publication.
+  If one does, publication rechecks ownership and retains its charge.
 
 ### 6.6 How a flush keeps making progress
 
@@ -508,8 +505,8 @@ promised.
 3. **Refused data becomes flushable.** Pressure freezing makes the
    refused tenant's shortfall due (6.4). This closes the stall of
    section 4.3, where nothing becomes due until `memtable_max_age`.
-4. **Snapshots and flush.** Snapshots never block a flush. In the next
-   step they can keep bytes charged after it.
+4. **Snapshots and flush.** Snapshots never block a flush. They can keep
+   bytes charged after it.
    - **Correction.** Revision 1 said a snapshot is bounded by the 60 s
      query timeout. That is wrong:
      - `Engine::snapshot` returns owned data, and an embedded caller can
@@ -517,16 +514,11 @@ promised.
      - server queries hold their snapshot until the plan, and any results
        sliced from it, are dropped, which is after the response is
        written.
-   - **Consequence.** Once snapshot accounting lands (section 7, step 2),
-     a retained snapshot keeps its bytes charged to its stream's tenant
-     for as long as it is held.
-     - Those bytes are not flush candidates.
-     - The feasibility bound becomes `S_t - R_t`, where `R_t` is the
-       charged-but-retained bytes of `t` (and of others above their
-       floors).
-     - Embedded callers holding snapshots can therefore hold back their
-       tenant's admission; documentation and a retained-bytes metric
-       belong to that step.
+   - **Consequence.** The maximum obtainable after flushing is `S_t - R_t`,
+     where `R_t` is pinned bytes of `t` plus other tenants' pinned excess
+     above their floors. The engine checks this by comparing the shortfall
+     with total releasable credit before freezing. A shortage due to readers
+     is temporary capacity pressure, not a permanent batch-size error.
 
 ### 6.7 What clients observe
 
@@ -603,23 +595,21 @@ Operators who expect more concurrently active tenants should lower
 
 It does not:
 - bound RSS;
-- count snapshot-held bytes (next step);
+- count snapshot-held bytes (added separately in step 2);
 - bound query or in-flight ingest memory;
 - add token buckets or rate limits per tenant.
 
 ## 7. Next steps, in order
 
 1. **The first change** (section 6).
-2. **Count-once ledger: the next implementation step after tenant
-   fairness.**
+2. **Count-once ledger (implemented, section 2).**
    - **What it does.** Memtable entries carry a shared charge, and
      snapshots and results hold it until they drop (section 2).
    - **Evidence.** Section 4.2 (deterministic); server peak 128 MiB for
      1 s.
-   - **No time bound.** Embedded callers can hold snapshots
-     indefinitely (6.6). So this step must:
-     - exclude retained bytes from freeze candidates and from `S_t`;
-     - report retained bytes per tenant.
+   - **No time bound.** Embedded callers can hold snapshots indefinitely
+     (6.6). Retained bytes reduce available capacity, are not flush
+     candidates and are reported per tenant in `/admin/stats`.
 3. **One process-wide query pool.** One shared DataFusion pool, for
    example 1 GiB, with a per-query cap, instead of 16 separate 512 MiB
    pools (8 GiB in total today). Baseline peak: 140 MiB.
@@ -637,4 +627,4 @@ One configurable floor applies to all tenants, including on their first
 request. Share and capacity refusals are retryable; only an accepted batch
 larger than the entire limit requires splitting. Within each size tier,
 prefer the largest **useful credit**, then the oldest memtable.
-Snapshot-held bytes are the next step, not part of this guarantee.
+The one-pass progress guarantee requires sufficient unpinned credit.

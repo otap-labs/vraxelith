@@ -183,6 +183,145 @@ impl Case {
     }
 }
 
+#[tokio::test]
+async fn overlapping_snapshots_keep_one_charge_until_the_last_batch_drops() {
+    let u = Batch::unit(0).bytes();
+    for reverse in [false, true] {
+        let mut c = Case::new(u, |_| {}).await;
+        c.units("t", 0..1).await;
+        let key = StreamKey::new("t", Signal::Logs);
+        let mut readers = [c.engine.snapshot(&key), c.engine.snapshot(&key)];
+        assert_eq!(c.engine.stats().memtable_charged_bytes, u as u64);
+        assert_eq!(c.engine.stats().memtable_retained_bytes, 0);
+        if reverse {
+            readers.reverse();
+        }
+        c.engine.flush(true).await.unwrap();
+        let [first, second] = readers;
+        assert_eq!(first.mem[0].num_rows(), 16);
+        assert_eq!(second.mem[0].num_rows(), 16);
+        let st = c.engine.stats();
+        assert_eq!(st.memtable_bytes, 0);
+        assert_eq!(st.memtable_retained_bytes, u as u64);
+        assert_eq!(st.memtable_charged_bytes, u as u64);
+        assert_eq!(st.memtable_retained_bytes_by_tenant["t"], u);
+        let next = Batch::unit(1);
+        c.send("t", &next, Capacity).await;
+        drop(first);
+        let batch = second.mem[0].clone();
+        drop(second);
+        c.send("t", &next, Capacity).await;
+        drop(batch);
+        assert_eq!(c.engine.stats().memtable_charged_bytes, 0);
+        c.send("t", &next, Admit).await;
+        c.reopen().await;
+    }
+}
+
+#[tokio::test]
+async fn publication_releases_unshared_entries_and_tracks_nested_and_validity_buffers() {
+    let mut c = Case::new(1 << 20, |_| {}).await;
+    let batch = Batch::logs(0, 100);
+    c.send("t", &batch, Admit).await;
+    let second = Batch::logs(1, 100);
+    c.send("t", &second, Admit).await;
+    c.units("t", 2..3).await;
+    let snap = c.engine.snapshot(&StreamKey::new("t", Signal::Logs));
+    let attributes = snap.mem[0].column_by_name("attributes").unwrap().to_data();
+    let keys = attributes.child_data()[0].child_data()[0].buffers()[1].clone();
+    let validity = snap.mem[1]
+        .column_by_name("trace_id")
+        .unwrap()
+        .nulls()
+        .unwrap()
+        .clone();
+    drop(attributes);
+    drop(snap);
+    c.engine.flush(true).await.unwrap();
+    assert_eq!(
+        c.engine.stats().memtable_charged_bytes,
+        (batch.bytes() + second.bytes()) as u64
+    );
+    drop(keys);
+    assert_eq!(
+        c.engine.stats().memtable_retained_bytes,
+        second.bytes() as u64
+    );
+    drop(validity);
+    assert_eq!(c.engine.stats().memtable_charged_bytes, 0);
+    c.units("t", 3..4).await;
+    c.engine.flush(true).await.unwrap();
+    assert_eq!(c.engine.stats().memtable_charged_bytes, 0);
+    c.reopen().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_only_tenant_stays_active_past_the_demand_window() {
+    let u = Batch::unit(0).bytes();
+    let mut c = Case::new(8 * u, |cfg| {
+        cfg.tenant_active_window = Duration::from_secs(60)
+    })
+    .await;
+    c.units("steady", 0..1).await;
+    let steady = c.engine.snapshot(&StreamKey::new("steady", Signal::Logs));
+    c.engine.flush(true).await.unwrap();
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    // One retained unit counts towards the two-unit floor. Its other
+    // unit is still protected, despite the expired demand timestamp.
+    c.units("noisy", 1..7).await;
+    let noisy = c.engine.snapshot(&StreamKey::new("noisy", Signal::Logs));
+    c.send("noisy", &Batch::unit(7), Capacity).await;
+    assert_eq!(c.engine.stats().memtable_pressure_freezes, 0);
+    c.engine.flush(true).await.unwrap();
+    let held = c.engine.stats().memtable_retained_bytes_by_tenant;
+    assert_eq!((held["steady"], held["noisy"]), (u, 6 * u));
+    drop(steady);
+    c.units("noisy", 7..9).await;
+    drop(noisy);
+    assert_eq!(c.engine.stats().memtable_charged_bytes, (2 * u) as u64);
+    c.reopen().await;
+}
+
+#[tokio::test]
+async fn pinned_capacity_does_not_freeze_an_unrelated_stream() {
+    let u = Batch::unit(0).bytes();
+    let mut c = Case::new(8 * u, |_| {}).await;
+    c.units("owner", 0..6).await;
+    let snap = c.engine.snapshot(&StreamKey::new("owner", Signal::Logs));
+    c.engine.flush(true).await.unwrap();
+    c.units("other", 6..8).await;
+    let next = Batch::logs(8, 80);
+    assert!(next.bytes() > 2 * u && next.bytes() <= 6 * u);
+    for _ in 0..2 {
+        c.send("other", &next, Capacity).await;
+        assert_eq!(c.engine.flush(false).await.unwrap(), 0);
+    }
+    let stats = c.engine.stats();
+    assert_eq!(stats.memtable_pressure_freezes, 0);
+    assert_eq!(stats.memtable_bytes, (2 * u) as u64);
+    assert_eq!(stats.memtable_retained_bytes_by_tenant["owner"], 6 * u);
+    drop(snap);
+    c.send("other", &next, Admit).await;
+    c.reopen().await;
+}
+
+#[tokio::test]
+async fn frozen_but_pinned_data_cannot_cover_a_pressure_shortfall() {
+    let u = Batch::unit(0).bytes();
+    let mut c = Case::new(8 * u, |cfg| cfg.memtable_flush_bytes = 5 * u).await;
+    c.units("owner", 0..5).await;
+    let snap = c.engine.snapshot(&StreamKey::new("owner", Signal::Logs));
+    c.units("other", 5..8).await;
+    let next = Batch::unit(8);
+    c.send("other", &next, Capacity).await;
+    assert_eq!(c.engine.stats().memtable_pressure_freezes, 1);
+    assert_eq!(c.engine.flush(false).await.unwrap(), 2);
+    assert_eq!(c.engine.stats().memtable_charged_bytes, (5 * u) as u64);
+    c.send("other", &next, Admit).await;
+    drop(snap);
+    c.reopen().await;
+}
+
 /// Two requests that each fit in the free room, but not together, pass the
 /// early check at the same time (a barrier on the
 /// `ingest-after-early-admission` failpoint holds both until each has

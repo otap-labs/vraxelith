@@ -22,6 +22,7 @@ use crate::payload::IngestPayload;
 use crate::segment::{self, SegmentOptions, TraceFilter};
 
 mod admission;
+mod retention;
 pub use admission::AdmissionRefusals;
 
 const WAL_DIR: &str = "wal";
@@ -286,7 +287,7 @@ fn now_ms() -> u64 {
 
 #[derive(Default)]
 struct Memtable {
-    entries: Vec<(u64, RecordBatch)>,
+    entries: Vec<retention::Entry>,
     bytes: usize,
     rows: usize,
     created: Option<Instant>,
@@ -298,14 +299,14 @@ impl Memtable {
         self.bytes += b;
         self.rows += batch.num_rows();
         self.created.get_or_insert_with(Instant::now);
-        self.entries.push((seq, batch));
+        self.entries.push(retention::Entry::new(seq, batch, b));
         b
     }
     fn min_seq(&self) -> Option<u64> {
-        self.entries.first().map(|e| e.0)
+        self.entries.first().map(|e| e.seq)
     }
     fn max_seq(&self) -> Option<u64> {
-        self.entries.last().map(|e| e.0)
+        self.entries.last().map(|e| e.seq)
     }
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -510,13 +511,15 @@ struct State {
     mem: HashMap<StreamKey, StreamMem>,
     segments: HashMap<StreamKey, Vec<Arc<SegmentHandle>>>,
     mem_bytes: usize,
+    retained: retention::Retained,
     admission: admission::Admission,
 }
 
 /// Point-in-time view of one stream for queries.
 pub struct StreamSnapshot {
     pub key: StreamKey,
-    /// Committed memtable batches (unsorted, in arrival order).
+    /// Committed batches in arrival order. Clones, projections and slices
+    /// sharing any input buffer keep the original batch charged after flush.
     pub mem: Vec<RecordBatch>,
     pub segments: Vec<Arc<SegmentHandle>>,
 }
@@ -575,7 +578,12 @@ pub struct EngineStats {
     /// Round-end trims skipped because a fallback trim was running or had
     /// just ended.
     pub malloc_trims_coalesced: u64,
+    /// Buffered bytes (active and frozen), excluding published data.
     pub memtable_bytes: u64,
+    pub memtable_retained_bytes: u64,
+    pub memtable_retained_bytes_by_tenant: BTreeMap<String, usize>,
+    /// Buffered plus reader-retained bytes, the amount used by admission.
+    pub memtable_charged_bytes: u64,
     pub segments: u64,
     pub segment_bytes: u64,
     pub segment_rows: u64,
@@ -831,6 +839,7 @@ impl Engine {
                 mem: HashMap::new(),
                 segments,
                 mem_bytes: 0,
+                retained: Default::default(),
                 admission: Default::default(),
             }),
             segment_ids: SegmentIds::new(&manifest),
@@ -1171,15 +1180,19 @@ impl Engine {
                 mem.extend(
                     m.entries
                         .iter()
-                        .filter(|(s, _)| *s <= committed)
-                        .map(|(_, b)| b.clone()),
+                        .filter(|entry| entry.seq <= committed)
+                        .map(retention::Entry::snapshot),
                 );
             }
         }
         let segments = st.segments.get(key).cloned().unwrap_or_default();
+        drop(st);
         StreamSnapshot {
             key: key.clone(),
-            mem,
+            mem: mem
+                .into_iter()
+                .map(retention::SnapshotBatch::into_batch)
+                .collect(),
             segments,
         }
     }
@@ -1374,8 +1387,11 @@ impl Engine {
             move || -> Result<(BTreeMap<i64, RecordBatch>, crate::memory::Reservation)> {
                 let mut res = res;
                 crate::failpoint!("flush-before-split");
-                let batches: Vec<RecordBatch> =
-                    mt2.entries.iter().map(|(_, b)| b.clone()).collect();
+                let batches: Vec<RecordBatch> = mt2
+                    .entries
+                    .iter()
+                    .map(|entry| entry.batch.clone())
+                    .collect();
                 let all = segment::concat(signal, &batches)?;
                 let parts = segment::split_by_partition(signal, &all, partition_ns)?;
                 // One partition shares the concatenated buffers.
@@ -1489,6 +1505,9 @@ impl Engine {
             }
             st.mem_bytes -= mt.bytes;
             st.admission.tenants.get_mut(&key.tenant).unwrap().bytes -= mt.bytes;
+            for entry in &mt.entries {
+                entry.publish(&st.retained, &key.tenant);
+            }
         }
         self.counters.flushes.fetch_add(1, Ordering::Relaxed);
         self.counters
@@ -2190,12 +2209,11 @@ impl Engine {
         Ok(snapshot)
     }
 
-    /// Counters and sizes for monitoring. Takes no lock while holding
-    /// another: the state-derived values are a snapshot taken under a short
-    /// read guard, released before anything else is read.
+    /// Snapshot buffered and retained charges together (state, then ledger).
+    /// Release both before inspecting any other subsystem.
     pub fn stats(&self) -> EngineStats {
         let c = &self.counters;
-        let (mem_bytes, n, bytes, rows, refusals, by_tenant, freezes) = {
+        let (mem_bytes, retained, n, bytes, rows, refusals, by_tenant, freezes) = {
             let st = self.state.read();
             let (mut n, mut bytes, mut rows) = (0u64, 0u64, 0u64);
             for s in st.segments.values().flatten() {
@@ -2205,6 +2223,7 @@ impl Engine {
             }
             (
                 st.mem_bytes as u64,
+                st.retained.lock().clone(),
                 n,
                 bytes,
                 rows,
@@ -2216,6 +2235,7 @@ impl Engine {
         #[cfg(feature = "failpoints")]
         fail::fail_point!("stats-after-state");
         let m = self.memory.stats();
+        let retained_bytes = retained.values().sum::<usize>() as u64;
         EngineStats {
             ingest_requests: c.ingest_requests.load(Ordering::Relaxed),
             ingested_rows: c.ingested_rows.load(Ordering::Relaxed),
@@ -2240,6 +2260,9 @@ impl Engine {
             malloc_trim_fallbacks: c.malloc_trim_fallbacks.load(Ordering::Relaxed),
             malloc_trims_coalesced: c.malloc_trims_coalesced.load(Ordering::Relaxed),
             memtable_bytes: mem_bytes,
+            memtable_retained_bytes: retained_bytes,
+            memtable_charged_bytes: mem_bytes + retained_bytes,
+            memtable_retained_bytes_by_tenant: retained,
             segments: n,
             segment_bytes: bytes,
             segment_rows: rows,
@@ -3322,6 +3345,38 @@ mod tests {
         let n = convert_logs(&r, 0).unwrap().batch.num_rows();
         engine.ingest("t", OtlpRequest::Logs(r)).await.unwrap();
         n
+    }
+
+    #[tokio::test]
+    async fn publication_accounts_for_readers_at_publish_not_at_prepare() {
+        let d = tempfile::tempdir().unwrap();
+        let (engine, _) = Engine::open(config(d.path())).await.unwrap();
+        let key = StreamKey::new("t", Signal::Logs);
+        for keep in [false, true] {
+            ingest(&engine, 7, BASE, MINUTE).await;
+            let mt = {
+                let mut st = engine.state.write();
+                let sm = st.mem.get_mut(&key).unwrap();
+                sm.freeze();
+                sm.frozen.front().unwrap().clone()
+            };
+            let bytes = mt.bytes as u64;
+            let prepared = engine.prepare_flush(&key, mt).await.unwrap().unwrap();
+            let mut reader = Some(engine.snapshot(&key));
+            if !keep {
+                drop(reader.take());
+            }
+            let mut guard = engine.lock_publish().await;
+            engine.publish_flush(&mut guard, prepared).await.unwrap();
+            drop(guard);
+            assert!(engine.snapshot(&key).mem.is_empty());
+            assert_eq!(
+                engine.stats().memtable_charged_bytes,
+                if keep { bytes } else { 0 }
+            );
+            drop(reader);
+            assert_eq!(engine.stats().memtable_charged_bytes, 0);
+        }
     }
 
     fn rows(engine: &Engine, key: &StreamKey) -> usize {

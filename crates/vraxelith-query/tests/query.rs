@@ -67,6 +67,52 @@ async fn setup(dir: &std::path::Path) -> (Arc<Engine>, QueryEngine, Vec<[u8; 16]
     (engine, q, ids)
 }
 
+#[tokio::test]
+async fn projected_sql_result_keeps_input_alive_but_aggregate_does_not() {
+    let d = tempfile::tempdir().unwrap();
+    let req = synth::logs_request(7, 1, 500, BASE, MIN);
+    let mut cfg = EngineConfig::new(d.path());
+    let size = vraxelith_model::convert_logs(&req, 0)
+        .unwrap()
+        .batch
+        .get_array_memory_size();
+    cfg.memtable_hard_limit_bytes = size;
+    cfg.memtable_flush_bytes = size;
+    let (e, _) = Engine::open(cfg).await.unwrap();
+    let q = QueryEngine::new(e.clone(), QueryConfig::default());
+    e.ingest("t", OtlpRequest::Logs(req.clone())).await.unwrap();
+    let key = vraxelith_storage::StreamKey::new("t", vraxelith_model::Signal::Logs);
+    let input = e.snapshot(&key);
+    let projected = q.sql("t", "SELECT body FROM logs LIMIT 3").await.unwrap();
+    let aggregate = q.sql("t", "SELECT count(*) FROM logs").await.unwrap();
+    assert_eq!(rows(&projected), 3);
+    assert_eq!(
+        input.mem[0]
+            .column_by_name("body")
+            .unwrap()
+            .as_string::<i32>()
+            .values()
+            .as_ptr(),
+        projected[0].column(0).as_string::<i32>().values().as_ptr()
+    );
+    drop(input);
+    e.flush(true).await.unwrap();
+    assert_eq!(e.stats().memtable_retained_bytes, size as u64);
+    let err = e
+        .ingest("t", OtlpRequest::Logs(req.clone()))
+        .await
+        .unwrap_err();
+    assert!(err.is_retryable());
+    assert_eq!(e.stats().wal_committed_seq, 1);
+    let slice = projected[0].slice(1, 1);
+    drop(projected);
+    assert_eq!(e.stats().memtable_charged_bytes, size as u64);
+    drop(slice);
+    assert_eq!(e.stats().memtable_charged_bytes, 0);
+    e.ingest("t", OtlpRequest::Logs(req)).await.unwrap();
+    assert_eq!(count(&aggregate), 500);
+}
+
 #[test]
 fn sql_over_memtable_and_segments() {
     let d = tempfile::tempdir().unwrap();

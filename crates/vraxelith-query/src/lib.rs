@@ -159,7 +159,8 @@ impl QueryEngine {
 
     /// Run a read-only SQL query for `tenant`, enforcing the concurrency
     /// limit, timeout, memory limit, and result-size limit. Dropping the
-    /// returned future cancels the query.
+    /// returned future cancels the query. Results sharing memtable buffers
+    /// retain their source batches' admission charges until the last view drops.
     pub async fn sql(&self, tenant: &str, sql: &str) -> Result<Vec<RecordBatch>, QueryError> {
         let _slot = self
             .slots

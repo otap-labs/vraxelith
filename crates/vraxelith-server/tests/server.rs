@@ -627,6 +627,78 @@ async fn feasible_size_refusals_are_retryable_and_write_no_wal_record() {
     s.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_input_is_retryable_and_tenant_breakdown_is_admin_only() {
+    let d = tempfile::tempdir().unwrap();
+    let req = synth::logs_request(7, 1, 100, BASE, 1);
+    let bytes = vraxelith_model::convert_logs(&req, 0)
+        .unwrap()
+        .batch
+        .get_array_memory_size();
+    let mut cfg = config(d.path(), "");
+    cfg.storage.memtable_hard_limit_bytes = bytes + bytes / 2;
+    cfg.storage.memtable_flush_bytes = cfg.storage.memtable_hard_limit_bytes;
+    let server = vraxelith_server::start(cfg).await.unwrap();
+    let mut logs = LogsServiceClient::connect(format!("http://{}", server.grpc_addr))
+        .await
+        .unwrap();
+    logs.export(bearer(tonic::Request::new(req.clone()), ACME_INGEST))
+        .await
+        .unwrap();
+    let key = vraxelith_storage::StreamKey::new("acme", vraxelith_model::Signal::Logs);
+    let snap = server.engine().snapshot(&key);
+    server.engine().flush(true).await.unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", server.http_addr);
+    let response = http
+        .post(format!("{base}/v1/logs"))
+        .bearer_auth(GLOBEX_ALL)
+        .header("content-type", "application/x-protobuf")
+        .body(req.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let error = logs
+        .export(bearer(tonic::Request::new(req.clone()), GLOBEX_ALL))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert!(error.message().contains("readers"));
+    let stats: serde_json::Value = http
+        .get(format!("{base}/admin/stats"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["wal_committed_seq"], 1);
+    assert_eq!(stats["memtable_bytes"], 0);
+    assert_eq!(stats["memtable_retained_bytes_by_tenant"]["acme"], bytes);
+    let metrics = http
+        .get(format!("{base}/metrics"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for kind in ["retained", "charged"] {
+        assert!(metrics.contains(&format!("vraxelith_engine_memtable_{kind}_bytes {bytes}\n")));
+    }
+    assert!(!metrics.contains("acme") && !metrics.contains("globex"));
+    drop(snap);
+    logs.export(bearer(tonic::Request::new(req), GLOBEX_ALL))
+        .await
+        .unwrap();
+    assert_eq!(server.engine().stats().wal_committed_seq, 2);
+    server.shutdown().await.unwrap();
+}
+
 /// Non-finite metric values through the real HTTP query endpoint. One gauge
 /// with a finite value, NaN, +Infinity, -Infinity, a no-recorded-value
 /// point (staleness marker, flags bit 0) and an integer point (whose
