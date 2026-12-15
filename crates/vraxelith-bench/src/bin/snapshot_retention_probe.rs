@@ -1,6 +1,6 @@
 //! Isolated probe (bench-results/2026-12-05-memory-baseline): memtable Arrow
-//! buffers that a snapshot holds stay allocated after their flush, while
-//! `memtable_bytes` (what admission counts) drops at publication.
+//! buffers that a snapshot holds stay allocated after their flush. Compare
+//! admission charges with the live heap, including after final release.
 //!
 //! In-process engine (production code, no background workers), a counting
 //! global allocator in this binary. For each size, two fresh engines with
@@ -10,6 +10,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::time::Instant;
 
 use anyhow::Result;
 use serde_json::json;
@@ -49,6 +50,14 @@ fn live() -> i64 {
     LIVE.load(Relaxed)
 }
 
+// Also run this probe against engines predating retained-byte accounting.
+fn charged(engine: &Engine) -> u64 {
+    let stats = engine.stats();
+    serde_json::to_value(&stats).unwrap()["memtable_charged_bytes"]
+        .as_u64()
+        .unwrap_or(stats.memtable_bytes)
+}
+
 async fn run(
     dir: &std::path::Path,
     requests: u64,
@@ -57,25 +66,32 @@ async fn run(
     let _ = std::fs::remove_dir_all(dir);
     let (engine, _) = Engine::open(EngineConfig::new(dir)).await?;
     let key = StreamKey::new("t", Signal::Logs);
+    let start = Instant::now();
     for i in 0..requests {
         let r = synth::logs_request(i, 1, 500, BASE, 60 * SEC);
         engine.ingest("t", OtlpRequest::Logs(r)).await?;
     }
-    let accounted_before = engine.stats().memtable_bytes;
+    let ingest_us = start.elapsed().as_micros();
+    let accounted_before = charged(&engine);
     let live_before = live();
     let snap = hold_snapshot.then(|| engine.snapshot(&key));
     let live_with_snapshot = live();
+    let start = Instant::now();
     engine.flush(true).await?;
-    let accounted_after_flush = engine.stats().memtable_bytes;
+    let flush_us = start.elapsed().as_micros();
+    let accounted_after_flush = charged(&engine);
     let live_after_flush = live();
     drop(snap);
     let live_after_release = live();
+    let accounted_after_release = charged(&engine);
     engine.shutdown().await?;
     drop(engine);
     Ok(json!({
         "requests": requests, "rows": requests * 500, "hold_snapshot": hold_snapshot,
         "accounted_memtable_bytes_before_flush": accounted_before,
         "accounted_memtable_bytes_after_flush": accounted_after_flush,
+        "accounted_memtable_bytes_after_release": accounted_after_release,
+        "ingest_us": ingest_us, "flush_us": flush_us,
         "snapshot_struct_bytes": live_with_snapshot - live_before,
         "live_heap_drop_at_flush": live_with_snapshot - live_after_flush,
         "live_heap_drop_at_snapshot_release": live_after_flush - live_after_release,
