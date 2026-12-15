@@ -118,7 +118,7 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.wal_sync` | `always` | See (1) |
 | `storage.memtable_flush_bytes` | 64 MiB | Per-stream memtable size that triggers a flush |
 | `storage.memtable_max_age` | `5m` | Flush older memtables; bounds WAL size and recovery time |
-| `storage.memtable_hard_limit_bytes` | 1 GiB | Global budget for active and frozen memtable bytes across all signals |
+| `storage.memtable_hard_limit_bytes` | 1 GiB | Global budget for buffered and reader-retained memtable bytes across all signals |
 | `storage.memtable_tenant_floor_bytes` | hard limit / 4 | Headroom protected for each active tenant, capped at hard limit / active tenants. `0` disables floors, not the global limit or pressure flushing |
 | `storage.tenant_active_window` | `60s` | A tenant is active while it holds memtable bytes or has registered feasible demand within this window |
 | `storage.memtable_pressure_freeze_min_bytes` | 1 MiB | Prefer streams at least this large when freezing under pressure; smaller streams are eligible if needed |
@@ -321,7 +321,7 @@ one JSON object per row, keyed by column name.
    state from disk.
 2. Check `vraxelith_engine_admission_refusals_total{reason="capacity"}` versus
    `reason="share"`. A capacity refusal registers demand and wakes the flush
-   worker. It first credits already-frozen data, then freezes the largest
+   worker when a flush can help. It credits unpinned frozen data, then freezes the largest
    useful streams, oldest first on ties. A share refusal means the batch
    cannot fit alongside other active tenants' floors, even after a flush.
    Both return HTTP 503 with `Retry-After: 1` or gRPC `UNAVAILABLE`; retry
@@ -329,6 +329,17 @@ one JSON object per row, keyed by column name.
    refusals for the first 1,024 distinct refused tenant IDs since startup;
    aggregate counts cover all tenants. `memtable_pressure_freezes` counts
    only newly frozen memtables.
+
+`vraxelith_engine_memtable_bytes` is buffered data (active + frozen).
+`vraxelith_engine_memtable_retained_bytes` is published data still shared
+by readers. Their sum, `vraxelith_engine_memtable_charged_bytes`, is what
+admission counts. `/admin/stats` adds `memtable_retained_bytes_by_tenant`;
+Prometheus exposes only totals. A slice can hold the original converted
+batch's entire charge, even after its snapshot or query plan is dropped.
+Embedded callers can retain data indefinitely. Drop unused snapshots,
+batches and shared results if capacity refusals say readers are pinning
+memory. Releasing the final view of published data frees headroom without
+another flush. A flush cannot reclaim bytes still in use by readers.
 
 Audit events are logged on the `audit` target:
 
@@ -530,7 +541,7 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 
 1. Restore from backup, or (accepting loss) move the damaged WAL file and
    later ones aside.
-2. Check `/health/ready`, disk, `vraxelith_engine_memtable_bytes`.
+2. Check `/health/ready`, disk, `vraxelith_engine_memtable_charged_bytes`.
 3. Normally none: with `wal_sync = "always"`, a torn tail is above the
    synced watermark and was never acknowledged. Exception: with `interval`,
    an OS crash can tear records that were already acknowledged (R-32).
