@@ -366,6 +366,8 @@ tenant's floor:
 - requests refused before conversion: authentication, malformed
   protobuf, an oversized body;
 - all-invalid requests (no accepted rows);
+- requests whose original protobuf plus WAL envelope exceeds the record limit
+  (checked without encoding, before either admission check);
 - requests refused by check 1 or check 2.
 
 The last group matters: a tenant that keeps sending batches it cannot be

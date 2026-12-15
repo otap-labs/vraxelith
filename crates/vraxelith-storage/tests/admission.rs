@@ -406,6 +406,54 @@ async fn only_accepted_rows_register_and_count_towards_partial_batch_admission()
     c.reopen().await;
 }
 
+async fn check_oversized_wal_request(prefill: u64) {
+    use prost::Message;
+
+    let u = Batch::unit(0).bytes();
+    let last = Batch::logs(20, 1);
+    assert!(last.bytes() < u);
+    let partial = mixed_logs(10, true, 4 * u);
+    assert_eq!((partial.bytes(), partial.rejected), (u, 1));
+    let OtlpRequest::Logs(req) = &partial.req else {
+        unreachable!()
+    };
+    // The protobuf alone fits exactly; its WAL envelope does not.
+    let limit = 7 * u + last.bytes();
+    let mut c = Case::new(limit, |cfg| cfg.max_record_bytes = req.encoded_len()).await;
+    c.units("resident", 0..prefill).await;
+    // Even an oversized original request needs no WAL record if all rows were rejected.
+    c.send("new", &mixed_logs(11, false, 8 * u), Admit).await;
+    let before = c.engine.stats();
+    let err = c.engine.ingest("new", partial.req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(_)) && !err.is_retryable(),
+        "{err}"
+    );
+    let after = c.engine.stats();
+    assert_eq!(after.wal_committed_seq, before.wal_committed_seq);
+    assert_eq!(
+        after.memtable_pressure_freezes,
+        before.memtable_pressure_freezes
+    );
+    assert_eq!(c.engine.flush(false).await.unwrap(), 0);
+
+    // No floor was registered: the resident can still use the last byte.
+    c.units("resident", prefill..7).await;
+    c.send("resident", &last, Admit).await;
+    assert_eq!(c.engine.stats().memtable_bytes as usize, limit);
+    c.reopen().await;
+}
+
+#[tokio::test]
+async fn oversized_wal_request_does_not_register_demand() {
+    check_oversized_wal_request(1).await;
+}
+
+#[tokio::test]
+async fn oversized_wal_request_does_not_trigger_capacity_pressure() {
+    check_oversized_wal_request(7).await;
+}
+
 #[tokio::test]
 async fn below_minimum_pressure_freezes_only_the_largest_eligible_stream() {
     let u = Batch::unit(0).bytes();

@@ -217,6 +217,14 @@ impl OtlpRequest {
         r.map_err(|e| Error::InvalidArgument(e.to_string()))
     }
 
+    fn encoded_len(&self) -> usize {
+        match self {
+            OtlpRequest::Logs(r) => r.encoded_len(),
+            OtlpRequest::Traces(r) => r.encoded_len(),
+            OtlpRequest::Metrics(r) => r.encoded_len(),
+        }
+    }
+
     fn encode(&self) -> Bytes {
         match self {
             OtlpRequest::Logs(r) => r.encode_to_vec(),
@@ -1061,6 +1069,15 @@ impl Engine {
         if conv.batch.num_rows() == 0 {
             return Ok(outcome);
         }
+        // The WAL stores the original protobuf, including rejected rows.
+        // Check its framed length before admission can register demand or freeze data.
+        let payload_len = IngestPayload::encoded_len(tenant, req.encoded_len());
+        if payload_len > self.cfg.max_record_bytes {
+            return Err(Error::InvalidArgument(format!(
+                "encoded request of {payload_len} bytes exceeds the {} byte limit; split the batch",
+                self.cfg.max_record_bytes
+            )));
+        }
         let batch_bytes = segment::batch_bytes(&conv.batch);
         // Early check: skip encoding a request that cannot fit now. The
         // decision is made again below, under the ingest-order lock.
@@ -1082,14 +1099,7 @@ impl Engine {
             request: req.encode(),
         }
         .encode();
-        if payload.len() > self.cfg.max_record_bytes {
-            return Err(Error::InvalidArgument(format!(
-                "encoded request of {} bytes exceeds the {} byte limit",
-                payload.len(),
-                self.cfg.max_record_bytes
-            )));
-        }
-        let payload_len = payload.len() as u64;
+        debug_assert_eq!(payload.len(), payload_len);
         let pending = {
             let _order = self.ingest_order.lock().await;
             self.check_writable()?;
@@ -1121,7 +1131,7 @@ impl Engine {
             .fetch_add(outcome.accepted, Ordering::Relaxed);
         self.counters
             .ingest_bytes
-            .fetch_add(payload_len, Ordering::Relaxed);
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
         outcome.seq = Some(seq);
         Ok(outcome)
     }

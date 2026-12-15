@@ -232,6 +232,7 @@ segments carry `vraxelith.schema_version` key-value metadata
 ingest(tenant, request):
   rows, rejected = convert(request, ingest_ns)     # validation; no I/O
   if rows empty: return partial-success(rejected)
+  check_wal_payload_size(tenant, request)          # original protobuf + envelope, no encoding
   lock(ingest_order):
       check_tenant_admission(tenant, size(rows))   # early refusal skips encoding
   payload = encode(tenant, ingest_ns, request)
