@@ -232,12 +232,12 @@ segments carry `vraxelith.schema_version` key-value metadata
 ingest(tenant, request):
   rows, rejected = convert(request, ingest_ns)     # validation; no I/O
   if rows empty: return partial-success(rejected)
-  if memtable_bytes + size(rows) > hard_limit: return RESOURCE_EXHAUSTED (retryable)
-                                                   # early check, skips encoding
+  check_wal_payload_size(tenant, request)          # original protobuf + envelope, no encoding
+  lock(ingest_order):
+      check_tenant_admission(tenant, size(rows))   # early refusal skips encoding
   payload = encode(tenant, ingest_ns, request)
   lock(ingest_order):                              # short critical section
-      if memtable_bytes + size(rows) > hard_limit: # final admission
-          return RESOURCE_EXHAUSTED (retryable)    # nothing written to the WAL
+      check_tenant_admission(tenant, size(rows))   # final decision before WAL
       pending = wal.submit(payload)                # assigns seq, enqueues
       memtable[tenant, signal].push(seq, rows)     # unsorted append
   wal_seq = await pending                          # group-committed fsync
@@ -347,7 +347,11 @@ batch size) and the insert see the same buffered bytes, apart from flushes, whic
 only shrink them. Two requests that each fit, but not together, cannot both be
 admitted. A rejected request is not written to the WAL, so replay does not
 restore it. The check covers only buffered memtable bytes, not the temporary
-memory of decoding and conversion before it.
+memory of decoding and conversion before it. Both checks register feasible
+demand under the same lock, so a new registration cannot change protected
+headroom between the final decision and insertion. For the share rule,
+pressure-freeze ordering, and retry conditions see
+[memory budget, section 6](memory-budget.md#6-recommendation-the-first-enforceable-change).
 
 The lock covers a channel send and a vector push - no I/O. So it is not a throughput
 bottleneck at the rates measured so far (see `BENCHMARKS.md`).

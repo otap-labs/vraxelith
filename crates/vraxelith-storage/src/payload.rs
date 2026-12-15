@@ -43,8 +43,12 @@ pub struct IngestPayload {
 }
 
 impl IngestPayload {
+    pub(crate) fn encoded_len(tenant: &str, request_len: usize) -> usize {
+        1 + 2 + 2 + tenant.len() + 8 + request_len
+    }
+
     pub fn encode(&self) -> Bytes {
-        let mut b = BytesMut::with_capacity(1 + 2 + 2 + self.tenant.len() + 8 + self.request.len());
+        let mut b = BytesMut::with_capacity(Self::encoded_len(&self.tenant, self.request.len()));
         b.put_u8(PAYLOAD_VERSION);
         b.put_u16_le(CONVERTER_VERSION);
         b.put_u16_le(self.tenant.len() as u16);

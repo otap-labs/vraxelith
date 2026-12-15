@@ -421,7 +421,7 @@ async fn otlp_http_errors_are_google_rpc_status() {
     let d = tempfile::tempdir().unwrap();
     let mut cfg = config(d.path(), "");
     cfg.server.max_request_bytes = 4096;
-    // Every batch exceeds a 1-byte memtable budget: ingest is overloaded.
+    // No accepted batch can ever fit in this budget.
     cfg.storage.memtable_flush_bytes = 1;
     cfg.storage.memtable_hard_limit_bytes = 1;
     let s = vraxelith_server::start(cfg).await.unwrap();
@@ -510,13 +510,13 @@ async fn otlp_http_errors_are_google_rpc_status() {
             code: 8,
         },
         Case {
-            what: "overloaded",
+            what: "accepted batch larger than memtable limit",
             key: Some(GLOBEX_ALL),
             content_type: "application/x-protobuf",
             encoding: None,
             body: small.clone(),
-            status: 503,
-            code: 14,
+            status: 400,
+            code: 3,
         },
     ];
     for c in cases {
@@ -538,13 +538,22 @@ async fn otlp_http_errors_are_google_rpc_status() {
             "{}",
             c.what
         );
-        if c.status == 503 {
-            assert!(r.headers().get("retry-after").is_some(), "{}", c.what);
-        }
+        assert!(r.headers().get("retry-after").is_none(), "{}", c.what);
         let st = RpcStatus::decode(r.bytes().await.unwrap()).unwrap();
         assert_eq!(st.code, c.code, "{}: {}", c.what, st.message);
         assert!(!st.message.is_empty(), "{}", c.what);
     }
+    let e = LogsServiceClient::connect(format!("http://{}", s.grpc_addr))
+        .await
+        .unwrap()
+        .export(bearer(
+            tonic::Request::new(synth::logs_request(1, 1, 2, BASE, 1)),
+            GLOBEX_ALL,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+    assert!(e.message().contains("split"));
 
     // Errors from routing, outside any handler, are converted too.
     let r = http.get(format!("{base}/v1/traces")).send().await.unwrap();
@@ -553,6 +562,68 @@ async fn otlp_http_errors_are_google_rpc_status() {
         RpcStatus::decode(r.bytes().await.unwrap()).unwrap().code,
         12
     );
+    s.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feasible_size_refusals_are_retryable_and_write_no_wal_record() {
+    let d = tempfile::tempdir().unwrap();
+    let large = synth::logs_request(2, 1, 200, BASE, 1);
+    let bytes = vraxelith_model::convert_logs(&large, 0)
+        .unwrap()
+        .batch
+        .get_array_memory_size();
+    let mut cfg = config(d.path(), "");
+    cfg.storage.memtable_hard_limit_bytes = bytes;
+    cfg.storage.memtable_flush_bytes = bytes;
+    let s = vraxelith_server::start(cfg).await.unwrap();
+    let mut logs = LogsServiceClient::connect(format!("http://{}", s.grpc_addr))
+        .await
+        .unwrap();
+    logs.export(bearer(
+        tonic::Request::new(synth::logs_request(1, 1, 1, BASE, 1)),
+        ACME_INGEST,
+    ))
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", s.http_addr);
+    // Globex's first batch cannot fit beside Acme's floor, even after a
+    // flush. The same batch from Acme only needs existing data to flush.
+    for (key, reason) in [(GLOBEX_ALL, "share"), (ACME_INGEST, "capacity")] {
+        let r = http
+            .post(format!("{base}/v1/logs"))
+            .bearer_auth(key)
+            .header("content-type", "application/x-protobuf")
+            .body(large.encode_to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.headers()["retry-after"], "1");
+        let st = RpcStatus::decode(r.bytes().await.unwrap()).unwrap();
+        assert_eq!(st.code, 14);
+        assert!(st.message.contains(reason), "{}", st.message);
+    }
+    let e = logs
+        .export(bearer(tonic::Request::new(large), GLOBEX_ALL))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable);
+    assert!(e.message().contains("share"));
+
+    let stats: serde_json::Value = http
+        .get(format!("{base}/admin/stats"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["wal_committed_seq"], 1);
+    assert_eq!(stats["admission_refusals_by_tenant"]["globex"]["share"], 2);
+    assert_eq!(stats["admission_refusals_by_tenant"]["acme"]["capacity"], 1);
     s.shutdown().await.unwrap();
 }
 

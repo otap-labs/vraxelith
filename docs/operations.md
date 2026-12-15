@@ -118,7 +118,10 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `storage.wal_sync` | `always` | See (1) |
 | `storage.memtable_flush_bytes` | 64 MiB | Per-stream memtable size that triggers a flush |
 | `storage.memtable_max_age` | `5m` | Flush older memtables; bounds WAL size and recovery time |
-| `storage.memtable_hard_limit_bytes` | 1 GiB | Above this, ingestion returns retryable `UNAVAILABLE`/503 |
+| `storage.memtable_hard_limit_bytes` | 1 GiB | Global budget for active and frozen memtable bytes across all signals |
+| `storage.memtable_tenant_floor_bytes` | hard limit / 4 | Headroom protected for each active tenant, capped at hard limit / active tenants. `0` disables floors, not the global limit or pressure flushing |
+| `storage.tenant_active_window` | `60s` | A tenant is active while it holds memtable bytes or has registered feasible demand within this window |
+| `storage.memtable_pressure_freeze_min_bytes` | 1 MiB | Prefer streams at least this large when freezing under pressure; smaller streams are eligible if needed |
 | `storage.partition_duration` | `1h` | Time partition size for segments |
 | `storage.compaction*` | - | Size-tiered compaction within partitions |
 | `storage.maintenance_memory_bytes` | 1.5 GiB | Byte budget for flush and merge preparation. A part, the flush reserve (4 x (`memtable_flush_bytes` + max record size)), only flushes take; merges use the rest, shrinking or waiting for a later round when it is short. Startup refuses a budget below the flush reserve plus a minimum merge (`compaction_max_input_bytes` plus two 4K-row inputs). It counts reservations and checkpointed measurements, not RSS. See (3) |
@@ -310,13 +313,22 @@ one JSON object per row, keyed by column name.
 | Alert on | Meaning | Action |
 |---|---|---|
 | `vraxelith_engine_fatal == 1` or `/health/ready` != 200 | Engine is read-only after an I/O error | See (1) |
-| `vraxelith_engine_backpressure_rejections` increasing | Memtables are full | See (2) |
+| `vraxelith_engine_backpressure_rejections` increasing | Temporary memtable capacity or share refusals | See (2) |
 | `vraxelith_engine_wal_segments` growing without bound | Flushes are failing | |
 | Disk usage of `data_dir` | | |
 
 1. **Restart** the process (after checking the disk); recovery re-reads
    state from disk.
-2. Flush is not keeping up or memory budget is too small.
+2. Check `vraxelith_engine_admission_refusals_total{reason="capacity"}` versus
+   `reason="share"`. A capacity refusal registers demand and wakes the flush
+   worker. It first credits already-frozen data, then freezes the largest
+   useful streams, oldest first on ties. A share refusal means the batch
+   cannot fit alongside other active tenants' floors, even after a flush.
+   Both return HTTP 503 with `Retry-After: 1` or gRPC `UNAVAILABLE`; retry
+   with backoff. Smaller batches can help. `/admin/stats` also breaks down
+   refusals for the first 1,024 distinct refused tenant IDs since startup;
+   aggregate counts cover all tenants. `memtable_pressure_freezes` counts
+   only newly frozen memtables.
 
 Audit events are logged on the `audit` target:
 
@@ -511,7 +523,8 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | Startup error `data corruption: segment ... has N bytes, manifest says M; refusing to start (database files were left unchanged)` | Segment file truncated, extended or replaced | See (8) |
 | Startup error `data corruption: WAL record N in .../wal/<file>: WAL payload: ...; this build cannot replay it ...` | A WAL record with intact framing and checksum whose payload header this build cannot read (written by another build, or damaged before its checksum was computed) | See (8) |
 | `segment ... has N bytes, manifest says M` (compaction, not at startup) | Segment file changed after startup | Restore that file from backup; `vraxelith verify` |
-| 503 with `Retry-After` on ingest | Memory budget exceeded or engine read-only | See (2) |
+| 503 with `Retry-After` on ingest | Temporary capacity, tenant share, or engine read-only | Back off; check `/admin/stats` |
+| 400 / `INVALID_ARGUMENT` asking to split the batch | Its **accepted rows alone** exceed the entire memtable limit | Split it rather than retrying unchanged. No rows from a refused request reach the WAL |
 | Queries return 413 | Result above `query.max_result_rows` | Add `LIMIT` or aggregate |
 | Queries return 429 | `max_concurrent_queries` reached | Retry, or raise the limit if memory allows |
 
