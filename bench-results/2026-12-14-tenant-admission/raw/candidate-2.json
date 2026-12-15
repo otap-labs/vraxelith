@@ -1,0 +1,106 @@
+{
+  "ack_rows": {
+    "noisy": 28941000,
+    "steady": 825000
+  },
+  "before_shutdown": {
+    "admission_refusals": {
+      "capacity": 618,
+      "limit": 0,
+      "share": 0
+    },
+    "admission_refusals_by_tenant": {
+      "noisy": {
+        "capacity": 618,
+        "limit": 0,
+        "share": 0
+      }
+    },
+    "backpressure_rejections": 618,
+    "compaction_bytes_in": 495862358,
+    "compaction_bytes_out": 74718680,
+    "compaction_rounds": 46,
+    "compaction_unfit_groups": 0,
+    "compactions": 25,
+    "fatal": null,
+    "flush_memory_exclusive": 0,
+    "flush_memory_overshoot_max_bytes": 0,
+    "flush_memory_overshoots": 0,
+    "flush_memory_oversized": 0,
+    "flushed_bytes": 472828432,
+    "flushed_rows": 29565500,
+    "flushes": 192,
+    "ingest_bytes": 5269995663,
+    "ingest_requests": 60150,
+    "ingested_rows": 29766000,
+    "maintenance_flush_reserve_bytes": 402669568,
+    "maintenance_measured_peak_bytes": 1041348103,
+    "maintenance_memory_budget_bytes": 1610612736,
+    "maintenance_reserved_bytes": 314237952,
+    "maintenance_reserved_peak_bytes": 1310630912,
+    "malloc_trim_fallbacks": 14,
+    "malloc_trim_micros": 6457064,
+    "malloc_trims": 18,
+    "malloc_trims_coalesced": 1,
+    "manifest_version": 218,
+    "memtable_bytes": 87656450,
+    "memtable_pressure_freezes": 0,
+    "merge_flush_priority_abandons": 0,
+    "merge_memory_abandons": 0,
+    "merge_memory_deferred": 0,
+    "merge_memory_overshoot_max_bytes": 25140490,
+    "merge_memory_overshoots": 26,
+    "merge_memory_overshoots_above_output_batch": 0,
+    "merge_stale_discards": 0,
+    "rejected_rows": 0,
+    "retention_bytes_deleted": 0,
+    "retention_segments_deleted": 0,
+    "segment_bytes": 51684754,
+    "segment_rows": 29565500,
+    "segments": 17,
+    "wal_committed_seq": 59532,
+    "wal_segments": 3
+  },
+  "driver_sha256": "d72c5b83b2cf6a5596d2aa79d723867366f2cf28c2fcb13d711a2b3e7ca49f01",
+  "end": {
+    "available_kib": 30610776,
+    "free_disk_bytes": 528773120000,
+    "load1": 5.81787109375,
+    "utc": "2026-12-15T07:18:23.090343+00:00"
+  },
+  "guards": {
+    "initial": {
+      "max_rss_kib": 5415412,
+      "min_available_kib": 25019252,
+      "pid": 64920
+    },
+    "reopen": {
+      "max_rss_kib": 545720,
+      "min_available_kib": 30192324,
+      "pid": 65164
+    }
+  },
+  "live_count": {
+    "noisy": 28941000,
+    "steady": 825000
+  },
+  "mode": "load",
+  "name": "candidate-2",
+  "reopened_count": {
+    "noisy": 28941000,
+    "steady": 825000
+  },
+  "reopened_state": {
+    "memtable_bytes": 0,
+    "segment_rows": 29766000,
+    "segments": 15,
+    "wal_committed_seq": 59532
+  },
+  "server_sha256": "db22666c97f72fbdd50788d65ae06cca41591477d440ee78105ae7ff76aa61ef",
+  "start": {
+    "available_kib": 30776204,
+    "free_disk_bytes": 528796405760,
+    "load1": 1.78466796875,
+    "utc": "2026-12-15T07:15:12.006541+00:00"
+  }
+}
