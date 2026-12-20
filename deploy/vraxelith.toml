@@ -49,6 +49,7 @@ compaction = true
 
 [query]
 memory_limit_bytes = 536870912
+shared_memory_limit_bytes = 1073741824  # SQL and trace lookups together
 max_concurrent_queries = 16
 timeout = "60s"
 max_result_rows = 100000

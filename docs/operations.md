@@ -175,10 +175,24 @@ defaults are in the Default column ("-" = none listed). An example file is
 
 | Key | Default | Meaning |
 |---|---|---|
-| `query.*` | - | Per-query memory limit, concurrency, timeout, result rows |
+| `query.memory_limit_bytes` | 512 MiB | DataFusion operator reservation limit per query |
+| `query.shared_memory_limit_bytes` | 1 GiB | Operator reservation budget for SQL and trace lookups together on one server. Must be positive |
+| `query.max_concurrent_queries` | 16 | Slots shared by both endpoints |
+| `query.timeout` | `60s` | Query execution deadline |
+| `query.max_result_rows` | 100,000 | Maximum rows returned per query |
 | `retention.logs/spans/metrics` | - | Whole segments older than this are deleted (min `1h`) |
 | `logging.format` | `text` | `json` recommended in production |
 | `logging.filter` | `info` | `RUST_LOG` overrides |
+
+The smaller available budget applies. Operators that can spill may use
+temporary disk; otherwise memory exhaustion returns HTTP 400 with a
+`Resources exhausted` error and no partial rows. A shared-limit error can
+clear when other queries finish. Narrow the query for a persistent
+per-query failure. Slot exhaustion is still HTTP 429; timeout is 408.
+Tenants do not have reserved query headroom. These settings do not bound
+RSS, input snapshots, or response buffers. Some mandatory DataFusion
+allocations can temporarily exceed a limit; the server stops that query
+and accounts for the bytes until released.
 
 ### API keys
 
@@ -304,6 +318,11 @@ one JSON object per row, keyed by column name.
   flush and merge overshoot counters, `merge_memory_abandons`,
   `merge_memory_deferred`, `compaction_unfit_groups`),
   `vraxelith_engine_fatal`;
+* aggregate query gauges `vraxelith_query_memory_limit_bytes`,
+  `vraxelith_query_memory_reserved_bytes`, `vraxelith_query_memory_peak_bytes`
+  and `vraxelith_query_memory_forced_overruns` (mandatory growth events
+  above either cap). `/admin/stats` has the same fields without the
+  `vraxelith_` prefix. Peak and event count are since server start;
 * ingest request counters by transport/signal/outcome;
 * latency summaries;
 * auth failures.

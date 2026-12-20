@@ -24,6 +24,7 @@
 //! Filters are reported to DataFusion as `Inexact`, so they are always
 //! re-applied above the scan; pruning only ever removes data that cannot match.
 
+mod memory;
 mod pruning;
 mod verified_store;
 
@@ -41,7 +42,6 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result as DfResult};
-use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::utils::conjunction;
@@ -51,10 +51,13 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use vraxelith_model::Signal;
 use vraxelith_storage::{Engine, SegmentHandle, StreamKey};
 
+pub use memory::QueryMemory;
+use memory::QueryPool;
 pub use pruning::{TimeRange, extract_time_range, extract_trace_ids};
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +96,8 @@ pub struct QueryConfig {
     /// Memory limit for one query's operators (sorts, aggregations, joins).
     /// Operators that support spilling spill; others fail the query.
     pub memory_limit_bytes: usize,
+    /// Aggregate reservation budget for all sessions on one QueryEngine.
+    pub shared_memory_limit_bytes: usize,
     pub max_concurrent_queries: usize,
     pub timeout: Duration,
     pub max_result_rows: usize,
@@ -104,6 +109,7 @@ impl Default for QueryConfig {
     fn default() -> Self {
         Self {
             memory_limit_bytes: 512 << 20,
+            shared_memory_limit_bytes: 1 << 30,
             max_concurrent_queries: 16,
             timeout: Duration::from_secs(60),
             max_result_rows: 100_000,
@@ -119,24 +125,47 @@ pub struct QueryEngine {
     engine: Arc<Engine>,
     cfg: QueryConfig,
     slots: Arc<Semaphore>,
+    memory: Arc<Mutex<QueryMemory>>,
 }
 
 impl QueryEngine {
     pub fn new(engine: Arc<Engine>, cfg: QueryConfig) -> Self {
         let slots = Arc::new(Semaphore::new(cfg.max_concurrent_queries));
-        Self { engine, cfg, slots }
+        Self {
+            engine,
+            cfg,
+            slots,
+            memory: Default::default(),
+        }
     }
 
     pub fn config(&self) -> &QueryConfig {
         &self.cfg
     }
 
-    /// A DataFusion session that can only see `tenant`'s data.
+    /// Current and peak operator reservations across this engine's sessions.
+    /// Not a measurement of live heap or the memtable charge.
+    pub fn memory(&self) -> QueryMemory {
+        *self.memory.lock()
+    }
+
+    /// A DataFusion session that can only see `tenant`'s data. It shares
+    /// this engine's pool, but direct callers own cancellation and timeout.
+    /// Reusing a session also shares its local cap across its plans.
     pub fn session(&self, tenant: &str) -> Result<SessionContext, QueryError> {
+        Ok(self.new_session(tenant)?.0)
+    }
+
+    fn new_session(&self, tenant: &str) -> Result<(SessionContext, Arc<QueryPool>), QueryError> {
         vraxelith_storage::validate_tenant(tenant)
             .map_err(|e| QueryError::Invalid(e.to_string()))?;
+        let pool = Arc::new(QueryPool::new(
+            self.cfg.memory_limit_bytes,
+            self.memory.clone(),
+            self.cfg.shared_memory_limit_bytes,
+        ));
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(self.cfg.memory_limit_bytes)))
+            .with_memory_pool(pool.clone())
             .build_arc()?;
         let segments = Arc::new(verified_store::VerifiedSegments::default());
         let url = ObjectStoreUrl::parse(verified_store::URL)?;
@@ -154,7 +183,7 @@ impl QueryEngine {
             };
             ctx.register_table(signal.table_name(), Arc::new(table))?;
         }
-        Ok(ctx)
+        Ok((ctx, pool))
     }
 
     /// Run a read-only SQL query for `tenant`, enforcing the concurrency
@@ -167,16 +196,27 @@ impl QueryEngine {
             .clone()
             .try_acquire_owned()
             .map_err(|_| QueryError::Overloaded)?;
-        let ctx = self.session(tenant)?;
+        let (ctx, pool) = self.new_session(tenant)?;
+        let mut overrun = pool.overrun.subscribe();
         let max_rows = self.cfg.max_result_rows;
         let run = async {
             let df = ctx.sql_with_options(sql, read_only_options()).await?;
             let plan = df.create_physical_plan().await?;
             collect_bounded(plan, ctx.task_ctx(), max_rows).await
         };
-        tokio::time::timeout(self.cfg.timeout, run)
-            .await
-            .map_err(|_| QueryError::Timeout(self.cfg.timeout))?
+        tokio::select! {
+            result = tokio::time::timeout(self.cfg.timeout, run) => {
+                // Growth and completion may occur in the same poll.
+                if !*overrun.borrow() {
+                    return result.map_err(|_| QueryError::Timeout(self.cfg.timeout))?;
+                }
+            }
+            _ = overrun.changed() => {}
+        }
+        Err(DataFusionError::ResourcesExhausted(
+            "query memory limit exceeded by mandatory operator allocation".into(),
+        )
+        .into())
     }
 
     /// The physical plan of a query, for EXPLAIN-style introspection.

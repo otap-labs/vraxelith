@@ -18,8 +18,9 @@ possible.
 
 ## 2. Tables and isolation
 
-`QueryEngine::session(tenant)` creates a fresh DataFusion `SessionContext` with its own
-memory pool. It registers three `TelemetryTable` providers (`logs`, `spans`, `metrics`)
+`QueryEngine::session(tenant)` creates a fresh DataFusion `SessionContext` with a
+local spill policy and a shared reservation budget. It registers three
+`TelemetryTable` providers (`logs`, `spans`, `metrics`)
 bound to `(tenant, signal)`.
 
 Only these tables exist. The following are rejected (`SQLOptions` with
@@ -151,17 +152,65 @@ probes.
 | Control | Mechanism | Failure seen by client |
 |---|---|---|
 | Concurrency | Semaphore (`max_concurrent_queries`), non-blocking acquire | 429 / `Overloaded` |
-| Memory | Per-query `FairSpillPool(memory_limit_bytes)` (1) | 400 "Resources exhausted" |
+| Operator reservations | Per-query `FairSpillPool` and shared query limit (1) | 400 "Resources exhausted" if spilling cannot help |
 | Time | `tokio::time::timeout` (2) | 408 / `Timeout` |
 | Result size | Streaming collection aborts after `max_result_rows` | 413 / `TooManyRows` |
 
 1. Sorts/aggregations spill or fail.
 2. Dropping the stream cancels DataFusion tasks.
 
-Memory not covered by the pool (RISKS R-06):
+### 4.1 Reservation ownership and lifetime
 
-* the memtable snapshot (shared, already resident),
-* Parquet decode buffers.
+`vraxelith_server::start` creates one `QueryEngine` in `AppState`. SQL and
+trace-by-ID share it: `trace` validates the ID and calls `sql`. Each call
+acquires a slot and builds a fresh session, `RuntimeEnv`, catalog and
+verified segment store. The runtime receives a DataFusion `MemoryPool`
+adapter with its own `FairSpillPool` and the engine's shared ledger. There
+is no process singleton. Independently constructed embedded engines have
+independent budgets. Plans in a reused embedded session also share that
+session's local limit.
+
+`try_grow` checks the per-session sum and engine-wide sum, asks DataFusion
+to enforce local spill shares, then records the grant under one lock. No
+partial grant is visible on failure. No lock spans execution, disk I/O
+or an await. The local sum matters when another spillable consumer joins
+after an earlier one has already taken more than its new share.
+
+The operator's `MemoryReservation` holds the pool via its registration.
+Splitting a reservation transfers bytes, not a new grant. Shrink, free
+and final drop return bytes to both budgets. Dropping a session, timing
+out or cancelling does not reset the ledger: any surviving tasks still
+own their reservations until they drop them. A later query can reuse
+space immediately upon release.
+
+**Limit of enforcement.** DataFusion 55.2.0 requires `MemoryPool::grow`
+to succeed, unlike `try_grow`. Some joins use it for already-allocated
+state, e.g. a nested-loop fallback's first batch. These notifications can
+temporarily exceed either limit. Count the full amount, including in the
+peak, block further discretionary growth against that debt and signal the
+offending `sql`/`trace` call to stop with a resource error. Cancellation
+is cooperative, not preemptive. Direct callers of `session()` manage
+execution themselves. This is a limit on **fallible grants**, not a hard
+bound on every allocation or RSS.
+
+**What is not another grant.** A memory scan does not reserve the
+memtable's input again. Shared inputs remain in the storage ledger through
+publication until the last view drops. DataFusion operators may reserve
+estimates for their working sets, including batches they buffer; these
+claims are not disjoint physical allocations. Do not add them to heap
+measurements. Planning, snapshot metadata, Parquet decode buffers,
+collected results and JSON encoding can allocate outside both budgets.
+
+### 4.2 Tenant scheduling is a separate decision
+
+The aggregate limit is first-come, first-served. `FairSpillPool` apportions
+space among a session's spillable **operators**, not tenants. Several
+queries from one tenant can leave a later tenant with too little memory
+even when slots are free. The [overlap experiment](../../bench-results/2026-12-15-query-pool/README.md)
+shows this directly. Guaranteeing headroom would require a policy for
+reserving capacity or queueing queries, including when to let others
+borrow idle shares and how to handle outstanding grants. This change
+does not introduce such a policy.
 
 ## 5. Example plans
 

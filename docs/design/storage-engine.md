@@ -916,7 +916,7 @@ Tests per scenario:
 | WAL queue | `max(256 MiB, max_record)` bytes in flight | derived |
 | Memtables (hard limit) | Exceeding it -> retryable `RESOURCE_EXHAUSTED`; checked under `ingest_order`, exact under concurrency | `storage.*` |
 | Memtables (freeze) | Freeze at `memtable_flush_bytes` or `memtable_max_age` | `storage.*` |
-| Query operators | Per-query `FairSpillPool` | `query.memory_limit_bytes` |
+| Query operators | [Local spill policy and shared reservation budget](query.md#4-resource-controls) | `query.memory_limit_bytes`, `query.shared_memory_limit_bytes` |
 | Concurrent queries | Semaphore | `query.max_concurrent_queries` |
 | Request size | Decoded size limit (gRPC and HTTP, post-decompression) | `server.max_request_bytes` |
 | Trace filters | One per segment, loaded lazily, **not evicted** | RISKS R-09 |

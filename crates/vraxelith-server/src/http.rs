@@ -455,6 +455,19 @@ async fn ready(State(s): S) -> Response {
     }
 }
 
+fn query_memory(s: &AppState) -> [(&'static str, u64); 4] {
+    let memory = s.query.memory();
+    [
+        (
+            "query_memory_limit_bytes",
+            s.query.config().shared_memory_limit_bytes as u64,
+        ),
+        ("query_memory_reserved_bytes", memory.reserved_bytes as u64),
+        ("query_memory_peak_bytes", memory.peak_bytes as u64),
+        ("query_memory_forced_overruns", memory.forced_overruns),
+    ]
+}
+
 async fn metrics(State(s): S, headers: HeaderMap) -> Response {
     if let Err(e) = authorize(&s, &headers, Role::Admin) {
         return e.into_response();
@@ -472,6 +485,12 @@ async fn metrics(State(s): S, headers: HeaderMap) -> Response {
                 );
             }
         }
+    }
+    for (name, value) in query_memory(&s) {
+        let _ = writeln!(
+            out,
+            "# TYPE vraxelith_{name} gauge\nvraxelith_{name} {value}"
+        );
     }
     let refusals = st.admission_refusals;
     let _ = writeln!(
@@ -504,7 +523,13 @@ async fn metrics(State(s): S, headers: HeaderMap) -> Response {
 
 async fn admin_stats(State(s): S, headers: HeaderMap) -> Response {
     match authorize(&s, &headers, Role::Admin) {
-        Ok(_) => axum::Json(s.engine.stats()).into_response(),
+        Ok(_) => {
+            let mut stats = serde_json::json!(s.engine.stats());
+            for (name, value) in query_memory(&s) {
+                stats[name] = value.into();
+            }
+            axum::Json(stats).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }
