@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::Int64Type;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use vraxelith_model::{hex_lower, synth};
 use vraxelith_query::{QueryConfig, QueryEngine, QueryError};
 use vraxelith_storage::{Engine, EngineConfig, OtlpRequest};
@@ -24,6 +25,192 @@ fn count(batches: &[RecordBatch]) -> i64 {
 
 fn rows(batches: &[RecordBatch]) -> usize {
     batches.iter().map(|b| b.num_rows()).sum()
+}
+
+const MIB: usize = 1 << 20;
+
+#[tokio::test]
+async fn overlapping_sessions_cannot_each_take_the_same_headroom() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, _) = Engine::open(EngineConfig::new(d.path())).await.unwrap();
+    let q = QueryEngine::new(
+        e,
+        QueryConfig {
+            memory_limit_bytes: 8 * MIB,
+            shared_memory_limit_bytes: 10 * MIB,
+            ..Default::default()
+        },
+    );
+    let reserve = |tenant| {
+        let ctx = q.session(tenant).unwrap();
+        MemoryConsumer::new("held operator").register(ctx.task_ctx().memory_pool())
+    };
+    let first = reserve("noisy");
+    let other = reserve("quiet");
+    first.try_grow(6 * MIB).unwrap();
+    let result = other.try_grow(6 * MIB);
+    assert!(
+        result.is_err(),
+        "reserved {} + {} against 10 MiB",
+        first.size(),
+        other.size()
+    );
+    assert_eq!(other.size(), 0);
+    assert_eq!(q.memory().reserved_bytes, 6 * MIB);
+    other.try_grow(4 * MIB).unwrap();
+    let split = first.split(2 * MIB);
+    assert_eq!(q.memory().reserved_bytes, 10 * MIB);
+    assert!(first.try_grow(1).is_err());
+    drop(split);
+    drop(first);
+    other.try_resize(8 * MIB).unwrap();
+    assert!(other.new_empty().try_grow(1).is_err());
+    assert_eq!(q.memory().reserved_bytes, 8 * MIB);
+    drop(other);
+    assert_eq!(q.memory().reserved_bytes, 0);
+    assert_eq!(q.memory().peak_bytes, 10 * MIB);
+}
+
+#[tokio::test]
+async fn competing_grants_are_atomic_and_spillable_consumers_keep_the_local_cap() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, _) = Engine::open(EngineConfig::new(d.path())).await.unwrap();
+    let q = QueryEngine::new(
+        e,
+        QueryConfig {
+            memory_limit_bytes: 8 * MIB,
+            shared_memory_limit_bytes: 10 * MIB,
+            ..Default::default()
+        },
+    );
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let racers = ["noisy", "quiet"].map(|id| {
+        let ctx = q.session(id).unwrap();
+        let r = MemoryConsumer::new(id).register(ctx.task_ctx().memory_pool());
+        let gate = barrier.clone();
+        std::thread::spawn(move || {
+            gate.wait();
+            (r.try_grow(6 * MIB), r)
+        })
+    });
+    let results = racers.map(|h| h.join().unwrap());
+    assert_eq!(
+        results.iter().filter(|(result, _)| result.is_ok()).count(),
+        1
+    );
+    assert_eq!(q.memory().peak_bytes, 6 * MIB);
+    drop(results);
+
+    let ctx = q.session("quiet").unwrap();
+    let consumer = || {
+        MemoryConsumer::new("sort")
+            .with_can_spill(true)
+            .register(ctx.task_ctx().memory_pool())
+    };
+    let a = consumer();
+    a.try_grow(6 * MIB).unwrap();
+    let b = consumer();
+    // The late spiller's nominal 4 MiB share would exceed the 8 MiB total.
+    assert!(b.try_grow(3 * MIB).is_err());
+    a.shrink(4 * MIB);
+    assert!(b.try_grow(5 * MIB).is_err()); // fair share, not aggregate exhaustion
+    b.try_grow(4 * MIB).unwrap();
+    drop((a, b));
+    assert_eq!(q.memory().reserved_bytes, 0);
+}
+
+#[tokio::test]
+async fn mandatory_growth_remains_visible_and_blocks_other_grants_until_released() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, _) = Engine::open(EngineConfig::new(d.path())).await.unwrap();
+    let q = QueryEngine::new(
+        e,
+        QueryConfig {
+            shared_memory_limit_bytes: 100,
+            ..Default::default()
+        },
+    );
+    let reserve = |tenant| {
+        MemoryConsumer::new("join bitmap")
+            .register(q.session(tenant).unwrap().task_ctx().memory_pool())
+    };
+    let a = reserve("a");
+    let b = reserve("b");
+    a.try_grow(90).unwrap();
+    b.grow(20);
+    assert_eq!(q.memory().forced_overruns, 1);
+    assert_eq!(q.memory().reserved_bytes, 110);
+    assert_eq!(q.memory().peak_bytes, 110);
+    assert!(a.try_grow(1).is_err());
+    drop(b);
+    a.try_grow(10).unwrap();
+    drop(a);
+    assert_eq!(q.memory().reserved_bytes, 0);
+}
+
+#[tokio::test]
+async fn mandatory_join_growth_stops_the_query_instead_of_returning_partial_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, _) = Engine::open(EngineConfig::new(d.path())).await.unwrap();
+    e.ingest(
+        "a",
+        OtlpRequest::Logs(synth::logs_request(7, 1, 50, BASE, MIN)),
+    )
+    .await
+    .unwrap();
+    let q = QueryEngine::new(
+        e,
+        QueryConfig {
+            shared_memory_limit_bytes: 1,
+            target_partitions: 1,
+            ..Default::default()
+        },
+    );
+    // DataFusion's nested-loop spill fallback force-grows its first batch.
+    let err = q
+        .sql(
+            "a",
+            "SELECT a.body FROM logs a JOIN logs b ON a.body <> b.body",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("mandatory operator allocation"),
+        "{err}"
+    );
+    assert!(q.memory().forced_overruns > 0);
+    assert_eq!(q.memory().reserved_bytes, 0);
+    assert_eq!(
+        rows(&q.sql("a", "SELECT body FROM logs").await.unwrap()),
+        50
+    );
+}
+
+#[tokio::test]
+async fn trace_lookup_uses_the_same_budget_and_releases_it_after_an_error() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, _) = Engine::open(EngineConfig::new(d.path())).await.unwrap();
+    let (spans, ids) = synth::traces_request(2, 5, 100, BASE, MIN);
+    e.ingest("quiet", OtlpRequest::Traces(spans)).await.unwrap();
+    let id = hex_lower(&ids[0]);
+    let q = QueryEngine::new(
+        e,
+        QueryConfig {
+            shared_memory_limit_bytes: 32 * MIB,
+            target_partitions: 1,
+            ..Default::default()
+        },
+    );
+    let busy = MemoryConsumer::new("other operation")
+        .register(q.session("noisy").unwrap().task_ctx().memory_pool());
+    busy.try_grow(32 * MIB).unwrap();
+    let err = q.trace("quiet", &id).await.unwrap_err();
+    assert!(matches!(err, QueryError::MemoryContention), "{err}");
+    assert_eq!(q.memory().reserved_bytes, 32 * MIB);
+    drop(busy);
+    assert_eq!(rows(&q.trace("quiet", &id).await.unwrap()), 100);
+    assert_eq!(q.memory().reserved_bytes, 0);
+    assert_eq!(rows(&q.trace("noisy", &id).await.unwrap()), 0);
 }
 
 /// 4 flushed minute-partitions of spans plus one unflushed batch in the memtable.
@@ -84,6 +271,11 @@ async fn projected_sql_result_keeps_input_alive_but_aggregate_does_not() {
     let key = vraxelith_storage::StreamKey::new("t", vraxelith_model::Signal::Logs);
     let input = e.snapshot(&key);
     let projected = q.sql("t", "SELECT body FROM logs LIMIT 3").await.unwrap();
+    assert_eq!(
+        q.memory().peak_bytes,
+        0,
+        "a bare projection adds no input charge"
+    );
     let aggregate = q.sql("t", "SELECT count(*) FROM logs").await.unwrap();
     assert_eq!(rows(&projected), 3);
     assert_eq!(
@@ -96,6 +288,7 @@ async fn projected_sql_result_keeps_input_alive_but_aggregate_does_not() {
         projected[0].column(0).as_string::<i32>().values().as_ptr()
     );
     drop(input);
+    assert_eq!(q.memory().reserved_bytes, 0);
     e.flush(true).await.unwrap();
     assert_eq!(e.stats().memtable_retained_bytes, size as u64);
     let err = e
@@ -311,6 +504,13 @@ fn result_size_memory_and_timeout_limits() {
             )
             .await;
         assert!(matches!(r, Err(QueryError::Timeout(_))), "{r:?}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while q.memory().reserved_bytes != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     });
 }
 
@@ -326,11 +526,21 @@ fn concurrency_limit_is_enforced() {
                 q.sql("acme", "SELECT count(*) FROM spans a, spans b, spans c WHERE a.name <> b.name AND b.kind <> c.kind").await
             })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while q.memory().reserved_bytes == 0 {
+                assert!(!slow.is_finished());
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         assert!(!slow.is_finished(), "slow query finished too early");
         assert!(matches!(q.sql("acme", "SELECT 1").await, Err(QueryError::Overloaded)));
         slow.abort();
         let _ = slow.await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while q.memory().reserved_bytes != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         assert!(q.sql("acme", "SELECT 1").await.is_ok());
     });
 }

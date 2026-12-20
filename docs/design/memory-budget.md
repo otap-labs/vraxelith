@@ -1,8 +1,8 @@
 # Process-wide memory budget and per-tenant admission
 
 Milestone 4, PLAN step 13 (R-10, R-28). **Status: tenant floors, pressure
-flushing and snapshot-held charges implemented.** The shared query pool,
-transport budget and process-wide limit remain design work.
+flushing, snapshot-held charges and shared query reservations implemented.**
+The transport budget and process-wide limit remain design work.
 
 **Revision 2** (after review of PR #25) replaces section 6 with:
 - one admission rule for every batch;
@@ -136,7 +136,7 @@ are dropped (6.6).
 | Unflushed memtable Arrow bytes | live | global memtable limit | per-tenant shares within it (first change) |
 | Flushed memtable bytes still held by snapshots or results | live | memtable limit and tenant floors | same charge until the last shared buffer drops |
 | Flush and merge preparation | reserved, checked at checkpoints | maintenance budget, flush reserve | unchanged; the flush reserve is never lent |
-| Query operator state | reserved | 512 MiB per query, 16 queries | one process-wide query pool with a per-query cap (step 3) |
+| Query operator state | reserved | 1 GiB shared per server, 512 MiB per query by default | [fallible grants, not a physical bound](query.md#41-reservation-ownership-and-lifetime) |
 | In-flight ingest requests (body, decoded request, batch) | live | per-request size only | an in-flight byte budget at the transport (step 4) |
 | WAL queue | live | 256 MiB | unchanged |
 | Scans, results, response JSON, handles, filters | live | partly by row limits | measured; not budgeted in these steps |
@@ -610,9 +610,11 @@ It does not:
    - **No time bound.** Embedded callers can hold snapshots indefinitely
      (6.6). Retained bytes reduce available capacity, are not flush
      candidates and are reported per tenant in `/admin/stats`.
-3. **One process-wide query pool.** One shared DataFusion pool, for
-   example 1 GiB, with a per-query cap, instead of 16 separate 512 MiB
-   pools (8 GiB in total today). Baseline peak: 140 MiB.
+3. **One shared query budget per server (implemented).** DataFusion
+   reservations share 1 GiB by default, with the existing 512 MiB
+   per-query cap. The historical 16 independent pools allowed 8 GiB;
+   section 4.1 observed up to 140 MiB. See [query limits](query.md#4-resource-controls)
+   for mandatory growth and the separate tenant scheduling decision.
 4. **In-flight ingest budget at the transport.** Count decompressed
    bodies, plus a decode factor, before decoding; refuse with 503 above
    the cap. Baseline peak: 15 MiB of bodies; unbounded in principle.

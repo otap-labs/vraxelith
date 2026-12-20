@@ -175,10 +175,27 @@ defaults are in the Default column ("-" = none listed). An example file is
 
 | Key | Default | Meaning |
 |---|---|---|
-| `query.*` | - | Per-query memory limit, concurrency, timeout, result rows |
+| `query.memory_limit_bytes` | 512 MiB | DataFusion operator reservation limit per query |
+| `query.shared_memory_limit_bytes` | 1 GiB | Operator reservation budget for SQL and trace lookups together on one server. Must be positive |
+| `query.max_concurrent_queries` | 16 | Slots shared by both endpoints |
+| `query.timeout` | `60s` | Query execution deadline |
+| `query.max_result_rows` | 100,000 | Maximum rows returned per query |
 | `retention.logs/spans/metrics` | - | Whole segments older than this are deleted (min `1h`) |
 | `logging.format` | `text` | `json` recommended in production |
 | `logging.filter` | `info` | `RUST_LOG` overrides |
+
+The smaller available budget applies. Operators can spill to temporary
+disk. If that cannot resolve a memory shortage, SQL and trace lookups
+return no partial rows. **HTTP 429** with `Retry-After: 1` means competing
+reservations prevented a grant that could fit alone. Retry with backoff.
+**HTTP 400** (`Resources exhausted`) means the query's own reservations
+and requested growth cannot fit its local policy or the shared cap even
+without competitors. Narrow the query or review the limits. Slot
+exhaustion is still HTTP 429; timeout is 408.
+Tenants do not have reserved query headroom. These settings do not bound
+RSS, input snapshots, or response buffers. Some mandatory DataFusion
+allocations can temporarily exceed a limit; the server stops that query
+and accounts for the bytes until released.
 
 ### API keys
 
@@ -304,6 +321,11 @@ one JSON object per row, keyed by column name.
   flush and merge overshoot counters, `merge_memory_abandons`,
   `merge_memory_deferred`, `compaction_unfit_groups`),
   `vraxelith_engine_fatal`;
+* aggregate query gauges `vraxelith_query_memory_limit_bytes`,
+  `vraxelith_query_memory_reserved_bytes`, `vraxelith_query_memory_peak_bytes`
+  and `vraxelith_query_memory_forced_overruns` (mandatory growth events
+  above either cap). `/admin/stats` has the same fields without the
+  `vraxelith_` prefix. Peak and event count are since server start;
 * ingest request counters by transport/signal/outcome;
 * latency summaries;
 * auth failures.
@@ -537,7 +559,8 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | 503 with `Retry-After` on ingest | Temporary capacity, tenant share, or engine read-only | Back off; check `/admin/stats` |
 | 400 / `INVALID_ARGUMENT` asking to split the batch | Its **accepted rows alone** exceed the entire memtable limit | Split it rather than retrying unchanged. No rows from a refused request reach the WAL |
 | Queries return 413 | Result above `query.max_result_rows` | Add `LIMIT` or aggregate |
-| Queries return 429 | `max_concurrent_queries` reached | Retry, or raise the limit if memory allows |
+| Queries return 429 | No free query slot or temporary shared memory contention | Retry with backoff, respecting `Retry-After` |
+| Queries return 400 `Resources exhausted` | The query cannot fit alone | Narrow the query or review both memory limits |
 
 1. Restore from backup, or (accepting loss) move the damaged WAL file and
    later ones aside.

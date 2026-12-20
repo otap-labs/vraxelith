@@ -290,6 +290,7 @@ async fn end_to_end_ingest_query_auth_isolation_and_restart() {
         .unwrap();
     let text = r.text().await.unwrap();
     assert!(text.contains("vraxelith_engine_ingested_rows"), "{text}");
+    assert!(text.contains("vraxelith_query_memory_peak_bytes "));
     assert!(
         text.contains("vraxelith_ingest_requests_total{transport=\"grpc\""),
         "{text}"
@@ -696,6 +697,100 @@ async fn pinned_input_is_retryable_and_tenant_breakdown_is_admin_only() {
         .await
         .unwrap();
     assert_eq!(server.engine().stats().wal_committed_seq, 2);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_query_contention_is_retryable_over_http() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = config(d.path(), "");
+    let limit = 128 << 20;
+    cfg.query.shared_memory_limit_bytes = limit;
+    let server = vraxelith_server::start(cfg).await.unwrap();
+    server
+        .engine()
+        .ingest(
+            "acme",
+            vraxelith_storage::OtlpRequest::Logs(synth::logs_request(1, 1, 500, BASE, 1)),
+        )
+        .await
+        .unwrap();
+
+    let busy = MemoryConsumer::new("competing query").register(
+        server
+            .state
+            .query
+            .session("globex")
+            .unwrap()
+            .task_ctx()
+            .memory_pool(),
+    );
+    busy.try_grow(limit).unwrap();
+    let http = reqwest::Client::new();
+    let query = || {
+        http.post(format!("http://{}/api/v1/query", server.http_addr))
+        .bearer_auth(ACME_QUERY)
+        .json(&serde_json::json!({
+            "sql": "SELECT count(*) AS n FROM logs a JOIN logs b ON a.service_name = b.service_name"
+        }))
+    };
+    let refused = query().send().await.unwrap();
+    assert_eq!(refused.status(), 429);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    drop(busy);
+    let retry = query().send().await.unwrap();
+    assert_eq!(retry.status(), 200);
+    let result: serde_json::Value = retry.json().await.unwrap();
+    assert_eq!(result["rows"][0]["n"], 500 * 500);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_query_limit_reaches_http_without_affecting_ingest() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = config(d.path(), "[query]\nshared_memory_limit_bytes = 1");
+    let server = vraxelith_server::start(cfg).await.unwrap();
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::new();
+    let mut logs = LogsServiceClient::connect(format!("http://{}", server.grpc_addr))
+        .await
+        .unwrap();
+    logs.export(bearer(
+        tonic::Request::new(synth::logs_request(1, 1, 500, BASE, 1)),
+        ACME_INGEST,
+    ))
+    .await
+    .unwrap();
+    let (status, body) = sql(
+        &http,
+        &base,
+        ACME_QUERY,
+        "SELECT a.body, b.body AS other FROM logs a
+         JOIN logs b ON a.severity_number = b.severity_number",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("shared query memory"),
+        "{body}"
+    );
+    assert_eq!(sql(&http, &base, ACME_QUERY, "SELECT 1").await.0, 200);
+    let stats: serde_json::Value = http
+        .get(format!("{base}/admin/stats"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["query_memory_limit_bytes"], 1);
+    assert_eq!(stats["query_memory_reserved_bytes"], 0);
     server.shutdown().await.unwrap();
 }
 
