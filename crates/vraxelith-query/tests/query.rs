@@ -205,7 +205,7 @@ async fn trace_lookup_uses_the_same_budget_and_releases_it_after_an_error() {
         .register(q.session("noisy").unwrap().task_ctx().memory_pool());
     busy.try_grow(32 * MIB).unwrap();
     let err = q.trace("quiet", &id).await.unwrap_err();
-    assert!(err.is_client_error(), "{err}");
+    assert!(matches!(err, QueryError::MemoryContention), "{err}");
     assert_eq!(q.memory().reserved_bytes, 32 * MIB);
     drop(busy);
     assert_eq!(rows(&q.trace("quiet", &id).await.unwrap()), 100);

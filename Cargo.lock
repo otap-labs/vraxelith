@@ -4114,6 +4114,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "datafusion",
  "fail",
  "flate2",
  "futures",

@@ -184,11 +184,14 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `logging.format` | `text` | `json` recommended in production |
 | `logging.filter` | `info` | `RUST_LOG` overrides |
 
-The smaller available budget applies. Operators that can spill may use
-temporary disk; otherwise memory exhaustion returns HTTP 400 with a
-`Resources exhausted` error and no partial rows. A shared-limit error can
-clear when other queries finish. Narrow the query for a persistent
-per-query failure. Slot exhaustion is still HTTP 429; timeout is 408.
+The smaller available budget applies. Operators can spill to temporary
+disk. If that cannot resolve a memory shortage, SQL and trace lookups
+return no partial rows. **HTTP 429** with `Retry-After: 1` means competing
+reservations prevented a grant that could fit alone. Retry with backoff.
+**HTTP 400** (`Resources exhausted`) means the query's own reservations
+and requested growth cannot fit its local policy or the shared cap even
+without competitors. Narrow the query or review the limits. Slot
+exhaustion is still HTTP 429; timeout is 408.
 Tenants do not have reserved query headroom. These settings do not bound
 RSS, input snapshots, or response buffers. Some mandatory DataFusion
 allocations can temporarily exceed a limit; the server stops that query
@@ -556,7 +559,8 @@ measurable acceptance criteria, are PLAN step 28 (milestone 6).
 | 503 with `Retry-After` on ingest | Temporary capacity, tenant share, or engine read-only | Back off; check `/admin/stats` |
 | 400 / `INVALID_ARGUMENT` asking to split the batch | Its **accepted rows alone** exceed the entire memtable limit | Split it rather than retrying unchanged. No rows from a refused request reach the WAL |
 | Queries return 413 | Result above `query.max_result_rows` | Add `LIMIT` or aggregate |
-| Queries return 429 | `max_concurrent_queries` reached | Retry, or raise the limit if memory allows |
+| Queries return 429 | No free query slot or temporary shared memory contention | Retry with backoff, respecting `Retry-After` |
+| Queries return 400 `Resources exhausted` | The query cannot fit alone | Narrow the query or review both memory limits |
 
 1. Restore from backup, or (accepting loss) move the damaged WAL file and
    later ones aside.

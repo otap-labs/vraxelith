@@ -301,7 +301,7 @@ even when pruning is imperfect.
 | Limit | Behaviour when exceeded |
 |---|---|
 | Concurrent queries | Rejected immediately (HTTP 429) |
-| Operator memory per query and across the server | Spill or fail (HTTP 400 "Resources exhausted"); [reservation limits](design/query.md#4-resource-controls) |
+| Operator memory per query and across the server | Spill or fail: HTTP 429 for shared contention, 400 if the query cannot fit alone; [reservation limits](design/query.md#4-resource-controls) |
 | Time per query | Cancelled (HTTP 408) |
 | Result rows | Aborted (HTTP 413) |
 

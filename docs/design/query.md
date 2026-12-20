@@ -152,11 +152,16 @@ probes.
 | Control | Mechanism | Failure seen by client |
 |---|---|---|
 | Concurrency | Semaphore (`max_concurrent_queries`), non-blocking acquire | 429 / `Overloaded` |
-| Operator reservations | Per-query `FairSpillPool` and shared query limit (1) | 400 "Resources exhausted" if spilling cannot help |
+| Operator reservations | Per-query `FairSpillPool` and shared query limit (1) | 429 with `Retry-After: 1` for contention; 400 if the query cannot fit alone |
 | Time | `tokio::time::timeout` (2) | 408 / `Timeout` |
 | Result size | Streaming collection aborts after `max_result_rows` | 413 / `TooManyRows` |
 
-1. Sorts/aggregations spill or fail.
+1. Operators can spill before the server classifies the final error. A
+   request for more memory must fit **together with all bytes already held
+   by that session** under both limits and the local spill policy. If it
+   fits alone but competing reservations leave insufficient room, retrying
+   unchanged can succeed. A refusal that an operator handles by spilling
+   does not mark the rest of the query as overloaded.
 2. Dropping the stream cancels DataFusion tasks.
 
 ### 4.1 Reservation ownership and lifetime
@@ -170,8 +175,9 @@ is no process singleton. Independently constructed embedded engines have
 independent budgets. Plans in a reused embedded session also share that
 session's local limit.
 
-`try_grow` checks the per-session sum and engine-wide sum, asks DataFusion
-to enforce local spill shares, then records the grant under one lock. No
+`try_grow` checks the per-session sum against both limits and asks DataFusion
+to enforce local spill shares. It rolls back the local grant if shared space
+is unavailable, otherwise recording the grant under the same lock. No
 partial grant is visible on failure. No lock spans execution, disk I/O
 or an await. The local sum matters when another spillable consumer joins
 after an earlier one has already taken more than its new share.
@@ -188,7 +194,8 @@ to succeed, unlike `try_grow`. Some joins use it for already-allocated
 state, e.g. a nested-loop fallback's first batch. These notifications can
 temporarily exceed either limit. Count the full amount, including in the
 peak, block further discretionary growth against that debt and signal the
-offending `sql`/`trace` call to stop with a resource error. Cancellation
+offending `sql`/`trace` call to stop with a resource error. A zero-byte
+notification changes no balance or signal, even during an overrun. Cancellation
 is cooperative, not preemptive. Direct callers of `session()` manage
 execution themselves. This is a limit on **fallible grants**, not a hard
 bound on every allocation or RSS.

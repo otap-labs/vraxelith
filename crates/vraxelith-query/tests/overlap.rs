@@ -122,7 +122,7 @@ async fn noisy_queries_can_exhaust_shared_capacity_before_quiet_arrives() {
         PEAK.load(Relaxed),
         q.memory()
     );
-    assert!(err.to_string().contains("shared query memory"), "{err}");
+    assert!(matches!(err, QueryError::MemoryContention), "{err}");
     assert_eq!(q.memory().reserved_bytes, total);
     assert_eq!(engine.stats().memtable_charged_bytes, input);
     // A third tenant can still ingest and publish while both joins are live.

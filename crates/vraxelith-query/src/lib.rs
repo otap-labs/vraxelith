@@ -57,13 +57,15 @@ use vraxelith_model::Signal;
 use vraxelith_storage::{Engine, SegmentHandle, StreamKey};
 
 pub use memory::QueryMemory;
-use memory::QueryPool;
+use memory::{Overrun, QueryPool};
 pub use pruning::{TimeRange, extract_time_range, extract_trace_ids};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
     #[error("{0}")]
-    DataFusion(#[from] DataFusionError),
+    DataFusion(#[source] DataFusionError),
+    #[error("{}", memory::CONTENTION)]
+    MemoryContention,
     #[error("query exceeded the {0:?} timeout")]
     Timeout(Duration),
     #[error("result exceeds {0} rows; add a LIMIT or narrow the query")]
@@ -72,6 +74,17 @@ pub enum QueryError {
     Overloaded,
     #[error("invalid query: {0}")]
     Invalid(String),
+}
+
+impl From<DataFusionError> for QueryError {
+    fn from(error: DataFusionError) -> Self {
+        match error.find_root() {
+            DataFusionError::ResourcesExhausted(reason) if reason == memory::CONTENTION => {
+                Self::MemoryContention
+            }
+            _ => Self::DataFusion(error),
+        }
+    }
 }
 
 impl QueryError {
@@ -86,7 +99,7 @@ impl QueryError {
                     | DataFusionError::ResourcesExhausted(_)
             ),
             QueryError::Invalid(_) | QueryError::TooManyRows(_) | QueryError::Timeout(_) => true,
-            QueryError::Overloaded => false,
+            QueryError::Overloaded | QueryError::MemoryContention => false,
         }
     }
 }
@@ -204,19 +217,23 @@ impl QueryEngine {
             let plan = df.create_physical_plan().await?;
             collect_bounded(plan, ctx.task_ctx(), max_rows).await
         };
-        tokio::select! {
+        let cause = tokio::select! {
             result = tokio::time::timeout(self.cfg.timeout, run) => {
                 // Growth and completion may occur in the same poll.
-                if !*overrun.borrow() {
+                let Some(cause) = *overrun.borrow() else {
                     return result.map_err(|_| QueryError::Timeout(self.cfg.timeout))?;
-                }
+                };
+                cause
             }
-            _ = overrun.changed() => {}
-        }
-        Err(DataFusionError::ResourcesExhausted(
-            "query memory limit exceeded by mandatory operator allocation".into(),
-        )
-        .into())
+            _ = overrun.changed() => overrun.borrow().expect("pool signalled an overrun"),
+        };
+        Err(match cause {
+            Overrun::Contention => QueryError::MemoryContention,
+            Overrun::Limit => DataFusionError::ResourcesExhausted(
+                "query memory limit exceeded by mandatory operator allocation".into(),
+            )
+            .into(),
+        })
     }
 
     /// The physical plan of a query, for EXPLAIN-style introspection.

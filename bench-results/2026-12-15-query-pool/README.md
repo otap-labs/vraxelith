@@ -54,6 +54,10 @@ held on the parent, third query refused on the candidate.
 | Observed peak live Rust heap through checkpoint | 2,069,850 | 2,062,459 |
 | `quiet` outcome | first 128 rows returned | `Resources exhausted: shared query memory limit (65536 bytes) exceeded` |
 
+These measurements are from `f0fb3cb`. The review follow-up classifies
+the same quiet-tenant refusal as temporary shared contention (HTTP 429,
+`Retry-After: 1`), not a query that cannot fit alone (HTTP 400).
+
 The candidate reported **zero forced overruns** in this case. Its peak
 is recorded at grants, not sampled. The parent sum is an observed overlap,
 not a high-water counter. The test's counting allocator tracks requested

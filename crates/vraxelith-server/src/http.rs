@@ -62,7 +62,7 @@ impl IntoResponse for ApiError {
 
 fn query_error(e: QueryError) -> Response {
     let status = match &e {
-        QueryError::Overloaded => StatusCode::TOO_MANY_REQUESTS,
+        QueryError::Overloaded | QueryError::MemoryContention => StatusCode::TOO_MANY_REQUESTS,
         QueryError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
         QueryError::TooManyRows(_) => StatusCode::PAYLOAD_TOO_LARGE,
         e if e.is_client_error() => StatusCode::BAD_REQUEST,
