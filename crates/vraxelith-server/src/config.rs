@@ -187,6 +187,7 @@ impl Default for StorageSection {
 #[serde(deny_unknown_fields, default)]
 pub struct QuerySection {
     pub memory_limit_bytes: usize,
+    pub shared_memory_limit_bytes: usize,
     pub max_concurrent_queries: usize,
     pub timeout: String,
     pub max_result_rows: usize,
@@ -197,6 +198,7 @@ impl Default for QuerySection {
         let q = QueryConfig::default();
         Self {
             memory_limit_bytes: q.memory_limit_bytes,
+            shared_memory_limit_bytes: q.shared_memory_limit_bytes,
             max_concurrent_queries: q.max_concurrent_queries,
             timeout: "60s".into(),
             max_result_rows: q.max_result_rows,
@@ -305,6 +307,10 @@ impl Config {
             "max_concurrent_queries must be > 0"
         );
         ensure!(
+            self.query.shared_memory_limit_bytes > 0,
+            "query.shared_memory_limit_bytes must be > 0"
+        );
+        ensure!(
             matches!(self.logging.format.as_str(), "json" | "text"),
             "logging.format must be json or text"
         );
@@ -387,6 +393,7 @@ impl Config {
     pub fn query_config(&self) -> anyhow::Result<QueryConfig> {
         Ok(QueryConfig {
             memory_limit_bytes: self.query.memory_limit_bytes,
+            shared_memory_limit_bytes: self.query.shared_memory_limit_bytes,
             max_concurrent_queries: self.query.max_concurrent_queries,
             timeout: parse_duration(&self.query.timeout).map_err(anyhow::Error::msg)?,
             max_result_rows: self.query.max_result_rows,
@@ -419,6 +426,9 @@ mod tests {
             mode = "none"
         "#;
         Config::from_toml(ok).unwrap();
+        assert!(
+            Config::from_toml(&format!("{ok}\n[query]\nshared_memory_limit_bytes = 0")).is_err()
+        );
         for bad in [
             "data_dir = \"/x\"\n[auth]\nmode = \"api_key\"\n",
             "data_dir = \"/x\"\nunknown = 1\n[auth]\nmode = \"none\"\n",
