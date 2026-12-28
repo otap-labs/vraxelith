@@ -1,0 +1,2 @@
+{"grpc_protobuf_bytes":255000,"grpc_retry":"not needed","grpc_while_http_held":"OK","http_body_bytes":194439,"http_status":"200","ingest_memory":null,"label":"parent","mode":"Held","wal_committed_seq":2}
+{"grpc_protobuf_bytes":255000,"grpc_retry":"OK","grpc_while_http_held":"Unavailable","http_body_bytes":194439,"http_status":"200","ingest_memory":{"limit_bytes":4063232,"peak_bytes":3959644,"refusals_grpc":1,"refusals_http":0,"requests_in_flight":0,"reserved_bytes":0},"label":"candidate","mode":"Held","wal_committed_seq":2}
