@@ -49,6 +49,7 @@ failpoints = ["dep:fail", "fail/failpoints"]
 datafusion.workspace = true
 tempfile.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { workspace = true, features = ["io-util"] }
 rcgen = "0.14"
 hyper = { version = "1", features = ["client", "http2"] }
 http-body-util = "0.1"

@@ -774,3 +774,66 @@ fn compaction_refuses_an_input_enlarged_after_startup() {
     files_after.sort();
     assert_eq!(files_after, files_before, "no output left behind");
 }
+
+/// What one `ingest_handoff` callback saw: whether it ran, and the memtable
+/// bytes and WAL position at that moment.
+#[derive(Default)]
+struct Handoff {
+    ran: std::sync::atomic::AtomicBool,
+    memtable_bytes: std::sync::atomic::AtomicU64,
+}
+
+fn handoff(engine: &Arc<Engine>, seen: &Arc<Handoff>) -> impl FnOnce() + Send + 'static {
+    let (e, s) = (engine.clone(), seen.clone());
+    move || {
+        use std::sync::atomic::Ordering::SeqCst;
+        assert!(!s.ran.swap(true, SeqCst), "runs once");
+        s.memtable_bytes.store(e.stats().memtable_bytes, SeqCst);
+    }
+}
+
+/// The server's transport charge passes to storage through `ingest_handoff`:
+/// the callback runs once, after the batch is charged to the memtable
+/// ledger (so the two charges overlap, never leave a gap), and is dropped
+/// without running when ingestion ends earlier, with no WAL record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_handoff_runs_once_after_the_memtable_charge() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = tempfile::tempdir().unwrap();
+    let req = synth::logs_request(1, 1, 20, BASE, 1);
+    let bytes = vraxelith_storage::segment::batch_bytes(&convert_logs(&req, 0).unwrap().batch);
+    let mut cfg = config(d.path());
+    cfg.memtable_hard_limit_bytes = bytes * 4;
+    cfg.memtable_flush_bytes = bytes * 4;
+    let (engine, _) = Engine::open(cfg).await.unwrap();
+
+    let ok = Arc::new(Handoff::default());
+    engine
+        .ingest_handoff("t", OtlpRequest::Logs(req), handoff(&engine, &ok))
+        .await
+        .unwrap();
+    assert!(ok.ran.load(SeqCst));
+    let at_handoff = ok.memtable_bytes.load(SeqCst);
+    assert!(at_handoff > 0, "charged to the memtable before the handoff");
+    assert_eq!(at_handoff, engine.stats().memtable_bytes);
+    assert_eq!(engine.stats().wal_committed_seq, 1);
+
+    // Ends earlier: no accepted rows; a batch above the whole memtable
+    // limit (permanent); a tenant name storage refuses.
+    let mut invalid = synth::logs_request(2, 1, 2, BASE, 1);
+    for r in &mut invalid.resource_logs[0].scope_logs[0].log_records {
+        r.trace_id = vec![1; 7];
+    }
+    let large = synth::logs_request(3, 1, 400, BASE, 1);
+    for (tenant, req) in [("t", invalid), ("t", large.clone()), ("bad/tenant", large)] {
+        let seen = Arc::new(Handoff::default());
+        let probe = handoff(&engine, &seen);
+        let _ = engine
+            .ingest_handoff(tenant, OtlpRequest::Logs(req), probe)
+            .await;
+        assert!(!seen.ran.load(SeqCst), "{tenant}: dropped, not run");
+        assert_eq!(Arc::strong_count(&seen), 1, "{tenant}: callback dropped");
+    }
+    assert_eq!(engine.stats().wal_committed_seq, 1, "no WAL record");
+    engine.shutdown().await.unwrap();
+}

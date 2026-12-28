@@ -18,6 +18,7 @@ use vraxelith_storage::{Engine, RecoveryInfo};
 
 use crate::auth::Authenticator;
 use crate::config::{Config, TlsSection, parse_duration};
+use crate::ingest_budget::IngestBudget;
 use crate::state::{AppState, ServerMetrics};
 use crate::{grpc, http};
 
@@ -516,11 +517,13 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     let grpc_addr = grpc_listener.local_addr()?;
     let http_addr = http_listener.local_addr()?;
 
+    let ingest_budget = IngestBudget::new(config.ingest_memory_limit());
     let state = Arc::new(AppState {
         config,
         engine: engine.clone(),
         query,
         auth,
+        ingest_budget,
         metrics: ServerMetrics::default(),
         started: Instant::now(),
     });
@@ -618,6 +621,12 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
 impl ServerHandle {
     pub fn engine(&self) -> &Arc<Engine> {
         &self.state.engine
+    }
+
+    /// The in-flight ingest budget shared by both transports. It outlives
+    /// the server, so a caller can check that shutdown returned every byte.
+    pub fn ingest_budget(&self) -> &Arc<IngestBudget> {
+        &self.state.ingest_budget
     }
 
     /// Stop accepting requests, drain in-flight requests (up to the grace

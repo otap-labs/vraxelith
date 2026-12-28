@@ -85,6 +85,7 @@ defaults are in the Default column ("-" = none listed). An example file is
 | `server.grpc_addr` | `127.0.0.1:4317` | OTLP/gRPC |
 | `server.http_addr` | `127.0.0.1:4318` | OTLP/HTTP, `/api/v1/*`, `/health/*`, `/metrics`, `/admin/*` |
 | `server.max_request_bytes` | 32 MiB | Max decoded request size, enforced after decompression |
+| `server.ingest_memory_limit_bytes` | 512 MiB, or the estimated working set of one `max_request_bytes` metrics request (about 14.5 x `max_request_bytes` + 256 KiB) if larger | One budget for OTLP requests in flight, shared by HTTP and gRPC and all signals. Reserved bytes are an estimate, not measured memory (see [ingest memory](#ingest-memory-in-flight)). Startup refuses a value below one maximum-size request, so a budget refusal is always temporary |
 | `server.backup_dir` | - | Directory admin backups are written into (required for backups) |
 | `server.shutdown_grace` | `30s` | Time to drain requests on SIGTERM. Listeners stop accepting; requests in progress may finish; idle connections close. Connections still open when it ends (HTTP, HTTPS and gRPC, including unfinished TLS handshakes) are closed, and their tasks must end within 5 s before storage shuts down. A clean shutdown leaves the data directory free; otherwise shutdown exits with an error naming the transport that did not stop (storage is still shut down) |
 
@@ -321,6 +322,12 @@ one JSON object per row, keyed by column name.
   flush and merge overshoot counters, `merge_memory_abandons`,
   `merge_memory_deferred`, `compaction_unfit_groups`),
   `vraxelith_engine_fatal`;
+* ingest budget gauges `vraxelith_ingest_memory_limit_bytes`,
+  `vraxelith_ingest_memory_reserved_bytes`, `vraxelith_ingest_memory_peak_bytes`
+  and `vraxelith_ingest_requests_in_flight`, and the counter
+  `vraxelith_ingest_memory_refusals_total{transport}` (also under
+  `ingest_memory` in `/admin/stats`). Reserved bytes are estimates; a
+  steady refusal rate means the budget, not storage, is the limit;
 * aggregate query gauges `vraxelith_query_memory_limit_bytes`,
   `vraxelith_query_memory_reserved_bytes`, `vraxelith_query_memory_peak_bytes`
   and `vraxelith_query_memory_forced_overruns` (mandatory growth events
@@ -329,6 +336,27 @@ one JSON object per row, keyed by column name.
 * ingest request counters by transport/signal/outcome;
 * latency summaries;
 * auth failures.
+
+### Ingest memory in flight
+
+Every OTLP request reserves its share of `server.ingest_memory_limit_bytes`
+before the allocations it covers, and returns it when its batch enters a
+memtable (where the memtable limit counts it) or when it ends earlier
+(refusal, malformed input, client disconnect, shutdown). A request that does
+not fit beside those in flight gets HTTP 503 with `Retry-After: 1` or gRPC
+`UNAVAILABLE`; nothing reaches the WAL.
+
+| Transport | Reserved before | Not covered (happens earlier) |
+|---|---|---|
+| OTLP/HTTP | Body buffer (at the declared length, or as it grows when chunked), decompressed buffer (as it grows), then the decoded request, Arrow conversion and WAL encode copies (estimated) | hyper's read buffers |
+| OTLP/gRPC | The decoded request, Arrow conversion and WAL encode copies (estimated), reserved when the handler starts | tonic's frame buffer, decompression and Prost decode, which finish before the handler runs. Each is bounded per message by `max_request_bytes` only |
+
+The estimate is 9.5x (logs), 13.5x (spans) or 14.5x (metrics) the protobuf
+size plus 256 KiB, about 10% above the measured working set of realistic
+requests. Records that are nearly empty on the wire decode to far more (up to
+about 190x for empty log records); the budget does not bound them.
+There is no per-tenant share: one tenant can use the whole budget, and other
+tenants' requests are refused (and retried) until its requests finish.
 
 ### Alerts
 

@@ -1,8 +1,9 @@
 # Process-wide memory budget and per-tenant admission
 
 Milestone 4, PLAN step 13 (R-10, R-28). **Status: tenant floors, pressure
-flushing, snapshot-held charges and shared query reservations implemented.**
-The transport budget and process-wide limit remain design work.
+flushing, snapshot-held charges, shared query reservations and the
+in-flight ingest budget (section 7, step 4) implemented.** The process-wide
+limit remains design work.
 
 **Revision 2** (after review of PR #25) replaces section 6 with:
 - one admission rule for every batch;
@@ -137,7 +138,7 @@ are dropped (6.6).
 | Flushed memtable bytes still held by snapshots or results | live | memtable limit and tenant floors | same charge until the last shared buffer drops |
 | Flush and merge preparation | reserved, checked at checkpoints | maintenance budget, flush reserve | unchanged; the flush reserve is never lent |
 | Query operator state | reserved | 1 GiB shared per server, 512 MiB per query by default | [fallible grants, not a physical bound](query.md#41-reservation-ownership-and-lifetime) |
-| In-flight ingest requests (body, decoded request, batch) | live | per-request size only | an in-flight byte budget at the transport (step 4) |
+| In-flight ingest requests (body, decoded request, batch) | reserved, estimated | `server.ingest_memory_limit_bytes` (512 MiB), shared by both transports (step 4, section 7.1) | gRPC decoding before the handler: per-message size only |
 | WAL queue | live | 256 MiB | unchanged |
 | Scans, results, response JSON, handles, filters | live | partly by row limits | measured; not budgeted in these steps |
 | Freed memory kept resident (allocator) | resident | nothing (`malloc_trim` policy) | not a budget: RSS headroom plus trim (R-28) |
@@ -615,13 +616,97 @@ It does not:
    per-query cap. The historical 16 independent pools allowed 8 GiB;
    section 4.1 observed up to 140 MiB. See [query limits](query.md#4-resource-controls)
    for mandatory growth and the separate tenant scheduling decision.
-4. **In-flight ingest budget at the transport.** Count decompressed
-   bodies, plus a decode factor, before decoding; refuse with 503 above
-   the cap. Baseline peak: 15 MiB of bodies; unbounded in principle.
+4. **In-flight ingest budget at the transport (implemented, section 7.1).**
+   One server-wide reservation budget for OTLP requests in flight, both
+   transports and all signals; 503 + `Retry-After: 1` / `UNAVAILABLE` above
+   it. Baseline peak: 15 MiB of bodies; unbounded in principle.
 5. **Process budget.** Validate at startup that the pools sum to at most
    a configured process budget, with documented allocator headroom.
    Report live versus RSS on `/metrics`. Per-tenant token buckets
    (R-10) build on the per-tenant accounting of step 1.
+
+### 7.1 The in-flight ingest budget (step 4)
+
+Evidence: [`bench-results/2026-12-27-ingest-budget/`](../../bench-results/2026-12-27-ingest-budget/README.md).
+Base: `7114fcd` (after #29).
+
+**Ownership, at `7114fcd`.**
+
+| Stage | OTLP/HTTP | OTLP/gRPC |
+|---|---|---|
+| Body buffered | axum's `Bytes` extractor, before the handler | tonic `Streaming`: the frame length is checked against `max_request_bytes`, then reserved in its `BytesMut`, before the handler |
+| Decompressed | `decode_body` into a `Vec` (identity bodies copied) | tonic, into a second `BytesMut`, before the handler |
+| Prost decode | handler | tonic (`ProstCodec`), before the handler; both buffers are dropped when `map_request_unary` returns |
+| Arrow conversion, WAL encode | `Engine::ingest`, which holds the decoded request until the WAL commit | same |
+| Handed to storage | memtable insert under `ingest_order` (memtable ledger); WAL payload at submit (`max_inflight_bytes`) | same |
+
+**What the budget covers.** A `Charge` grows before each allocation it
+claims and is dropped by whatever owns the memory:
+
+| Transport | Reserved before allocating | Earlier, not covered |
+|---|---|---|
+| HTTP | the body buffer (its declared `Content-Length`, checked against `max_request_bytes`; or each capacity growth of a chunked body), the decompressed buffer (each growth), then the working set estimate before Prost decode | hyper's connection read buffers |
+| gRPC | the working set estimate, when the handler starts: the decoded message it already holds, conversion and WAL copies | tonic's frame buffer, decompression buffer and Prost decode. All finish before the handler can run |
+
+Authorization, content type and encoding are checked before any HTTP body
+byte is read; the compressed body is freed (and its charge returned) once
+decompressed; an identity body is decoded in place instead of copied.
+
+**Working set estimate** (`ingest_budget::working_set`): the decoded request
+plus the conversion peak plus the WAL re-encode and envelope copy (2x the
+protobuf), which overlap; the decompressed buffer is freed before
+conversion. Factors of the protobuf size, about 10% above the largest
+measured: logs 9.5, spans 13.5, metrics 14.5, plus 256 KiB per request.
+These are reserved bytes, not measured live memory. Measured working sets
+(counting allocator, deterministic):
+
+| Shape | Logs | Spans | Metrics |
+|---|---|---|---|
+| Workload (500, 496, 500 records) | 9.52x | 14.25x | 18.10x (small batch: the 256 KiB term covers it) |
+| Collector-sized (about 8,192) | 8.55x | 11.99x | 13.02x |
+| Adversarial (near-empty records) | **189.99x** | 22.29x | 22.08x |
+
+Near-empty records are not bounded by the estimate. Only
+`max_request_bytes` bounds them, as before.
+
+**Handoff.** `Engine::ingest_handoff` runs the release under the
+ingest-order lock right after the memtable insert has charged the batch, so
+the two charges overlap for an instant and never leave a gap, and the same
+Arrow buffers are never counted by both for longer. The engine now drops
+the decoded request after encoding the WAL payload, before the WAL submit
+and commit wait. Refusal, malformed input, no accepted rows, cancellation
+and shutdown drop the charge with the request. Work that continues after
+the caller disconnects keeps its charge until it releases the memory.
+
+**Permanent versus temporary.** Startup refuses a budget below
+`max_charge(max_request_bytes)` (the working set of a maximum-size metrics
+request, at least twice the request size), so a request within the
+per-request limit always fits alone and every budget refusal is temporary:
+HTTP 503 + `Retry-After: 1`, gRPC `UNAVAILABLE`. A request above the
+per-request limit is refused permanently as before (HTTP 413; gRPC
+`OUT_OF_RANGE` from tonic).
+
+**Default: 512 MiB** (or `max_charge(max_request_bytes)` if larger). One
+maximum-size request needs 464.25 MiB at the default 32 MiB, so it must
+fit. Baseline section 4.1 saw at most 15 MiB of in-flight bodies, about
+140 MiB at these factors. In the evidence, ordinary ingestion reserved at
+most 28 MiB. 64 Collector-sized requests started at the same instant
+reserved 118-503 MiB, with one refusal in three bursts, while the peak live
+heap above baseline was 205-262 MiB. Reserved bytes run ahead of live
+memory because concurrent estimates add up even when their peaks do not
+coincide.
+
+**Tenants.** The budget has no per-tenant share: one tenant can occupy all
+of it, and every other tenant is refused until those requests finish. The
+memtable floors (section 6) still apply after the handoff.
+
+**Not covered; the tradeoff.** Bounding gRPC before decoding means
+replacing tonic's generated services with a handler that receives the raw
+frame (a custom codec, with compression handled outside tonic), or a layer
+that reads the 5-byte frame header before tonic buffers it. The header
+gives the exact protobuf size only for uncompressed messages; for gzip
+(the Collector default) the decompressed size is unknown until
+decompressing. Left for review.
 
 ## 8. Implementation decisions
 

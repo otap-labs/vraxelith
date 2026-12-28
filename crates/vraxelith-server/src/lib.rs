@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod grpc;
 pub mod http;
+pub mod ingest_budget;
 pub mod server;
 pub mod state;
 
