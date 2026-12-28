@@ -1058,6 +1058,27 @@ impl Engine {
     /// Validate, persist, and buffer one OTLP request. Returns once accepted
     /// rows satisfy the WAL durability policy.
     pub async fn ingest(&self, tenant: &str, req: OtlpRequest) -> Result<IngestOutcome> {
+        self.ingest_handoff(tenant, req, || {}).await
+    }
+
+    /// [`Engine::ingest`] for a caller that accounts for the request while
+    /// it is in flight (the server's transport budget).
+    ///
+    /// `handoff` runs once, when the request's memory has passed to budgets
+    /// the engine owns: the converted batch is in a memtable and charged to
+    /// the memtable ledger, the WAL payload is in the WAL queue, and the
+    /// decoded request has been dropped. It runs under the ingest-order lock,
+    /// after the memtable charge, so the two charges overlap for an instant
+    /// but are never both absent; it must be cheap and must not block. If
+    /// ingestion ends earlier (refusal, error, no accepted rows, or the
+    /// future is dropped), `handoff` is dropped without running, and the
+    /// caller's charge is released with it.
+    pub async fn ingest_handoff(
+        &self,
+        tenant: &str,
+        req: OtlpRequest,
+        handoff: impl FnOnce() + Send,
+    ) -> Result<IngestOutcome> {
         validate_tenant(tenant)?;
         self.check_writable()?;
         let signal = req.signal();
@@ -1109,6 +1130,8 @@ impl Engine {
         }
         .encode();
         debug_assert_eq!(payload.len(), payload_len);
+        // Not needed after encoding; free it before the WAL wait.
+        drop(req);
         let pending = {
             let _order = self.ingest_order.lock().await;
             self.check_writable()?;
@@ -1129,6 +1152,7 @@ impl Engine {
             if self.insert_mem(StreamKey::new(tenant, signal), pending.seq(), conv.batch) {
                 self.flush_needed.notify_one();
             }
+            handoff();
             pending
         };
         let seq = pending

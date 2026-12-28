@@ -38,6 +38,10 @@ pub struct ServerSection {
     pub http_addr: SocketAddr,
     /// Maximum size of a decoded OTLP request (gRPC message or HTTP body).
     pub max_request_bytes: usize,
+    /// Server-wide budget for OTLP requests in flight, both transports and
+    /// all signals (`crate::ingest_budget`). Default: 512 MiB, or the
+    /// estimated working set of one `max_request_bytes` request if larger.
+    pub ingest_memory_limit_bytes: Option<u64>,
     /// Directory that admin backups are written into.
     pub backup_dir: Option<PathBuf>,
     pub shutdown_grace: String,
@@ -49,6 +53,7 @@ impl Default for ServerSection {
             grpc_addr: "127.0.0.1:4317".parse().expect("valid addr"),
             http_addr: "127.0.0.1:4318".parse().expect("valid addr"),
             max_request_bytes: 32 << 20,
+            ingest_memory_limit_bytes: None,
             backup_dir: None,
             shutdown_grace: "30s".into(),
         }
@@ -302,6 +307,14 @@ impl Config {
             self.server.max_request_bytes >= 1024,
             "max_request_bytes too small"
         );
+        let one = crate::ingest_budget::max_charge(self.server.max_request_bytes as u64);
+        if let Some(limit) = self.server.ingest_memory_limit_bytes {
+            ensure!(
+                limit >= one,
+                "server.ingest_memory_limit_bytes ({limit}) must be at least {one}, the estimated \
+                 working set of one max_request_bytes request; raise it or lower max_request_bytes"
+            );
+        }
         ensure!(
             self.query.max_concurrent_queries > 0,
             "max_concurrent_queries must be > 0"
@@ -340,6 +353,15 @@ impl Config {
         }
         self.engine_config()?.validate()?;
         Ok(())
+    }
+
+    /// The effective in-flight ingest budget (see `ServerSection`).
+    pub fn ingest_memory_limit(&self) -> u64 {
+        self.server.ingest_memory_limit_bytes.unwrap_or_else(|| {
+            crate::ingest_budget::DEFAULT_LIMIT_BYTES.max(crate::ingest_budget::max_charge(
+                self.server.max_request_bytes as u64,
+            ))
+        })
     }
 
     pub fn engine_config(&self) -> anyhow::Result<EngineConfig> {

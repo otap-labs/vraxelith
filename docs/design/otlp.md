@@ -24,10 +24,10 @@ Numbers refer to the notes under [Notes and deviations](#notes-and-deviations).
 | All records accepted | OK, no `partial_success` | 200, protobuf response | - |
 | Some records invalid | OK with `partial_success` (1) | 200 with `partial_success` | Not retry (spec) |
 | All records invalid | OK with `partial_success` (count = all) | 200 with `partial_success` | Not retry |
-| Malformed protobuf / too large | `INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED` (2) | 400 / 413 | Not retry |
+| Malformed protobuf / too large | `INVALID_ARGUMENT` / `OUT_OF_RANGE` (2) | 400 / 413 | Not retry |
 | Missing / invalid key | `UNAUTHENTICATED` | 401 | Fix credentials |
 | Wrong role, tenant mismatch | `PERMISSION_DENIED` | 403 | Fix credentials |
-| Memory budget exceeded | `UNAVAILABLE` | 503 + `Retry-After: 1` | Retry with backoff |
+| Memory budget exceeded (memtables, or requests in flight: `server.ingest_memory_limit_bytes`) | `UNAVAILABLE` | 503 + `Retry-After: 1` | Retry with backoff |
 | Shutting down / engine read-only | `UNAVAILABLE` | 503 + `Retry-After` | Retry (another replica or later) |
 | Duplicate request (client retry) | Stored again (at-least-once) | same | - |
 | Out-of-order / old timestamps | Accepted | Accepted | - |
@@ -38,7 +38,9 @@ Every OTLP/HTTP 4xx/5xx response carries a `google.rpc.Status` body; see
 [OTLP/HTTP error bodies](#otlphttp-error-bodies).
 
 1. `partial_success.rejected_*` and the first error message.
-2. `RESOURCE_EXHAUSTED` comes from the tonic limit.
+2. tonic refuses a message above `max_request_bytes` from its frame header,
+   before buffering it, with `OUT_OF_RANGE` (tonic 0.14.9; earlier versions
+   of this table said `RESOURCE_EXHAUSTED`).
 
 ## OTLP/HTTP error bodies
 

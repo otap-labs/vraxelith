@@ -11,12 +11,15 @@ use vraxelith_storage::{Engine, Error as StorageError, IngestOutcome, OtlpReques
 
 use crate::auth::{AuthError, Authenticator, Principal};
 use crate::config::{Config, Role};
+use crate::ingest_budget::{Charge, IngestBudget, Refused};
 
 pub struct AppState {
     pub config: Config,
     pub engine: Arc<Engine>,
     pub query: QueryEngine,
     pub auth: Authenticator,
+    /// In-flight OTLP requests, shared by both transports.
+    pub ingest_budget: Arc<IngestBudget>,
     pub metrics: ServerMetrics,
     pub started: Instant,
 }
@@ -51,6 +54,12 @@ impl From<StorageError> for ApiError {
     }
 }
 
+impl From<Refused> for ApiError {
+    fn from(e: Refused) -> Self {
+        ApiError::Unavailable(e.to_string())
+    }
+}
+
 impl AppState {
     pub fn authorize(
         &self,
@@ -67,15 +76,35 @@ impl AppState {
             })
     }
 
+    /// Ingest a decoded request whose working set `charge` has reserved.
+    /// The charge passes to storage at the memtable insert
+    /// (`Engine::ingest_handoff`), or is released when ingestion ends
+    /// earlier.
     pub async fn ingest(
         &self,
         p: &Principal,
         req: OtlpRequest,
         transport: &'static str,
+        charge: Charge,
     ) -> Result<IngestOutcome, ApiError> {
         let signal = req.signal();
         let started = Instant::now();
-        let r = self.engine.ingest(&p.tenant, req).await;
+        // Tests: hold a request here while it owns its full reservation. A
+        // callback that blocks would strand the tasks queued on this worker
+        // (its LIFO slot cannot be stolen), so hand them off first.
+        #[cfg(feature = "failpoints")]
+        {
+            use tokio::runtime::{Handle, RuntimeFlavor};
+            if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| fail::fail_point!("ingest-transport-reserved"));
+            } else {
+                fail::fail_point!("ingest-transport-reserved");
+            }
+        }
+        let r = self
+            .engine
+            .ingest_handoff(&p.tenant, req, move || drop(charge))
+            .await;
         let code = match &r {
             Ok(_) => "ok",
             Err(e) if e.is_retryable() => "unavailable",

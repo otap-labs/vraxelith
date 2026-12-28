@@ -7,11 +7,12 @@ use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures::StreamExt;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
@@ -29,6 +30,7 @@ use vraxelith_storage::OtlpRequest;
 
 use crate::auth::{AuthError, Principal, TENANT_HEADER};
 use crate::config::Role;
+use crate::ingest_budget::{Charge, Refused, Transport, working_set};
 use crate::state::{ApiError, AppState, metric_label_names};
 
 type S = State<Arc<AppState>>;
@@ -101,10 +103,16 @@ pub fn router(state: Arc<AppState>) -> Router {
 // OTLP/HTTP
 // ---------------------------------------------------------------------------
 
-/// Decode an OTLP/HTTP body, enforcing the size limit after decompression
-/// (protecting against compression bombs).
+/// Content encodings accepted on OTLP/HTTP requests.
+#[derive(Clone, Copy)]
+enum Encoding {
+    Gzip,
+    Zstd,
+}
+
+/// Check the content type and encoding before any body byte is read.
 #[allow(clippy::result_large_err)]
-fn decode_body(headers: &HeaderMap, body: &Bytes, limit: usize) -> Result<Vec<u8>, Response> {
+fn otlp_encoding(headers: &HeaderMap) -> Result<Option<Encoding>, Response> {
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -115,39 +123,147 @@ fn decode_body(headers: &HeaderMap, body: &Bytes, limit: usize) -> Result<Vec<u8
             "only application/x-protobuf is supported (OTLP/HTTP JSON is not implemented)",
         ));
     }
-    let enc = headers
+    match headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("identity");
-    let mut out = Vec::new();
-    let read = |r: &mut dyn Read, out: &mut Vec<u8>| r.take(limit as u64 + 1).read_to_end(out);
-    let res = match enc {
-        "identity" | "" => return Ok(body.to_vec()),
-        "gzip" => read(&mut flate2::read::GzDecoder::new(body.as_ref()), &mut out),
-        "zstd" => match zstd::stream::read::Decoder::new(body.as_ref()) {
-            Ok(mut d) => read(&mut d, &mut out),
-            Err(e) => Err(e),
-        },
-        other => {
-            return Err(error_response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                format!("unsupported encoding {other}"),
-            ));
+        .unwrap_or("identity")
+    {
+        "identity" | "" => Ok(None),
+        "gzip" => Ok(Some(Encoding::Gzip)),
+        "zstd" => Ok(Some(Encoding::Zstd)),
+        other => Err(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!("unsupported encoding {other}"),
+        )),
+    }
+}
+
+/// Why an OTLP/HTTP body could not be read or decompressed.
+enum BodyError {
+    /// Permanent: above `max_request_bytes` (413).
+    TooLarge(&'static str),
+    /// Temporary: the transport budget is exhausted (503, `Retry-After`).
+    Refused(Refused),
+    /// Malformed or interrupted (400).
+    Invalid(String),
+}
+
+impl IntoResponse for BodyError {
+    fn into_response(self) -> Response {
+        match self {
+            BodyError::TooLarge(m) => error_response(StatusCode::PAYLOAD_TOO_LARGE, m),
+            BodyError::Refused(e) => ApiError::from(e).into_response(),
+            BodyError::Invalid(m) => error_response(StatusCode::BAD_REQUEST, m),
         }
+    }
+}
+
+const BODY_TOO_LARGE: &str = "request body exceeds max_request_bytes";
+const DECOMPRESSED_TOO_LARGE: &str = "decompressed body exceeds max_request_bytes";
+/// Smallest growth step of a buffer of unknown final size.
+const MIN_GROWTH: usize = 64 << 10;
+
+/// Append `chunk` to `buf`, reserving any growth of its capacity in `charge`
+/// before allocating it (capacity doubles, capped at `limit`).
+fn append_charged(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+    charge: &mut Charge,
+    too_large: &'static str,
+) -> Result<(), BodyError> {
+    let needed = buf.len() + chunk.len();
+    if needed > limit {
+        return Err(BodyError::TooLarge(too_large));
+    }
+    if needed > buf.capacity() {
+        let cap = needed
+            .max(buf.capacity().saturating_mul(2))
+            .max(MIN_GROWTH)
+            .min(limit);
+        charge
+            .try_grow((cap - buf.capacity()) as u64)
+            .map_err(BodyError::Refused)?;
+        buf.reserve_exact(cap - buf.len());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Read the request body under the transport budget. With a
+/// `Content-Length`, it is checked against the limit and reserved before
+/// anything is read; without one (chunked), every growth is reserved as the
+/// body arrives, so a slow sender holds only what it has sent.
+async fn read_body(
+    headers: &HeaderMap,
+    stream: &mut BodyDataStream,
+    limit: usize,
+    charge: &mut Charge,
+) -> Result<Vec<u8>, BodyError> {
+    let mut buf = Vec::new();
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if let Some(len) = declared {
+        if len > limit as u64 {
+            return Err(BodyError::TooLarge(BODY_TOO_LARGE));
+        }
+        charge.try_grow(len).map_err(BodyError::Refused)?;
+        buf.reserve_exact(len as usize);
+    }
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| BodyError::Invalid(format!("reading the request body: {e}")))?;
+        append_charged(&mut buf, &chunk, limit, charge, BODY_TOO_LARGE)?;
+    }
+    Ok(buf)
+}
+
+/// Read and discard the rest of a body the server refused before reading it
+/// all (authorization, content type, budget), buffering nothing, up to
+/// `limit` bytes. An HTTP/1 client still uploading then receives the
+/// response; closing under it would turn a retryable 503 into a broken
+/// pipe. Bodies above the limit are not drained (413, as before).
+async fn discard(stream: &mut BodyDataStream, limit: usize) {
+    let mut n = 0;
+    while let Some(Ok(chunk)) = stream.next().await {
+        n += chunk.len();
+        if n > limit {
+            break;
+        }
+    }
+}
+
+/// Decompress under the transport budget, enforcing `max_request_bytes`
+/// on the output (protecting against compression bombs).
+fn decompress(
+    enc: Encoding,
+    wire: &[u8],
+    limit: usize,
+    charge: &mut Charge,
+) -> Result<Vec<u8>, BodyError> {
+    let failed = |e: std::io::Error| BodyError::Invalid(format!("decompression failed: {e}"));
+    let mut reader: Box<dyn Read + '_> = match enc {
+        Encoding::Gzip => Box::new(flate2::read::GzDecoder::new(wire)),
+        Encoding::Zstd => Box::new(zstd::stream::read::Decoder::new(wire).map_err(failed)?),
     };
-    if let Err(e) = res {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            format!("decompression failed: {e}"),
-        ));
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 << 10];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => return Ok(out),
+            Ok(n) => append_charged(
+                &mut out,
+                &scratch[..n],
+                limit,
+                charge,
+                DECOMPRESSED_TOO_LARGE,
+            )?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(e)),
+        }
     }
-    if out.len() > limit {
-        return Err(error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "decompressed body exceeds max_request_bytes",
-        ));
-    }
-    Ok(out)
 }
 
 /// `google.rpc.Status`, the body the OTLP/HTTP specification requires for
@@ -221,15 +337,63 @@ fn protobuf_response(m: impl Message) -> Response {
         .into_response()
 }
 
-#[allow(clippy::result_large_err)]
+/// One OTLP/HTTP request: authorize, then read, decompress and decode the
+/// body under the transport budget, then ingest. Allocation by allocation:
+/// - the body buffer and the decompressed buffer are reserved, at their
+///   capacity, before they grow;
+/// - the compressed body is freed (and its charge returned) once
+///   decompressed; an identity body is decoded in place, not copied;
+/// - before Prost decoding, the charge grows to the request's estimated
+///   working set (decoded request, conversion, WAL copies), which then
+///   passes to storage at the memtable insert.
 async fn otlp_ingest(
     state: &AppState,
     headers: &HeaderMap,
-    body: &Bytes,
+    body: Body,
     signal: Signal,
 ) -> Result<(u64, Option<String>), Response> {
-    let p = authorize(state, headers, Role::Ingest).map_err(IntoResponse::into_response)?;
-    let raw = decode_body(headers, body, state.config.server.max_request_bytes)?;
+    let limit = state.config.server.max_request_bytes;
+    let mut stream = body.into_data_stream();
+    let refused = match authorize(state, headers, Role::Ingest) {
+        Ok(p) => match otlp_encoding(headers) {
+            Ok(enc) => Ok((p, enc)),
+            Err(r) => Err(r),
+        },
+        Err(e) => Err(e.into_response()),
+    };
+    let (p, enc) = match refused {
+        Ok(v) => v,
+        Err(r) => {
+            discard(&mut stream, limit).await;
+            return Err(r);
+        }
+    };
+    let mut charge = state.ingest_budget.charge(Transport::Http);
+    let wire = match read_body(headers, &mut stream, limit, &mut charge).await {
+        Ok(w) => w,
+        Err(e @ BodyError::Refused(_)) => {
+            // Nothing more is buffered or charged while draining.
+            drop(charge);
+            discard(&mut stream, limit).await;
+            return Err(e.into_response());
+        }
+        Err(e) => return Err(e.into_response()),
+    };
+    drop(stream);
+    let raw = match enc {
+        None => wire,
+        Some(enc) => {
+            let out =
+                decompress(enc, &wire, limit, &mut charge).map_err(IntoResponse::into_response)?;
+            let freed = wire.capacity() as u64;
+            drop(wire);
+            charge.shrink(freed);
+            out
+        }
+    };
+    charge
+        .try_grow_to(working_set(signal, raw.len() as u64).max(raw.capacity() as u64))
+        .map_err(|e| ApiError::from(e).into_response())?;
     let bad = |e: prost::DecodeError| {
         error_response(StatusCode::BAD_REQUEST, format!("invalid protobuf: {e}"))
     };
@@ -244,15 +408,17 @@ async fn otlp_ingest(
             OtlpRequest::Metrics(ExportMetricsServiceRequest::decode(raw.as_slice()).map_err(bad)?)
         }
     };
+    // Its share of the charge stays: it covers the WAL encode copies.
+    drop(raw);
     let o = state
-        .ingest(&p, req, "http")
+        .ingest(&p, req, "http", charge)
         .await
         .map_err(IntoResponse::into_response)?;
     Ok((o.rejected, o.first_error))
 }
 
-async fn otlp_logs(State(s): S, headers: HeaderMap, body: Bytes) -> Response {
-    match otlp_ingest(&s, &headers, &body, Signal::Logs).await {
+async fn otlp_logs(State(s): S, headers: HeaderMap, body: Body) -> Response {
+    match otlp_ingest(&s, &headers, body, Signal::Logs).await {
         Ok((n, m)) => protobuf_response(ExportLogsServiceResponse {
             partial_success: (n > 0).then(|| ExportLogsPartialSuccess {
                 rejected_log_records: n as i64,
@@ -263,8 +429,8 @@ async fn otlp_logs(State(s): S, headers: HeaderMap, body: Bytes) -> Response {
     }
 }
 
-async fn otlp_traces(State(s): S, headers: HeaderMap, body: Bytes) -> Response {
-    match otlp_ingest(&s, &headers, &body, Signal::Traces).await {
+async fn otlp_traces(State(s): S, headers: HeaderMap, body: Body) -> Response {
+    match otlp_ingest(&s, &headers, body, Signal::Traces).await {
         Ok((n, m)) => protobuf_response(ExportTraceServiceResponse {
             partial_success: (n > 0).then(|| ExportTracePartialSuccess {
                 rejected_spans: n as i64,
@@ -275,8 +441,8 @@ async fn otlp_traces(State(s): S, headers: HeaderMap, body: Bytes) -> Response {
     }
 }
 
-async fn otlp_metrics(State(s): S, headers: HeaderMap, body: Bytes) -> Response {
-    match otlp_ingest(&s, &headers, &body, Signal::Metrics).await {
+async fn otlp_metrics(State(s): S, headers: HeaderMap, body: Body) -> Response {
+    match otlp_ingest(&s, &headers, body, Signal::Metrics).await {
         Ok((n, m)) => protobuf_response(ExportMetricsServiceResponse {
             partial_success: (n > 0).then(|| ExportMetricsPartialSuccess {
                 rejected_data_points: n as i64,
@@ -492,6 +658,25 @@ async fn metrics(State(s): S, headers: HeaderMap) -> Response {
             "# TYPE vraxelith_{name} gauge\nvraxelith_{name} {value}"
         );
     }
+    let im = s.ingest_budget.stats();
+    for (name, value) in [
+        ("ingest_memory_limit_bytes", im.limit_bytes),
+        ("ingest_memory_reserved_bytes", im.reserved_bytes),
+        ("ingest_memory_peak_bytes", im.peak_bytes),
+        ("ingest_requests_in_flight", im.requests_in_flight),
+    ] {
+        let _ = writeln!(
+            out,
+            "# TYPE vraxelith_{name} gauge\nvraxelith_{name} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# TYPE vraxelith_ingest_memory_refusals_total counter\n\
+         vraxelith_ingest_memory_refusals_total{{transport=\"http\"}} {}\n\
+         vraxelith_ingest_memory_refusals_total{{transport=\"grpc\"}} {}",
+        im.refusals_http, im.refusals_grpc
+    );
     let refusals = st.admission_refusals;
     let _ = writeln!(
         out,
@@ -528,6 +713,7 @@ async fn admin_stats(State(s): S, headers: HeaderMap) -> Response {
             for (name, value) in query_memory(&s) {
                 stats[name] = value.into();
             }
+            stats["ingest_memory"] = serde_json::json!(s.ingest_budget.stats());
             axum::Json(stats).into_response()
         }
         Err(e) => e.into_response(),
